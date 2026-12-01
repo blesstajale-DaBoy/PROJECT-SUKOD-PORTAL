@@ -1,0 +1,6 @@
+{
+  "name": "SUKOD Portal — Barobo NHS Assessment System",
+  "description": "Assessment results management, Excel spreadsheet import, proficiency analytics, and school-wide consolidation portal for Barobo National High School (SY 2026–2027).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

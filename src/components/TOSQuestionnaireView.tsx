@@ -1,0 +1,1171 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  BookOpenCheck,
+  CheckCircle2,
+  Download,
+  Eye,
+  EyeOff,
+  FileText,
+  Link2,
+  Loader2,
+  Pencil,
+  PlayCircle,
+  Plus,
+  Shuffle,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import {
+  Department,
+  ExamQuestion,
+  SHSSubjectCategory,
+  SubjectExamPackage,
+  TermOption,
+  TOSEntry,
+} from '../types/assessment';
+import {
+  downloadQuestionnaireTemplate,
+  downloadTOSTemplate,
+  parseItemNumberList,
+  parseQuestionnaireSpreadsheetBuffer,
+  parseTOSSpreadsheetBuffer,
+} from '../utils/excelService';
+import { inferDepartmentFromGrade } from '../utils/calculations';
+
+interface TOSQuestionnaireViewProps {
+  initialSubTab?: 'manual' | 'upload';
+  subjectHeader: string;
+  department: Department;
+  gradeLevel: string;
+  shsCategory?: SHSSubjectCategory;
+  term: TermOption;
+  availableSubjects: string[];
+  onSelectSubject: (subjectHeader: string) => void;
+  examPackage: SubjectExamPackage | undefined;
+  onSavePackage: (pkg: SubjectExamPackage) => void;
+  onLaunchExamForSubject?: () => void;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Could not read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binaryString = atob(base64);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
+  initialSubTab = 'manual',
+  subjectHeader,
+  department,
+  gradeLevel,
+  shsCategory,
+  term,
+  availableSubjects,
+  onSelectSubject,
+  examPackage,
+  onSavePackage,
+  onLaunchExamForSubject,
+}) => {
+  const tosInputRef = useRef<HTMLInputElement>(null);
+  const qInputRef = useRef<HTMLInputElement>(null);
+
+  const [workspaceMode, setWorkspaceMode] = useState<'manual' | 'upload'>(initialSubTab);
+
+  useEffect(() => {
+    setWorkspaceMode(initialSubTab);
+  }, [initialSubTab]);
+
+  // Manual Questionnaire Encoding State
+  const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
+  const [mQuestionText, setMQuestionText] = useState('');
+  const [mChoiceA, setMChoiceA] = useState('');
+  const [mChoiceB, setMChoiceB] = useState('');
+  const [mChoiceC, setMChoiceC] = useState('');
+  const [mChoiceD, setMChoiceD] = useState('');
+  const [mCorrectAnswer, setMCorrectAnswer] = useState<'A' | 'B' | 'C' | 'D'>('A');
+  const [mCompetency, setMCompetency] = useState('');
+  const [manualSuccess, setManualSuccess] = useState<string | null>(null);
+
+  // Upload TOS State
+  const [tosSourceMode, setTosSourceMode] = useState<'local' | 'google'>('local');
+  const [tosGoogleUrl, setTosGoogleUrl] = useState('');
+  const [tosLoading, setTosLoading] = useState(false);
+  const [tosError, setTosError] = useState<string | null>(null);
+  const [tosSuccess, setTosSuccess] = useState<string | null>(null);
+
+  // Upload Test Questionnaire State
+  const [qSourceMode, setQSourceMode] = useState<'local' | 'google'>('local');
+  const [qGoogleUrl, setQGoogleUrl] = useState('');
+  const [qLoading, setQLoading] = useState(false);
+  const [qError, setQError] = useState<string | null>(null);
+  const [qSuccess, setQSuccess] = useState<string | null>(null);
+  const [showAnswerKey, setShowAnswerKey] = useState(true);
+
+  // Manual quick-add TOS competency form
+  const [newCode, setNewCode] = useState('');
+  const [newComp, setNewComp] = useState('');
+  const [newItems, setNewItems] = useState('');
+  const [newCogLevel] = useState('Understanding');
+
+  const currentTos = examPackage?.tosEntries ?? [];
+  const currentQuestions = examPackage?.questions ?? [];
+
+  const upsertPackage = (patch: Partial<SubjectExamPackage>) => {
+    const subj = subjectHeader.split('-')[0]?.trim() || subjectHeader;
+    const pkg: SubjectExamPackage = {
+      id: `${subjectHeader}__${term}`,
+      subjectHeader,
+      subject: subj,
+      department: department || inferDepartmentFromGrade(gradeLevel),
+      gradeLevel,
+      shsCategory,
+      term,
+      tosEntries: currentTos,
+      tosSourceName: examPackage?.tosSourceName,
+      questions: currentQuestions,
+      questionnaireSourceName: examPackage?.questionnaireSourceName,
+      updatedAt: new Date().toISOString(),
+      ...patch,
+    };
+    onSavePackage(pkg);
+  };
+
+  // ==================== MANUAL QUESTION ENCODING ====================
+  const resetManualForm = () => {
+    setEditingQuestionId(null);
+    setMQuestionText('');
+    setMChoiceA('');
+    setMChoiceB('');
+    setMChoiceC('');
+    setMChoiceD('');
+    setMCorrectAnswer('A');
+    setMCompetency('');
+  };
+
+  const handleSaveManualQuestion = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mQuestionText.trim() || !mChoiceA.trim() || !mChoiceB.trim()) return;
+
+    if (editingQuestionId) {
+      const updated = currentQuestions.map((q) =>
+        q.id === editingQuestionId
+          ? {
+              ...q,
+              questionText: mQuestionText.trim(),
+              choices: {
+                A: mChoiceA.trim(),
+                B: mChoiceB.trim(),
+                C: mChoiceC.trim() || 'Option C',
+                D: mChoiceD.trim() || 'Option D',
+              },
+              correctAnswer: mCorrectAnswer,
+              competency: mCompetency.trim(),
+            }
+          : q
+      );
+      upsertPackage({
+        questions: updated,
+        questionnaireSourceName: examPackage?.questionnaireSourceName || 'Manual Encoding',
+      });
+      setManualSuccess('Updated question while preserving its permanent original item number.');
+      resetManualForm();
+      return;
+    }
+
+    const nextItemNum =
+      currentQuestions.length > 0
+        ? Math.max(...currentQuestions.map((q) => q.itemNumber)) + 1
+        : 1;
+
+    const newQ: ExamQuestion = {
+      id: `q-man-${Date.now()}`,
+      itemNumber: nextItemNum,
+      questionText: mQuestionText.trim(),
+      choices: {
+        A: mChoiceA.trim(),
+        B: mChoiceB.trim(),
+        C: mChoiceC.trim() || 'Option C',
+        D: mChoiceD.trim() || 'Option D',
+      },
+      correctAnswer: mCorrectAnswer,
+      competency: mCompetency.trim(),
+    };
+
+    upsertPackage({
+      questions: [...currentQuestions, newQ],
+      questionnaireSourceName: examPackage?.questionnaireSourceName || 'Manual Encoding',
+    });
+    setManualSuccess(`Added Item #${nextItemNum} to ${subjectHeader} (${term}).`);
+    resetManualForm();
+  };
+
+  const handleStartEditQuestion = (q: ExamQuestion) => {
+    setWorkspaceMode('manual');
+    setEditingQuestionId(q.id);
+    setMQuestionText(q.questionText);
+    setMChoiceA(q.choices.A);
+    setMChoiceB(q.choices.B);
+    setMChoiceC(q.choices.C);
+    setMChoiceD(q.choices.D);
+    setMCorrectAnswer(q.correctAnswer);
+    setMCompetency(q.competency || '');
+  };
+
+  const handleDeleteQuestion = (id: string) => {
+    const remaining = currentQuestions
+      .filter((q) => q.id !== id)
+      .map((q, idx) => ({ ...q, itemNumber: idx + 1 }));
+    upsertPackage({ questions: remaining });
+  };
+
+  // ==================== UPLOAD TOS ====================
+  const handleTosLocalFile = async (file: File) => {
+    setTosError(null);
+    setTosSuccess(null);
+    setTosLoading(true);
+    try {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
+        const buffer = await file.arrayBuffer();
+        const entries = parseTOSSpreadsheetBuffer(buffer);
+        if (entries.length > 0) {
+          upsertPackage({ tosEntries: entries, tosSourceName: file.name });
+          setTosSuccess(`Loaded ${entries.length} TOS competencies from ${file.name}.`);
+          setTosLoading(false);
+          return;
+        }
+      }
+
+      const fileBase64 = await fileToBase64(file);
+      const res = await fetch('/api/parse-tos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileBase64,
+          mimeType: file.type,
+          fileName: file.name,
+          subjectHeader,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not parse TOS document.');
+      if (!data.entries || data.entries.length === 0) {
+        throw new Error('No TOS competencies or item placements were detected in that file.');
+      }
+      upsertPackage({
+        tosEntries: data.entries as TOSEntry[],
+        tosSourceName: data.fileName || file.name,
+      });
+      setTosSuccess(`Extracted ${data.entries.length} learning competencies from ${file.name}.`);
+    } catch (err) {
+      setTosError(err instanceof Error ? err.message : 'Failed to process TOS file.');
+    } finally {
+      setTosLoading(false);
+    }
+  };
+
+  const handleTosGoogleImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tosGoogleUrl.trim()) return;
+    setTosError(null);
+    setTosSuccess(null);
+    setTosLoading(true);
+    try {
+      if (tosGoogleUrl.includes('/spreadsheets/')) {
+        const fetchRes = await fetch('/api/fetch-google-file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ googleUrl: tosGoogleUrl.trim() }),
+        });
+        const fetched = await fetchRes.json();
+        if (!fetchRes.ok) throw new Error(fetched.error || 'Failed to read Google Sheet.');
+        const buffer = base64ToArrayBuffer(fetched.fileBase64);
+        const entries = parseTOSSpreadsheetBuffer(buffer);
+        if (entries.length > 0) {
+          upsertPackage({ tosEntries: entries, tosSourceName: fetched.fileName });
+          setTosSuccess(`Imported ${entries.length} TOS competencies from Google Sheets.`);
+          setTosGoogleUrl('');
+          setTosLoading(false);
+          return;
+        }
+      }
+
+      const res = await fetch('/api/parse-tos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          googleUrl: tosGoogleUrl.trim(),
+          subjectHeader,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to parse TOS from Google link.');
+      if (!data.entries || data.entries.length === 0) {
+        throw new Error('No competencies or item numbers were detected in that Google document.');
+      }
+      upsertPackage({
+        tosEntries: data.entries as TOSEntry[],
+        tosSourceName: data.fileName || 'Google Link TOS',
+      });
+      setTosSuccess(`Extracted ${data.entries.length} TOS competencies from Google link.`);
+      setTosGoogleUrl('');
+    } catch (err) {
+      setTosError(err instanceof Error ? err.message : 'Failed to import TOS from Google link.');
+    } finally {
+      setTosLoading(false);
+    }
+  };
+
+  // ==================== UPLOAD TEST QUESTIONNAIRE ====================
+  const handleQuestionnaireLocalFile = async (file: File) => {
+    setQError(null);
+    setQSuccess(null);
+    setQLoading(true);
+    try {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
+        const buffer = await file.arrayBuffer();
+        const questions = parseQuestionnaireSpreadsheetBuffer(buffer);
+        if (questions.length > 0) {
+          upsertPackage({ questions, questionnaireSourceName: file.name });
+          setQSuccess(
+            `Auto-generated ${questions.length} exam questions from ${file.name} (original item sequence preserved for Item Analysis).`
+          );
+          setQLoading(false);
+          return;
+        }
+      }
+
+      const fileBase64 = await fileToBase64(file);
+      const res = await fetch('/api/parse-questionnaire', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileBase64,
+          mimeType: file.type,
+          fileName: file.name,
+          subjectHeader,
+          tosEntries: currentTos,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not generate questions from uploaded questionnaire.');
+      }
+      if (!data.questions || data.questions.length === 0) {
+        throw new Error('No exam questions were detected in that file.');
+      }
+      upsertPackage({
+        questions: data.questions as ExamQuestion[],
+        questionnaireSourceName: data.fileName || file.name,
+      });
+      setQSuccess(
+        `Auto-generated ${data.questions.length} exam questions from ${file.name} (original sequence preserved for Item Analysis).`
+      );
+    } catch (err) {
+      setQError(err instanceof Error ? err.message : 'Failed to generate questions from file.');
+    } finally {
+      setQLoading(false);
+    }
+  };
+
+  const handleQuestionnaireGoogleImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!qGoogleUrl.trim()) return;
+    setQError(null);
+    setQSuccess(null);
+    setQLoading(true);
+    try {
+      if (qGoogleUrl.includes('/spreadsheets/')) {
+        const fetchRes = await fetch('/api/fetch-google-file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ googleUrl: qGoogleUrl.trim() }),
+        });
+        const fetched = await fetchRes.json();
+        if (!fetchRes.ok) throw new Error(fetched.error || 'Failed to read Google Sheet.');
+        const buffer = base64ToArrayBuffer(fetched.fileBase64);
+        const questions = parseQuestionnaireSpreadsheetBuffer(buffer);
+        if (questions.length > 0) {
+          upsertPackage({ questions, questionnaireSourceName: fetched.fileName });
+          setQSuccess(
+            `Auto-generated ${questions.length} exam questions from Google Sheets.`
+          );
+          setQGoogleUrl('');
+          setQLoading(false);
+          return;
+        }
+      }
+
+      const res = await fetch('/api/parse-questionnaire', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          googleUrl: qGoogleUrl.trim(),
+          subjectHeader,
+          tosEntries: currentTos,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to extract questions from Google link.');
+      if (!data.questions || data.questions.length === 0) {
+        throw new Error('No questions were detected in that Google document.');
+      }
+      upsertPackage({
+        questions: data.questions as ExamQuestion[],
+        questionnaireSourceName: data.fileName || 'Google Link Questionnaire',
+      });
+      setQSuccess(
+        `Auto-generated ${data.questions.length} exam questions from Google link.`
+      );
+      setQGoogleUrl('');
+    } catch (err) {
+      setQError(
+        err instanceof Error ? err.message : 'Failed to extract questions from Google link.'
+      );
+    } finally {
+      setQLoading(false);
+    }
+  };
+
+  const handleAddManualTos = (e: React.FormEvent) => {
+    e.preventDefault();
+    const itemNumbers = parseItemNumberList(newItems);
+    if (!newComp.trim() || itemNumbers.length === 0) return;
+    const entry: TOSEntry = {
+      id: `tos-man-${Date.now()}`,
+      competencyCode: newCode.trim(),
+      competency: newComp.trim(),
+      itemNumbers,
+      cognitiveLevel: newCogLevel,
+    };
+    upsertPackage({
+      tosEntries: [...currentTos, entry],
+      tosSourceName: examPackage?.tosSourceName || 'Manual TOS Entry',
+    });
+    setNewCode('');
+    setNewComp('');
+    setNewItems('');
+  };
+
+  const handleDeleteTosRow = (id: string) => {
+    upsertPackage({
+      tosEntries: currentTos.filter((t) => t.id !== id),
+    });
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Subject Selector */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-bold text-stone-900 tracking-tight">
+            Create &amp; Upload Test Questionnaire + TOS
+          </h1>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-stone-500">
+            <span>{subjectHeader}</span>
+            <span aria-hidden="true">·</span>
+            <span>{department}</span>
+            {shsCategory && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{shsCategory}</span>
+              </>
+            )}
+            <span aria-hidden="true">·</span>
+            <span>{term}</span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {availableSubjects.length > 1 && (
+            <select
+              value={subjectHeader}
+              onChange={(e) => onSelectSubject(e.target.value)}
+              aria-label="Select subject"
+              className="px-3 py-1.5 text-xs font-medium bg-white border border-stone-300 rounded-md text-stone-800 focus:outline-none focus:border-[#661224]"
+            >
+              {availableSubjects.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+          )}
+          {onLaunchExamForSubject && currentQuestions.length > 0 && (
+            <button
+              type="button"
+              onClick={onLaunchExamForSubject}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <PlayCircle className="w-3.5 h-3.5" />
+              Preview / Run Exam ({currentQuestions.length} Items)
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Original Order vs Randomized Display Architecture Callout */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#FEFAEE] border border-[#E8D5A3] rounded-md text-xs text-[#6B4605]">
+        <div className="flex items-center gap-2">
+          <Shuffle className="w-4 h-4 text-[#93640C] shrink-0" />
+          <span>
+            <strong>Original Order vs. Exam Display:</strong> Each encoded or uploaded question keeps its permanent <strong>Original Item #</strong> for <strong>Item Analysis</strong>. During exams, questions display in randomized order per student without affecting Item Analysis.
+          </span>
+        </div>
+      </div>
+
+      {/* Mode Switcher: Manual Encoding vs File/Google Link Upload */}
+      <div className="flex flex-col sm:inline-flex sm:flex-row w-full sm:w-auto items-stretch sm:items-center p-1 bg-stone-200/80 rounded-lg gap-1 sm:gap-0">
+        <button
+          type="button"
+          onClick={() => setWorkspaceMode('manual')}
+          className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+            workspaceMode === 'manual'
+              ? 'bg-white text-[#661224] shadow-xs'
+              : 'text-stone-600 hover:text-stone-900'
+          }`}
+        >
+          <Pencil className="w-3.5 h-3.5 shrink-0" />
+          Create Test Questionnaire (Manual Encoding)
+        </button>
+        <button
+          type="button"
+          onClick={() => setWorkspaceMode('upload')}
+          className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+            workspaceMode === 'upload'
+              ? 'bg-white text-[#661224] shadow-xs'
+              : 'text-stone-600 hover:text-stone-900'
+          }`}
+        >
+          <Upload className="w-3.5 h-3.5 shrink-0" />
+          Upload Test Questionnaire &amp; TOS (Local / Google Link)
+        </button>
+      </div>
+
+      {workspaceMode === 'manual' ? (
+        /* ==================== MANUAL QUESTIONNAIRE ENCODING ==================== */
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          <form
+            onSubmit={handleSaveManualQuestion}
+            className="xl:col-span-5 bg-white border border-stone-200 rounded-lg overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-[#661224] text-white border-b-2 border-[#C99422]">
+              <h2 className="text-sm font-bold">
+                {editingQuestionId
+                  ? 'Edit Encoded Question'
+                  : `Encode Question Item #${
+                      currentQuestions.length > 0
+                        ? Math.max(...currentQuestions.map((q) => q.itemNumber)) + 1
+                        : 1
+                    }`}
+              </h2>
+              <p className="text-[11px] text-rose-100 mt-0.5">
+                Permanent item order is saved automatically for TOS-based Item Analysis.
+              </p>
+            </div>
+
+            <div className="p-5 space-y-3.5">
+              {manualSuccess && (
+                <div className="flex items-center gap-2 p-2.5 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-800">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{manualSuccess}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Question Text *
+                </label>
+                <textarea
+                  required
+                  rows={3}
+                  value={mQuestionText}
+                  onChange={(e) => setMQuestionText(e.target.value)}
+                  placeholder="Type the examination question here..."
+                  className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">Choice A *</label>
+                  <input
+                    type="text"
+                    required
+                    value={mChoiceA}
+                    onChange={(e) => setMChoiceA(e.target.value)}
+                    placeholder="Option A"
+                    className="w-full px-2.5 py-1.5 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">Choice B *</label>
+                  <input
+                    type="text"
+                    required
+                    value={mChoiceB}
+                    onChange={(e) => setMChoiceB(e.target.value)}
+                    placeholder="Option B"
+                    className="w-full px-2.5 py-1.5 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">Choice C *</label>
+                  <input
+                    type="text"
+                    required
+                    value={mChoiceC}
+                    onChange={(e) => setMChoiceC(e.target.value)}
+                    placeholder="Option C"
+                    className="w-full px-2.5 py-1.5 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">Choice D *</label>
+                  <input
+                    type="text"
+                    required
+                    value={mChoiceD}
+                    onChange={(e) => setMChoiceD(e.target.value)}
+                    placeholder="Option D"
+                    className="w-full px-2.5 py-1.5 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                <div className="sm:col-span-4">
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">
+                    Correct Answer *
+                  </label>
+                  <select
+                    value={mCorrectAnswer}
+                    onChange={(e) =>
+                      setMCorrectAnswer(e.target.value as 'A' | 'B' | 'C' | 'D')
+                    }
+                    className="w-full px-2.5 py-2 text-xs font-semibold bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  >
+                    <option value="A">Choice A</option>
+                    <option value="B">Choice B</option>
+                    <option value="C">Choice C</option>
+                    <option value="D">Choice D</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-8">
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">
+                    Linked TOS Competency
+                  </label>
+                  {currentTos.length > 0 ? (
+                    <select
+                      value={mCompetency}
+                      onChange={(e) => setMCompetency(e.target.value)}
+                      className="w-full px-2.5 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                    >
+                      <option value="">Select TOS Competency (optional)</option>
+                      {currentTos.map((t) => (
+                        <option key={t.id} value={t.competency}>
+                          {t.competencyCode ? `${t.competencyCode}: ` : ''}
+                          {t.competency.slice(0, 68)}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={mCompetency}
+                      onChange={(e) => setMCompetency(e.target.value)}
+                      placeholder="Enter competency description"
+                      className="w-full px-2.5 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                {editingQuestionId && (
+                  <button
+                    type="button"
+                    onClick={resetManualForm}
+                    className="px-3 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-300 rounded-md hover:bg-stone-50 cursor-pointer"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {editingQuestionId ? 'Update Question' : 'Add Question to Bank'}
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {/* Encoded Question Bank (Original Sequence) */}
+          <div className="xl:col-span-7 bg-white border border-stone-200 rounded-lg overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 bg-[#FAF8F8] border-b border-stone-200 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-stone-900">
+                  Question Bank — Original Order ({currentQuestions.length} Items)
+                </h3>
+                <p className="text-[11px] text-stone-500">
+                  Preserved sequence for Item Analysis · Randomized during student exam sessions
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAnswerKey((v) => !v)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#661224] hover:underline cursor-pointer"
+              >
+                {showAnswerKey ? (
+                  <>
+                    <EyeOff className="w-3.5 h-3.5" />
+                    Hide Keys
+                  </>
+                ) : (
+                  <>
+                    <Eye className="w-3.5 h-3.5" />
+                    Show Keys
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="max-h-[540px] overflow-y-auto divide-y divide-stone-200">
+              {currentQuestions.length === 0 ? (
+                <div className="p-10 text-center text-xs text-stone-500">
+                  No questions encoded yet for {subjectHeader}. Use the form on the left or switch to the Upload tab.
+                </div>
+              ) : (
+                currentQuestions.map((q) => (
+                  <div key={q.id} className="p-4 space-y-2 hover:bg-[#FDF5F7]/40 transition-colors">
+                    <div className="flex items-start justify-between gap-3">
+                      <p className="text-xs font-semibold text-stone-900">
+                        <span className="font-mono text-[#661224] mr-1.5">
+                          Item #{q.itemNumber}.
+                        </span>
+                        {q.questionText}
+                      </p>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {showAnswerKey && (
+                          <span className="text-[11px] font-mono font-semibold text-emerald-700 mr-1">
+                            Key: {q.correctAnswer}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleStartEditQuestion(q)}
+                          aria-label={`Edit item ${q.itemNumber}`}
+                          className="p-1 text-stone-400 hover:text-[#661224] cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteQuestion(q.id)}
+                          aria-label={`Delete item ${q.itemNumber}`}
+                          className="p-1 text-stone-400 hover:text-red-600 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pl-4 text-xs text-stone-700">
+                      {(['A', 'B', 'C', 'D'] as const).map((letter) => (
+                        <div
+                          key={letter}
+                          className={`px-2 py-1 rounded ${
+                            showAnswerKey && q.correctAnswer === letter
+                              ? 'bg-emerald-50 text-emerald-900 font-medium'
+                              : 'bg-stone-50'
+                          }`}
+                        >
+                          <span className="font-mono font-semibold mr-1.5">{letter}.</span>
+                          {q.choices[letter]}
+                        </div>
+                      ))}
+                    </div>
+                    {q.competency && (
+                      <p className="pl-4 text-[11px] text-stone-500">
+                        TOS Competency: {q.competency}
+                      </p>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* ==================== UPLOAD TOS & TEST QUESTIONNAIRE (LOCAL / GOOGLE LINK) ==================== */
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
+          {/* PANEL 1: TABLE OF SPECIFICATIONS (TOS) */}
+          <section className="bg-white border border-stone-200 rounded-lg overflow-hidden">
+            <div className="px-4 sm:px-5 py-4 bg-[#661224] text-white border-b-2 border-[#C99422] flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold flex items-center gap-2">
+                  <BookOpenCheck className="w-4 h-4 text-[#FBF1D6] shrink-0" />
+                  1. Table of Specifications (TOS)
+                </h2>
+                <p className="text-[11px] text-rose-100 mt-0.5">
+                  Basis for per-item Competency Mapping &amp; Item Analysis
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={downloadTOSTemplate}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white/10 hover:bg-white/20 text-white rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3 h-3" />
+                TOS Template
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4">
+              <div className="inline-flex items-center p-0.5 bg-stone-200/80 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setTosSourceMode('local')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
+                    tosSourceMode === 'local'
+                      ? 'bg-white text-[#661224] shadow-xs'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Local File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTosSourceMode('google')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
+                    tosSourceMode === 'google'
+                      ? 'bg-white text-[#661224] shadow-xs'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  Google Link
+                </button>
+              </div>
+
+              {tosSourceMode === 'local' ? (
+                <div
+                  onClick={() => !tosLoading && tosInputRef.current?.click()}
+                  className="border-2 border-dashed border-stone-300 hover:border-[#661224]/60 rounded-lg p-5 text-center cursor-pointer transition-colors"
+                >
+                  <input
+                    ref={tosInputRef}
+                    type="file"
+                    accept=".xlsx,.xls,.csv,.docx,.pdf,.txt,image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleTosLocalFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  {tosLoading ? (
+                    <div className="flex flex-col items-center gap-2 text-xs text-[#661224] font-medium">
+                      <Loader2 className="w-6 h-6 animate-spin" />
+                      Parsing TOS competencies &amp; item placements...
+                    </div>
+                  ) : (
+                    <>
+                      <Upload className="w-6 h-6 text-[#661224] mx-auto" />
+                      <p className="mt-2 text-xs font-semibold text-stone-800">
+                        Upload Local TOS File (.xlsx, .docx, .pdf, .csv, or image)
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-stone-500">
+                        {examPackage?.tosSourceName
+                          ? `Current TOS: ${examPackage.tosSourceName}`
+                          : 'Click to browse your device'}
+                      </p>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <form onSubmit={handleTosGoogleImport} className="space-y-2.5">
+                  <label className="block text-xs font-medium text-stone-700">
+                    Paste Google Drive / Docs / Sheets TOS Link
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="url"
+                      required
+                      value={tosGoogleUrl}
+                      onChange={(e) => setTosGoogleUrl(e.target.value)}
+                      placeholder="https://docs.google.com/spreadsheets/d/... or drive.google.com/..."
+                      className="flex-1 min-w-0 px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={tosLoading}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {tosLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+                      Import TOS
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {tosError && (
+                <div className="flex items-start gap-2 p-3 bg-red-50 border border-red-200 rounded text-xs text-red-800">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{tosError}</span>
+                </div>
+              )}
+              {tosSuccess && (
+                <div className="flex items-start gap-2 p-3 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-800">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{tosSuccess}</span>
+                </div>
+              )}
+
+              <div className="border border-stone-200 rounded-md overflow-x-auto">
+                <table className="w-full text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-[#661224] text-white">
+                      <th className="px-2.5 py-2 text-left">Code</th>
+                      <th className="px-2.5 py-2 text-left">Learning Competency</th>
+                      <th className="px-2.5 py-2 text-center">Items</th>
+                      <th className="px-2 py-2 text-center w-9"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-200">
+                    {currentTos.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="px-3 py-6 text-center text-stone-500">
+                          No TOS competencies uploaded yet for {subjectHeader}.
+                        </td>
+                      </tr>
+                    ) : (
+                      currentTos.map((entry, idx) => (
+                        <tr key={entry.id} className={idx % 2 === 1 ? 'bg-[#FDF5F7]' : 'bg-white'}>
+                          <td className="px-2.5 py-2 font-mono text-[11px] text-[#661224] whitespace-nowrap align-top">
+                            {entry.competencyCode || '—'}
+                          </td>
+                          <td className="px-2.5 py-2 text-stone-800 align-top">
+                            {entry.competency}
+                          </td>
+                          <td className="px-2.5 py-2 text-center font-mono tabular-nums font-semibold text-stone-900 whitespace-nowrap align-top">
+                            {entry.itemNumbers.join(', ')}
+                          </td>
+                          <td className="px-2 py-2 text-center align-top">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteTosRow(entry.id)}
+                              aria-label="Remove TOS row"
+                              className="text-stone-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              <form
+                onSubmit={handleAddManualTos}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-2 border-t border-stone-200"
+              >
+                <input
+                  type="text"
+                  value={newCode}
+                  onChange={(e) => setNewCode(e.target.value)}
+                  placeholder="Code (e.g. EN7RC-I)"
+                  className="sm:col-span-3 px-2.5 py-1.5 text-xs border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                />
+                <input
+                  type="text"
+                  required
+                  value={newComp}
+                  onChange={(e) => setNewComp(e.target.value)}
+                  placeholder="Learning Competency description"
+                  className="sm:col-span-5 px-2.5 py-1.5 text-xs border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                />
+                <input
+                  type="text"
+                  required
+                  value={newItems}
+                  onChange={(e) => setNewItems(e.target.value)}
+                  placeholder="Items (1-3)"
+                  className="sm:col-span-2 px-2.5 py-1.5 text-xs font-mono border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                />
+                <button
+                  type="submit"
+                  className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#661224] rounded hover:bg-[#7B162C] cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add
+                </button>
+              </form>
+            </div>
+          </section>
+
+          {/* PANEL 2: UPLOAD THE TEST QUESTIONNAIRE */}
+          <section className="bg-white border border-stone-200 rounded-lg overflow-hidden">
+            <div className="px-4 sm:px-5 py-4 bg-[#661224] text-white border-b-2 border-[#C99422] flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-[#FBF1D6] shrink-0" />
+                  2. Upload the Test Questionnaire
+                </h2>
+                <p className="text-[11px] text-rose-100 mt-0.5">
+                  Auto-generates interactive questions from local files or Google links
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={downloadQuestionnaireTemplate}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white/10 hover:bg-white/20 text-white rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3 h-3" />
+                Template
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4">
+              <div className="inline-flex items-center p-0.5 bg-stone-200/80 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setQSourceMode('local')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
+                    qSourceMode === 'local'
+                      ? 'bg-white text-[#661224] shadow-xs'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Local File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQSourceMode('google')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
+                    qSourceMode === 'google'
+                      ? 'bg-white text-[#661224] shadow-xs'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  Google Link
+                </button>
+              </div>
+
+              {qSourceMode === 'local' ? (
+                <div
+                  onClick={() => !qLoading && qInputRef.current?.click()}
+                  className="border-2 border-dashed border-stone-300 hover:border-[#661224]/60 rounded-lg p-5 text-center cursor-pointer transition-colors"
+                >
+                  <input
+                    ref={qInputRef}
+                    type="file"
+                    accept=".pdf,.docx,.txt,.xlsx,.xls,.csv,image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleQuestionnaireLocalFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  {qLoading ? (
+                    <div className="flex flex-col items-center gap-2 text-xs text-[#661224] font-medium">
+                      <Loader2 className="w-6 h-6 animate-spin" />
+                      Auto-generating exam questions...
+                    </div>
+                  ) : (
+                    <>
+                      <Sparkles className="w-6 h-6 text-[#93640C] mx-auto" />
+                      <p className="mt-2 text-xs font-semibold text-stone-800">
+                        Upload Test Questionnaire (.docx, .pdf, .txt, .xlsx, or image)
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-stone-500">
+                        {examPackage?.questionnaireSourceName
+                          ? `Current Source: ${examPackage.questionnaireSourceName}`
+                          : 'Auto-generates choices, keys, and TOS links'}
+                      </p>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <form onSubmit={handleQuestionnaireGoogleImport} className="space-y-2.5">
+                  <label className="block text-xs font-medium text-stone-700">
+                    Paste Google Docs / Drive / Sheets Test Questionnaire Link
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="url"
+                      required
+                      value={qGoogleUrl}
+                      onChange={(e) => setQGoogleUrl(e.target.value)}
+                      placeholder="https://docs.google.com/document/d/... or drive.google.com/..."
+                      className="flex-1 min-w-0 px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={qLoading}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {qLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                      Generate Questions
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {qError && (
+                <div className="flex items-start gap-2 p-3 bg-red-50 border border-red-200 rounded text-xs text-red-800">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{qError}</span>
+                </div>
+              )}
+              {qSuccess && (
+                <div className="flex items-start gap-2 p-3 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-800">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{qSuccess}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between text-xs text-stone-600 pt-1">
+                <span>
+                  Loaded Questions: <strong className="font-mono text-[#661224]">{currentQuestions.length}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceMode('manual')}
+                  className="text-xs font-medium text-[#661224] hover:underline cursor-pointer"
+                >
+                  Open in Manual Editor →
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+};

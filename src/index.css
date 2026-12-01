@@ -1,0 +1,99 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-maroon-950: #4A0D1A;
+  --color-maroon-900: #661224;
+  --color-maroon-800: #7B162C;
+  --color-maroon-700: #911D37;
+  --color-maroon-100: #F8E8EC;
+  --color-maroon-50: #FDF5F7;
+  --color-gold-700: #93640C;
+  --color-gold-600: #B57F15;
+  --color-gold-500: #C99422;
+  --color-gold-100: #FBF1D6;
+  --color-gold-50: #FEFAEE;
+}
+
+@layer base {
+  html,
+  body {
+    overflow-x: clip;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #F9F8F7;
+    color: #1C1917;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Smooth touch scrolling for wide official assessment tables */
+.sheet-scroll {
+  -webkit-overflow-scrolling: touch;
+}
+
+.sheet-scroll::-webkit-scrollbar {
+  height: 10px;
+  width: 10px;
+}
+
+.sheet-scroll::-webkit-scrollbar-track {
+  background: #F4F0F1;
+}
+
+.sheet-scroll::-webkit-scrollbar-thumb {
+  background: #C7AEB4;
+  border-radius: 5px;
+  border: 2px solid #F4F0F1;
+}
+
+.sheet-scroll::-webkit-scrollbar-thumb:hover {
+  background: #7B162C;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media print {
+  @page {
+    size: landscape;
+    margin: 0.4in;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-full {
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+}

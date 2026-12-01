@@ -1,0 +1,1116 @@
+import * as XLSX from 'xlsx';
+import {
+  Department,
+  ExamQuestion,
+  ItemAnalysisRow,
+  SectionAssessment,
+  SHSSubjectCategory,
+  StudentExamSubmission,
+  TeacherProfile,
+  TermOption,
+  TOSEntry,
+} from '../types/assessment';
+import {
+  computeSchoolSummary,
+  computeSectionMetrics,
+  computeSectionStatsFromStudents,
+  getMasteryLabel,
+  inferDepartmentFromGrade,
+  round2,
+} from './calculations';
+
+export interface ParsedExcelResult {
+  mode: 'summary-sheet' | 'raw-scores';
+  records: SectionAssessment[];
+  sheetNames: string[];
+  warnings: string[];
+}
+
+function toNumber(val: unknown): number {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val === 'string') {
+    const cleaned = val.replace(/[%,\s]/g, '').trim();
+    if (!cleaned || cleaned === '-' || cleaned === '—') return 0;
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+function toOptionalNumber(val: unknown): number | undefined {
+  if (val === null || val === undefined) return undefined;
+  if (typeof val === 'string' && (!val.trim() || val.trim() === '-' || val.trim() === '—')) {
+    return undefined;
+  }
+  const n = toNumber(val);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function toCleanString(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  return String(val).trim();
+}
+
+function parseSubjectAndGrade(rawHeader: string, fallbackSheetName: string): {
+  subject: string;
+  gradeLevel: string;
+  department: Department;
+  subjectHeader: string;
+} {
+  const source = (rawHeader || fallbackSheetName || 'ENGLISH - 7').trim();
+  const gradeMatch = source.match(/(?:grade\s*|g\s*|-?\s*)(7|8|9|10|11|12)\b/i);
+  const gradeNum = gradeMatch ? gradeMatch[1] : '7';
+  const gradeLevel = `Grade ${gradeNum}`;
+  const department = inferDepartmentFromGrade(gradeLevel);
+
+  const subjectClean = source
+    .replace(/subject\s*[:\-]?\s*/i, '')
+    .replace(/[-–—]?\s*(?:grade\s*)?(7|8|9|10|11|12)\b/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+
+  const subject = subjectClean || 'ENGLISH';
+  const subjectHeader = `${subject} - ${gradeNum}`;
+  return { subject, gradeLevel, department, subjectHeader };
+}
+
+export function parseItemNumberList(raw: string): number[] {
+  const result = new Set<number>();
+  const parts = raw.split(/[,;&\s]+/).filter(Boolean);
+  for (const part of parts) {
+    const rangeMatch = part.match(/^(\d+)\s*[-–—to]+\s*(\d+)$/i);
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      if (start <= end && end - start <= 200) {
+        for (let i = start; i <= end; i++) result.add(i);
+      }
+    } else {
+      const n = Number(part.replace(/\D/g, ''));
+      if (Number.isFinite(n) && n > 0) result.add(n);
+    }
+  }
+  return Array.from(result).sort((a, b) => a - b);
+}
+
+/**
+ * Parses an ArrayBuffer from either a local File or a fetched Google Sheets/Drive link.
+ */
+export function parseAssessmentBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  options: {
+    term: TermOption;
+    schoolYear: string;
+    defaultTeacherId: string;
+    defaultTeacherProfile?: TeacherProfile;
+    overrideSubjectHeader?: string;
+    defaultDepartment?: Department;
+    defaultShsCategory?: SHSSubjectCategory;
+  }
+): ParsedExcelResult {
+  const workbook = XLSX.read(buffer, { type: 'array' });
+  const warnings: string[] = [];
+  const allRecords: SectionAssessment[] = [];
+  let detectedMode: 'summary-sheet' | 'raw-scores' = 'summary-sheet';
+
+  for (const sheetName of workbook.SheetNames) {
+    const sheet = workbook.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      defval: '',
+      blankrows: false,
+    });
+
+    if (!rows || rows.length < 2) continue;
+
+    const headerScan = rows
+      .slice(0, 8)
+      .map((r) => r.map((c) => toCleanString(c).toLowerCase()));
+
+    const rawRosterHeaderIdx = headerScan.findIndex(
+      (r) =>
+        r.some((c) => c.includes('student') || c.includes('learner') || c.includes('name')) &&
+        r.some((c) => c === 'score' || c.includes('raw score') || c.includes('exam score')) &&
+        !r.some((c) => c.includes('actual taker') || c.includes('min. score') || c.includes('std. dev'))
+    );
+
+    if (rawRosterHeaderIdx !== -1) {
+      detectedMode = 'raw-scores';
+      const headerRow = headerScan[rawRosterHeaderIdx];
+      const nameCol = headerRow.findIndex(
+        (c) => c.includes('student') || c.includes('learner') || c === 'name'
+      );
+      const sexCol = headerRow.findIndex((c) => c === 'sex' || c === 'gender');
+      const sectionCol = headerRow.findIndex((c) => c.includes('section'));
+      const scoreCol = headerRow.findIndex(
+        (c) => c === 'score' || c.includes('raw score') || c.includes('exam score')
+      );
+      const itemsCol = headerRow.findIndex(
+        (c) => c.includes('total item') || c.includes('max item') || c === 'items'
+      );
+      const subjectCol = headerRow.findIndex((c) => c.includes('subject'));
+
+      const grouped = new Map<string, { subjectRaw: string; students: StudentExamSubmission[] }>();
+
+      for (let i = rawRosterHeaderIdx + 1; i < rows.length; i++) {
+        const row = rows[i];
+        if (!row) continue;
+        const studentName = nameCol >= 0 ? toCleanString(row[nameCol]) : `Student ${i}`;
+        const rawScore = scoreCol >= 0 ? toOptionalNumber(row[scoreCol]) : undefined;
+        if (rawScore === undefined) continue;
+
+        const sexRaw = sexCol >= 0 ? toCleanString(row[sexCol]).toLowerCase() : 'male';
+        const sex: 'Male' | 'Female' =
+          sexRaw.startsWith('f') || sexRaw === 'girl' ? 'Female' : 'Male';
+        const sectionName =
+          sectionCol >= 0 && toCleanString(row[sectionCol])
+            ? toCleanString(row[sectionCol]).toUpperCase()
+            : '7 ALAS-AS';
+        const totalItems = itemsCol >= 0 && toNumber(row[itemsCol]) > 0 ? toNumber(row[itemsCol]) : 50;
+        const subjectRaw =
+          subjectCol >= 0 && toCleanString(row[subjectCol])
+            ? toCleanString(row[subjectCol])
+            : options.overrideSubjectHeader || sheetName;
+
+        const key = `${subjectRaw}__${sectionName}`;
+        if (!grouped.has(key)) {
+          grouped.set(key, { subjectRaw, students: [] });
+        }
+        grouped.get(key)!.students.push({
+          id: `stu-${i}-${Math.random().toString(36).slice(2, 7)}`,
+          studentName: studentName || `Student ${i}`,
+          sex,
+          score: rawScore,
+          totalItems,
+        });
+      }
+
+      grouped.forEach(({ subjectRaw, students }, mapKey) => {
+        const sectionName = mapKey.split('__')[1];
+        const parsedSubject = parseSubjectAndGrade(subjectRaw, sheetName);
+        const stats = computeSectionStatsFromStudents(students);
+        const dept = options.defaultDepartment || parsedSubject.department;
+
+        allRecords.push({
+          id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          subject: parsedSubject.subject,
+          department: dept,
+          gradeLevel: parsedSubject.gradeLevel,
+          shsCategory: dept === 'SHS' ? options.defaultShsCategory || 'Core Subject' : undefined,
+          subjectHeader: parsedSubject.subjectHeader,
+          term: options.term,
+          schoolYear: options.schoolYear,
+          section: sectionName,
+          teacherId: options.defaultTeacherId,
+          teacherProfile: options.defaultTeacherProfile ?? {
+            name: '',
+            age: '',
+            sex: '',
+            civilStatus: '',
+            educationalAttainment: '',
+            position: '',
+            ipcrfSchoolYear: 'SY 2025-2026',
+            ipcrfRating: '',
+          },
+          examStatus: 'completed',
+          totalItems: stats.totalItems,
+          actualTakers: stats.actualTakers,
+          minScore: stats.minScore,
+          maxScore: stats.maxScore,
+          average: stats.average,
+          median: stats.median,
+          stdDeviation: stats.stdDeviation,
+          mps: stats.mps,
+          proficiency: stats.proficiency,
+          studentSubmissions: students,
+          sourceFileName: fileName,
+          updatedAt: new Date().toISOString(),
+        });
+      });
+
+      continue;
+    }
+
+    // Mode 1: Barobo NHS Multi-Header Summary Sheet
+    let detectedSubjectTitle = options.overrideSubjectHeader || '';
+    if (!detectedSubjectTitle) {
+      for (let r = 0; r < Math.min(3, rows.length); r++) {
+        const firstNonEmpty = rows[r].find((c) => {
+          const s = toCleanString(c);
+          return s.length > 0 && !/sections|name of subject|profile|male|female/i.test(s);
+        });
+        if (firstNonEmpty) {
+          detectedSubjectTitle = toCleanString(firstNonEmpty);
+          break;
+        }
+      }
+    }
+    const parsedSubj = parseSubjectAndGrade(detectedSubjectTitle, sheetName);
+
+    let headerRowIndex = -1;
+    for (let r = 0; r < Math.min(10, rows.length); r++) {
+      const lowered = rows[r].map((c) => toCleanString(c).toLowerCase());
+      if (
+        lowered.some((c) => c.includes('section')) &&
+        lowered.some(
+          (c) =>
+            c.includes('actual taker') ||
+            c.includes('min') ||
+            c.includes('mps') ||
+            c.includes('mean percentage')
+        )
+      ) {
+        headerRowIndex = r;
+        break;
+      }
+    }
+
+    if (headerRowIndex === -1) {
+      warnings.push(
+        `Sheet "${sheetName}" did not match standard Barobo NHS summary headers and was skipped.`
+      );
+      continue;
+    }
+
+    const headerRow1 = rows[headerRowIndex] || [];
+    const headerRow2 = rows[headerRowIndex + 1] || [];
+    const headerRow3 = rows[headerRowIndex + 2] || [];
+
+    const maxCols = Math.max(headerRow1.length, headerRow2.length, headerRow3.length);
+    const colText = (colIdx: number) =>
+      [headerRow1[colIdx], headerRow2[colIdx], headerRow3[colIdx]]
+        .map((c) => toCleanString(c).toLowerCase())
+        .join(' | ');
+
+    const findCol = (predicate: (txt: string, idx: number) => boolean, startFrom = 0) => {
+      for (let c = startFrom; c < maxCols; c++) {
+        if (predicate(colText(c), c)) return c;
+      }
+      return -1;
+    };
+
+    const sectionCol = findCol((t) => t.includes('section'));
+    const teacherNameCol = findCol((t) => t.includes('name of subject') || t.includes('teacher'));
+    const ageCol = findCol((t) => /\bage\b/.test(t));
+    const sexCol = findCol((t, i) => /\bsex\b/.test(t) && i < 12);
+    const civilCol = findCol((t) => t.includes('civil'));
+    const educCol = findCol((t) => t.includes('educational') || t.includes('attainment'));
+    const posCol = findCol((t) => t.includes('position'));
+    const ipcrfCol = findCol((t) => t.includes('ipcrf') || t.includes('adjectival'));
+
+    const actualTakersCol = findCol((t) => t.includes('actual taker'));
+    const minCol = findCol((t) => t.includes('min'));
+    const maxCol = findCol((t) => t.includes('max'));
+    const avgCol = findCol((t) => t.includes('average') || t.includes('mean score'));
+    const medCol = findCol((t) => t.includes('median'));
+    const sdCol = findCol((t) => t.includes('std') || t.includes('deviation'));
+    const mpsCol = findCol((t) => t.includes('mps') || t.includes('mean percentage'));
+
+    const maleCols: number[] = [];
+    const searchStart = mpsCol >= 0 ? mpsCol + 1 : 10;
+    for (let c = searchStart; c < maxCols; c++) {
+      const cell2 = toCleanString(headerRow2[c]).toLowerCase();
+      const cell3 = toCleanString(headerRow3[c]).toLowerCase();
+      const cell1 = toCleanString(headerRow1[c]).toLowerCase();
+      if (cell3 === 'male' || cell2 === 'male' || cell1 === 'male') {
+        maleCols.push(c);
+      }
+    }
+
+    const fallbackMaleCols =
+      maleCols.length >= 5
+        ? maleCols.slice(0, 5)
+        : [
+            searchStart + 1,
+            searchStart + 5,
+            searchStart + 9,
+            searchStart + 13,
+            searchStart + 17,
+          ];
+
+    const lastBandEnd = fallbackMaleCols[4] + 3;
+    const totalNCol = findCol(
+      (t, i) => i > lastBandEnd && t.includes('total n') && !t.includes('%'),
+      lastBandEnd + 1
+    );
+    const totalNPctCol = findCol(
+      (t, i) => i > lastBandEnd && (t.includes('total n (%)') || t.includes('percentage of')),
+      lastBandEnd + 1
+    );
+    const pScoreCol = findCol((t) => t.includes('p-score') || t.includes('pscore'), lastBandEnd);
+    const skewnessCol = findCol((t) => t.includes('skewness'), lastBandEnd);
+
+    let dataStartRow = headerRowIndex + 1;
+    while (dataStartRow < rows.length) {
+      const rowJoined = rows[dataStartRow]
+        .map((c) => toCleanString(c).toLowerCase())
+        .join(' ');
+      if (
+        rowJoined.includes('highly proficient') ||
+        rowJoined.includes('educational attainment') ||
+        rowJoined.includes('male') ||
+        rowJoined.includes('takers')
+      ) {
+        dataStartRow++;
+      } else {
+        break;
+      }
+    }
+
+    for (let r = dataStartRow; r < rows.length; r++) {
+      const row = rows[r];
+      if (!row) continue;
+      const sectionVal = sectionCol >= 0 ? toCleanString(row[sectionCol]) : toCleanString(row[0]);
+      if (!sectionVal) continue;
+      if (/^(total|summary|average|school|grand total|mean)/i.test(sectionVal)) continue;
+
+      const actualTakers = actualTakersCol >= 0 ? Math.round(toNumber(row[actualTakersCol])) : 0;
+      const minScore = minCol >= 0 ? round2(toNumber(row[minCol])) : 0;
+      const maxScore = maxCol >= 0 ? round2(toNumber(row[maxCol])) : 0;
+      const average = avgCol >= 0 ? round2(toNumber(row[avgCol])) : 0;
+      const median = medCol >= 0 ? round2(toNumber(row[medCol])) : 0;
+      const stdDeviation = sdCol >= 0 ? round2(toNumber(row[sdCol])) : 0;
+      const mps = mpsCol >= 0 ? round2(toNumber(row[mpsCol])) : 0;
+
+      const bandCounts = fallbackMaleCols.map((mCol) => {
+        const male = Math.max(0, Math.round(toNumber(row[mCol])));
+        const female = Math.max(0, Math.round(toNumber(row[mCol + 1])));
+        const pctRaw = toOptionalNumber(row[mCol + 3]);
+        return { male, female, pctRaw };
+      });
+
+      const profSum = bandCounts.reduce((s, b) => s + b.male + b.female, 0);
+      const effectiveTakers = actualTakers > 0 ? actualTakers : profSum;
+
+      const inferredTotalItems =
+        mps > 0 && average > 0 ? Math.max(Math.round((average / mps) * 100), Math.ceil(maxScore)) : 50;
+
+      const teacherName = teacherNameCol >= 0 ? toCleanString(row[teacherNameCol]) : '';
+
+      const rawUploaded = {
+        hpPct: bandCounts[0]?.pctRaw,
+        pPct: bandCounts[1]?.pctRaw,
+        npPct: bandCounts[2]?.pctRaw,
+        lpPct: bandCounts[3]?.pctRaw,
+        notPPct: bandCounts[4]?.pctRaw,
+        totalN: totalNCol >= 0 ? toOptionalNumber(row[totalNCol]) : undefined,
+        totalNPct: totalNPctCol >= 0 ? toOptionalNumber(row[totalNPctCol]) : undefined,
+        pScore: pScoreCol >= 0 ? toOptionalNumber(row[pScoreCol]) : undefined,
+        skewness: skewnessCol >= 0 ? toOptionalNumber(row[skewnessCol]) : undefined,
+      };
+
+      const hasAnyData = effectiveTakers > 0 || mps > 0 || profSum > 0;
+      const dept = options.defaultDepartment || parsedSubj.department;
+
+      allRecords.push({
+        id: `imp-${Date.now()}-${r}-${Math.random().toString(36).slice(2, 6)}`,
+        subject: parsedSubj.subject,
+        department: dept,
+        gradeLevel: parsedSubj.gradeLevel,
+        shsCategory: dept === 'SHS' ? options.defaultShsCategory || 'Core Subject' : undefined,
+        subjectHeader: parsedSubj.subjectHeader,
+        term: options.term,
+        schoolYear: options.schoolYear,
+        section: sectionVal.toUpperCase(),
+        teacherId: options.defaultTeacherId,
+        teacherProfile: {
+          name: teacherName || options.defaultTeacherProfile?.name || '',
+          age: (ageCol >= 0 ? toCleanString(row[ageCol]) : '') || options.defaultTeacherProfile?.age || '',
+          sex: (sexCol >= 0 ? toCleanString(row[sexCol]) : '') || options.defaultTeacherProfile?.sex || '',
+          civilStatus:
+            (civilCol >= 0 ? toCleanString(row[civilCol]) : '') ||
+            options.defaultTeacherProfile?.civilStatus ||
+            '',
+          educationalAttainment:
+            (educCol >= 0 ? toCleanString(row[educCol]) : '') ||
+            options.defaultTeacherProfile?.educationalAttainment ||
+            '',
+          position:
+            (posCol >= 0 ? toCleanString(row[posCol]) : '') ||
+            options.defaultTeacherProfile?.position ||
+            '',
+          ipcrfSchoolYear: options.defaultTeacherProfile?.ipcrfSchoolYear || 'SY 2025-2026',
+          ipcrfRating:
+            (ipcrfCol >= 0 ? toCleanString(row[ipcrfCol]) : '') ||
+            options.defaultTeacherProfile?.ipcrfRating ||
+            '',
+        },
+        examStatus: hasAnyData ? 'completed' : 'pending',
+        totalItems: inferredTotalItems,
+        actualTakers: effectiveTakers,
+        minScore,
+        maxScore,
+        average,
+        median,
+        stdDeviation,
+        mps,
+        proficiency: {
+          highlyProficient: { male: bandCounts[0].male, female: bandCounts[0].female },
+          proficient: { male: bandCounts[1].male, female: bandCounts[1].female },
+          nearlyProficient: { male: bandCounts[2].male, female: bandCounts[2].female },
+          lowProficient: { male: bandCounts[3].male, female: bandCounts[3].female },
+          notProficient: { male: bandCounts[4].male, female: bandCounts[4].female },
+        },
+        sourceFileName: fileName,
+        updatedAt: new Date().toISOString(),
+        rawUploaded,
+      });
+    }
+  }
+
+  return {
+    mode: detectedMode,
+    records: allRecords,
+    sheetNames: workbook.SheetNames,
+    warnings,
+  };
+}
+
+export async function parseAssessmentExcelFile(
+  file: File,
+  options: {
+    term: TermOption;
+    schoolYear: string;
+    defaultTeacherId: string;
+    defaultTeacherProfile?: TeacherProfile;
+    overrideSubjectHeader?: string;
+    defaultDepartment?: Department;
+    defaultShsCategory?: SHSSubjectCategory;
+  }
+): Promise<ParsedExcelResult> {
+  const buffer = await file.arrayBuffer();
+  return parseAssessmentBuffer(buffer, file.name, options);
+}
+
+/**
+ * Direct client-side spreadsheet parser for structured TOS Excel/CSV files
+ */
+export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
+  const wb = XLSX.read(buffer, { type: 'array' });
+  const sheet = wb.Sheets[wb.SheetNames[0]];
+  const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+    header: 1,
+    defval: '',
+    blankrows: false,
+  });
+  if (rows.length < 2) return [];
+
+  let headerIdx = 0;
+  for (let i = 0; i < Math.min(6, rows.length); i++) {
+    const joined = rows[i].map((c) => toCleanString(c).toLowerCase()).join(' ');
+    if (joined.includes('competenc') || joined.includes('item')) {
+      headerIdx = i;
+      break;
+    }
+  }
+
+  const headers = rows[headerIdx].map((c) => toCleanString(c).toLowerCase());
+  const codeCol = headers.findIndex((h) => h.includes('code'));
+  const compCol = headers.findIndex(
+    (h) => h.includes('competenc') || h.includes('topic') || h.includes('objective')
+  );
+  const itemCol = headers.findIndex(
+    (h) => h.includes('item') || h.includes('placement') || h.includes('number')
+  );
+  const levelCol = headers.findIndex(
+    (h) => h.includes('cognitive') || h.includes('domain') || h.includes('level')
+  );
+
+  const entries: TOSEntry[] = [];
+  for (let r = headerIdx + 1; r < rows.length; r++) {
+    const row = rows[r];
+    const comp = compCol >= 0 ? toCleanString(row[compCol]) : toCleanString(row[1] ?? row[0]);
+    const itemRaw = itemCol >= 0 ? toCleanString(row[itemCol]) : toCleanString(row[2] ?? row[1]);
+    if (!comp) continue;
+    const itemNumbers = parseItemNumberList(itemRaw);
+    if (itemNumbers.length === 0) continue;
+
+    entries.push({
+      id: `tos-xl-${r}-${Date.now()}`,
+      competencyCode: codeCol >= 0 ? toCleanString(row[codeCol]) : '',
+      competency: comp,
+      itemNumbers,
+      cognitiveLevel: levelCol >= 0 ? toCleanString(row[levelCol]) || 'Understanding' : 'Understanding',
+    });
+  }
+  return entries;
+}
+
+/**
+ * Direct client-side spreadsheet parser for structured Questionnaire Excel/CSV files
+ */
+export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQuestion[] {
+  const wb = XLSX.read(buffer, { type: 'array' });
+  const sheet = wb.Sheets[wb.SheetNames[0]];
+  const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+    header: 1,
+    defval: '',
+    blankrows: false,
+  });
+  if (rows.length < 2) return [];
+
+  let headerIdx = 0;
+  for (let i = 0; i < Math.min(6, rows.length); i++) {
+    const joined = rows[i].map((c) => toCleanString(c).toLowerCase()).join(' ');
+    if (joined.includes('question') && (joined.includes('answer') || joined.includes('choice'))) {
+      headerIdx = i;
+      break;
+    }
+  }
+
+  const headers = rows[headerIdx].map((c) => toCleanString(c).toLowerCase());
+  const numCol = headers.findIndex((h) => h.includes('item') || h === '#' || h === 'no');
+  const qCol = headers.findIndex((h) => h.includes('question'));
+  const aCol = headers.findIndex((h) => h === 'a' || h.includes('choice a') || h.includes('option a'));
+  const bCol = headers.findIndex((h) => h === 'b' || h.includes('choice b') || h.includes('option b'));
+  const cCol = headers.findIndex((h) => h === 'c' || h.includes('choice c') || h.includes('option c'));
+  const dCol = headers.findIndex((h) => h === 'd' || h.includes('choice d') || h.includes('option d'));
+  const ansCol = headers.findIndex((h) => h.includes('answer') || h.includes('key'));
+  const compCol = headers.findIndex((h) => h.includes('competenc'));
+
+  if (qCol < 0 || aCol < 0 || bCol < 0) return [];
+
+  const questions: ExamQuestion[] = [];
+  for (let r = headerIdx + 1; r < rows.length; r++) {
+    const row = rows[r];
+    const qText = toCleanString(row[qCol]);
+    if (!qText) continue;
+    const itemNum = numCol >= 0 && toNumber(row[numCol]) > 0 ? Math.round(toNumber(row[numCol])) : questions.length + 1;
+    const rawAns = ansCol >= 0 ? toCleanString(row[ansCol]).toUpperCase().charAt(0) : 'A';
+    const correctAnswer: 'A' | 'B' | 'C' | 'D' =
+      rawAns === 'B' || rawAns === 'C' || rawAns === 'D' ? rawAns : 'A';
+
+    questions.push({
+      id: `q-xl-${r}-${Date.now()}`,
+      itemNumber: itemNum,
+      questionText: qText,
+      choices: {
+        A: toCleanString(row[aCol]) || 'Option A',
+        B: toCleanString(row[bCol]) || 'Option B',
+        C: cCol >= 0 ? toCleanString(row[cCol]) || 'Option C' : 'Option C',
+        D: dCol >= 0 ? toCleanString(row[dCol]) || 'Option D' : 'Option D',
+      },
+      correctAnswer,
+      competency: compCol >= 0 ? toCleanString(row[compCol]) : '',
+    });
+  }
+  return questions;
+}
+
+function buildOfficialSubjectWorksheet(
+  subjectHeader: string,
+  term: string,
+  schoolYear: string,
+  records: SectionAssessment[],
+  useRawUploaded = false
+): XLSX.WorkSheet {
+  const ipcrfSyLabel = records[0]?.teacherProfile.ipcrfSchoolYear || 'SY 2025-2026';
+  const row0 = new Array(39).fill('');
+  row0[0] = `${subjectHeader} — ${term} | ${schoolYear} (Barobo National High School)`;
+
+  const row1 = [
+    'SECTIONS',
+    'NAME OF SUBJECT TEACHERS',
+    'PROFILE OF SUBJECT TEACHERS',
+    '',
+    '',
+    '',
+    '',
+    '',
+    'Actual Takers',
+    'Min. Score',
+    'Max. Score',
+    'Average',
+    'Median',
+    'Std. Deviation',
+    'Mean Percentage Score (MPS)',
+    'PROFICIENCY LEVELS',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    'TOTAL N OF TAKERS',
+    'PERCENTAGE OF TOTAL TAKERS (%)',
+    'P-SCORE',
+    'SKEWNESS',
+  ];
+
+  const row2 = [
+    '',
+    '',
+    'AGE',
+    'SEX',
+    'CIVIL STATUS',
+    'EDUCATIONAL ATTAINMENT',
+    'POSITION',
+    `IPCRF ADJECTIVAL RATING (${ipcrfSyLabel})`,
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    'Highly Proficient (100%-90%)',
+    '',
+    '',
+    '',
+    'Proficient (89%-75%)',
+    '',
+    '',
+    '',
+    'Nearly Proficient (74%-50%)',
+    '',
+    '',
+    '',
+    'Low Proficient (49%-25%)',
+    '',
+    '',
+    '',
+    'Not Proficient (24%-0%)',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+  ];
+
+  const row3 = [
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    'MALE',
+    'FEMALE',
+    'TOTAL N',
+    '%',
+    'MALE',
+    'FEMALE',
+    'TOTAL N',
+    '%',
+    'MALE',
+    'FEMALE',
+    'TOTAL N',
+    '%',
+    'MALE',
+    'FEMALE',
+    'TOTAL N',
+    '%',
+    'MALE',
+    'FEMALE',
+    'TOTAL N',
+    '%',
+    '',
+    '',
+    '',
+    '',
+  ];
+
+  const dataRows = records.map((rec) => {
+    const computed = computeSectionMetrics(rec, useRawUploaded);
+    const b = computed.bands;
+    return [
+      rec.section,
+      rec.teacherProfile.name || '—',
+      rec.teacherProfile.age || '—',
+      rec.teacherProfile.sex || '—',
+      rec.teacherProfile.civilStatus || '—',
+      rec.teacherProfile.educationalAttainment || '—',
+      rec.teacherProfile.position || '—',
+      rec.teacherProfile.ipcrfRating
+        ? `${rec.teacherProfile.ipcrfRating} (${rec.teacherProfile.ipcrfSchoolYear || 'SY 2025-2026'})`
+        : '—',
+      rec.actualTakers,
+      rec.minScore,
+      rec.maxScore,
+      rec.average,
+      rec.median,
+      rec.stdDeviation,
+      round2(rec.mps),
+      b[0].male,
+      b[0].female,
+      b[0].totalN,
+      round2(b[0].percentage),
+      b[1].male,
+      b[1].female,
+      b[1].totalN,
+      round2(b[1].percentage),
+      b[2].male,
+      b[2].female,
+      b[2].totalN,
+      round2(b[2].percentage),
+      b[3].male,
+      b[3].female,
+      b[3].totalN,
+      round2(b[3].percentage),
+      b[4].male,
+      b[4].female,
+      b[4].totalN,
+      round2(b[4].percentage),
+      round2(computed.totalNOfTakers),
+      round2(computed.percentageOfTotalTakers),
+      round2(computed.pScore),
+      round2(computed.skewness),
+    ];
+  });
+
+  const ws = XLSX.utils.aoa_to_sheet([row0, row1, row2, row3, ...dataRows]);
+  ws['!merges'] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 38 } },
+    { s: { r: 1, c: 2 }, e: { r: 1, c: 7 } },
+    { s: { r: 1, c: 15 }, e: { r: 1, c: 34 } },
+    { s: { r: 2, c: 15 }, e: { r: 2, c: 18 } },
+    { s: { r: 2, c: 19 }, e: { r: 2, c: 22 } },
+    { s: { r: 2, c: 23 }, e: { r: 2, c: 26 } },
+    { s: { r: 2, c: 27 }, e: { r: 2, c: 30 } },
+    { s: { r: 2, c: 31 }, e: { r: 2, c: 34 } },
+  ];
+  return ws;
+}
+
+export function exportSubjectToExcel(
+  subjectHeader: string,
+  term: string,
+  schoolYear: string,
+  records: SectionAssessment[],
+  useRawUploaded = false
+): void {
+  const wb = XLSX.utils.book_new();
+  const ws = buildOfficialSubjectWorksheet(
+    subjectHeader,
+    term,
+    schoolYear,
+    records,
+    useRawUploaded
+  );
+  const safeSheet = subjectHeader.replace(/[\\/?*[\]]/g, '').slice(0, 31) || 'Assessment';
+  XLSX.utils.book_append_sheet(wb, ws, safeSheet);
+  const fileName = `BAROBO_NHS_${safeSheet.replace(/\s+/g, '_')}_${term.replace(/\s+/g, '_')}.xlsx`;
+  XLSX.writeFile(wb, fileName);
+}
+
+export function exportConsolidatedToExcel(
+  records: SectionAssessment[],
+  term: string,
+  schoolYear: string,
+  useRawUploaded = false
+): void {
+  const wb = XLSX.utils.book_new();
+  const summary = computeSchoolSummary(records, useRawUploaded);
+
+  const headerRows = [
+    [`SUKOD PORTAL — CONSOLIDATED ASSESSMENT RESULTS | ${term} | ${schoolYear} | BAROBO NATIONAL HIGH SCHOOL`],
+    [
+      '#',
+      'DEPT',
+      'SHS CATEGORY',
+      'SUBJECT',
+      'YEAR LEVEL',
+      'SECTION',
+      'ACTUAL TAKERS',
+      'MPS (%)',
+      'P-SCORE (%)',
+      'SKEWNESS',
+      'HP MALE',
+      'HP FEMALE',
+      'HP TOTAL N',
+      'HP (%)',
+      'P MALE',
+      'P FEMALE',
+      'P TOTAL N',
+      'P (%)',
+      'NP MALE',
+      'NP FEMALE',
+      'NP TOTAL N',
+      'NP (%)',
+      'LP MALE',
+      'LP FEMALE',
+      'LP TOTAL N',
+      'LP (%)',
+      'NOT P MALE',
+      'NOT P FEMALE',
+      'NOT P TOTAL N',
+      'NOT P (%)',
+    ],
+  ];
+
+  const rows = records.map((rec, idx) => {
+    if (rec.examStatus === 'pending') {
+      return [
+        idx + 1,
+        rec.department,
+        rec.shsCategory || '—',
+        rec.subject,
+        rec.gradeLevel,
+        rec.section,
+        '—',
+        '—',
+        '—',
+        '—',
+        ...new Array(20).fill('—'),
+      ];
+    }
+    const m = computeSectionMetrics(rec, useRawUploaded);
+    return [
+      idx + 1,
+      rec.department,
+      rec.shsCategory || '—',
+      rec.subject,
+      rec.gradeLevel,
+      rec.section,
+      rec.actualTakers,
+      round2(m.mps),
+      round2(m.pScore),
+      round2(m.skewness),
+      m.bands[0].male,
+      m.bands[0].female,
+      m.bands[0].totalN,
+      round2(m.bands[0].percentage),
+      m.bands[1].male,
+      m.bands[1].female,
+      m.bands[1].totalN,
+      round2(m.bands[1].percentage),
+      m.bands[2].male,
+      m.bands[2].female,
+      m.bands[2].totalN,
+      round2(m.bands[2].percentage),
+      m.bands[3].male,
+      m.bands[3].female,
+      m.bands[3].totalN,
+      round2(m.bands[3].percentage),
+      m.bands[4].male,
+      m.bands[4].female,
+      m.bands[4].totalN,
+      round2(m.bands[4].percentage),
+    ];
+  });
+
+  const bt = summary.bandTotals;
+  const summaryRow = [
+    '',
+    'SCHOOL-WIDE',
+    'SUMMARY',
+    `${summary.completedSections}/${summary.totalSections} Conducted`,
+    `Total Takers: ${summary.totalTakers}`,
+    '',
+    round2(summary.avgTakers),
+    round2(summary.avgMps),
+    round2(summary.avgPScore),
+    round2(summary.avgSkewness),
+    bt.highlyProficient.male,
+    bt.highlyProficient.female,
+    bt.highlyProficient.totalN,
+    round2(bt.highlyProficient.pct),
+    bt.proficient.male,
+    bt.proficient.female,
+    bt.proficient.totalN,
+    round2(bt.proficient.pct),
+    bt.nearlyProficient.male,
+    bt.nearlyProficient.female,
+    bt.nearlyProficient.totalN,
+    round2(bt.nearlyProficient.pct),
+    bt.lowProficient.male,
+    bt.lowProficient.female,
+    bt.lowProficient.totalN,
+    round2(bt.lowProficient.pct),
+    bt.notProficient.male,
+    bt.notProficient.female,
+    bt.notProficient.totalN,
+    round2(bt.notProficient.pct),
+  ];
+
+  const wsConsolidated = XLSX.utils.aoa_to_sheet([...headerRows, ...rows, summaryRow]);
+  wsConsolidated['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 29 } }];
+  XLSX.utils.book_append_sheet(wb, wsConsolidated, 'CONSOLIDATED SUMMARY');
+
+  const bySubject = new Map<string, SectionAssessment[]>();
+  records
+    .filter((r) => r.examStatus === 'completed')
+    .forEach((r) => {
+      const list = bySubject.get(r.subjectHeader) ?? [];
+      list.push(r);
+      bySubject.set(r.subjectHeader, list);
+    });
+
+  bySubject.forEach((subjRecords, subjHeader) => {
+    const ws = buildOfficialSubjectWorksheet(
+      subjHeader,
+      term,
+      schoolYear,
+      subjRecords,
+      useRawUploaded
+    );
+    const safeName = subjHeader.replace(/[\\/?*[\]]/g, '').slice(0, 31);
+    XLSX.utils.book_append_sheet(wb, ws, safeName);
+  });
+
+  XLSX.writeFile(
+    wb,
+    `BAROBO_NHS_CONSOLIDATED_${term.replace(/\s+/g, '_')}_${schoolYear.replace(/\s+/g, '')}.xlsx`
+  );
+}
+
+export function exportItemAnalysisToExcel(
+  rows: ItemAnalysisRow[],
+  title: string,
+  term: string,
+  schoolYear: string
+): void {
+  const wb = XLSX.utils.book_new();
+  const sheetRows = [
+    [`BAROBO NATIONAL HIGH SCHOOL — ITEM ANALYSIS REPORT | ${title} | ${term} | ${schoolYear}`],
+    [
+      'Department',
+      'Grade Level',
+      'SHS Subject Category',
+      'Subject',
+      'Item #',
+      'Competency Code',
+      'Learning Competency (from TOS)',
+      'Cognitive Level',
+      'Correct Responses',
+      'Total Takers',
+      'Mastery (%)',
+      'Classification Indicator',
+    ],
+    ...rows.map((r) => [
+      r.department,
+      r.gradeLevel,
+      r.shsCategory || '—',
+      r.subjectHeader,
+      r.itemNumber,
+      r.competencyCode,
+      r.competency,
+      r.cognitiveLevel,
+      r.correctCount,
+      r.totalTakers,
+      round2(r.masteryPct),
+      getMasteryLabel(r.status),
+    ]),
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(sheetRows);
+  ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } }];
+  XLSX.utils.book_append_sheet(wb, ws, 'ITEM ANALYSIS');
+  XLSX.writeFile(
+    wb,
+    `BAROBO_NHS_ITEM_ANALYSIS_${title.replace(/[^a-zA-Z0-9]+/g, '_')}_${term.replace(/\s+/g, '_')}.xlsx`
+  );
+}
+
+export function downloadOfficialTemplate(): void {
+  const sampleRecord: SectionAssessment = {
+    id: 'template-sample',
+    subject: 'ENGLISH',
+    department: 'JHS',
+    gradeLevel: 'Grade 7',
+    subjectHeader: 'ENGLISH - 7',
+    term: 'Term 1',
+    schoolYear: 'SY 2026–2027',
+    section: '7 ALAS-AS',
+    teacherId: 'teacher-english',
+    teacherProfile: {
+      name: 'Elena M. Reyes',
+      age: '34',
+      sex: 'Female',
+      civilStatus: 'Married',
+      educationalAttainment: 'MAEd English',
+      position: 'Teacher III',
+      ipcrfSchoolYear: 'SY 2025-2026',
+      ipcrfRating: 'Very Satisfactory',
+    },
+    examStatus: 'completed',
+    totalItems: 50,
+    actualTakers: 34,
+    minScore: 12,
+    maxScore: 46,
+    average: 29,
+    median: 28,
+    stdDeviation: 9,
+    mps: 58,
+    proficiency: {
+      highlyProficient: { male: 1, female: 2 },
+      proficient: { male: 1, female: 3 },
+      nearlyProficient: { male: 11, female: 5 },
+      lowProficient: { male: 3, female: 6 },
+      notProficient: { male: 2, female: 0 },
+    },
+    updatedAt: new Date().toISOString(),
+  };
+
+  exportSubjectToExcel('ENGLISH - 7', 'Term 1', 'SY 2026–2027', [sampleRecord], false);
+}
+
+export function downloadTOSTemplate(): void {
+  const wb = XLSX.utils.book_new();
+  const rows = [
+    ['Competency Code', 'Learning Competency', 'Item Placement', 'Cognitive Level'],
+    ['EN7RC-I-a-7', 'Use appropriate reading strategies to meet reading goals', '1-2', 'Understanding'],
+    ['EN7V-I-a-22', 'Distinguish between slang and colloquial expressions in conversations', '3-4', 'Analyzing'],
+    ['EN7G-I-a-11', 'Observe correct subject-verb agreement in sentences', '5-6', 'Applying'],
+    ['EN7LT-I-a-1', 'Discover literature as a means of connecting to a significant past', '7-8', 'Understanding'],
+    ['EN7WC-I-a-4', 'Distinguish between oral and written language use', '9-10', 'Evaluating'],
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  XLSX.utils.book_append_sheet(wb, ws, 'TOS Template');
+  XLSX.writeFile(wb, 'BAROBO_NHS_TOS_Template.xlsx');
+}
+
+export function downloadQuestionnaireTemplate(): void {
+  const wb = XLSX.utils.book_new();
+  const rows = [
+    ['Item #', 'Question', 'Choice A', 'Choice B', 'Choice C', 'Choice D', 'Answer', 'Competency'],
+    [
+      1,
+      'Which reading strategy is best used when looking for a specific date or name in a passage?',
+      'Skimming',
+      'Scanning',
+      'Extensive reading',
+      'Paraphrasing',
+      'B',
+      'Use appropriate reading strategies to meet reading goals',
+    ],
+    [
+      2,
+      'Which sentence observes correct subject-verb agreement?',
+      'The students studies hard every day.',
+      'Each of the books are on the shelf.',
+      'Neither the teacher nor the learners were late.',
+      'The bouquet of roses smell sweet.',
+      'C',
+      'Observe correct subject-verb agreement in sentences',
+    ],
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Test Questionnaire');
+  XLSX.writeFile(wb, 'BAROBO_NHS_Questionnaire_Template.xlsx');
+}
