@@ -1,14 +1,51 @@
-import { initializeApp } from 'firebase/app';
+import { FirebaseOptions, getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  Firestore,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'blesstajale@gmail.com';
 
-const app = initializeApp(firebaseConfig);
+// Build a clean, SDK-compliant FirebaseOptions object (omitting empty/non-SDK keys)
+const firebaseOptions: FirebaseOptions = {
+  apiKey: firebaseConfig.apiKey,
+  authDomain: firebaseConfig.authDomain,
+  projectId: firebaseConfig.projectId,
+  storageBucket: firebaseConfig.storageBucket,
+  messagingSenderId: firebaseConfig.messagingSenderId,
+  appId: firebaseConfig.appId,
+  ...(firebaseConfig.measurementId
+    ? { measurementId: firebaseConfig.measurementId }
+    : {}),
+};
 
-// Connect to the provisioned named Firestore database
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// Reuse existing default app on module reloads to prevent app/duplicate-app errors
+export const app =
+  getApps().length > 0 ? getApp() : initializeApp(firebaseOptions);
+
+// Connect to the provisioned named Firestore database with auto-detected long polling
+// for reliable connectivity inside iframes and restricted school networks
+function createFirestoreInstance(): Firestore {
+  const databaseId = firebaseConfig.firestoreDatabaseId;
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+      },
+      databaseId
+    );
+  } catch {
+    return getFirestore(app, databaseId);
+  }
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -27,16 +64,16 @@ export interface FirestoreErrorInfo {
   operationType: OperationType;
   path: string | null;
   authInfo: {
-    userId: string | undefined;
-    email: string | null | undefined;
-    emailVerified: boolean | undefined;
-    isAnonymous: boolean | undefined;
-    tenantId: string | null | undefined;
-    providerInfo: {
-      providerId: string;
-      displayName: string | null;
-      email: string | null;
-      photoUrl: string | null;
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      displayName?: string | null;
+      email?: string | null;
+      photoUrl?: string | null;
     }[];
   };
 }
@@ -55,7 +92,7 @@ export function handleFirestoreError(
       isAnonymous: auth.currentUser?.isAnonymous,
       tenantId: auth.currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData.map((provider) => ({
+        auth.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           displayName: provider.displayName,
           email: provider.email,
@@ -81,7 +118,7 @@ async function testConnection() {
         'Please check your Firebase configuration. Firestore client appears offline.'
       );
     }
-    // Other errors (like permission-denied on /test/connection) confirm server connectivity
+    // Permission-denied on /test/connection confirms live server connectivity
   }
 }
 

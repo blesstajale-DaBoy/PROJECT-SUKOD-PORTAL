@@ -1,25 +1,30 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import { User } from 'firebase/auth';
 import {
   AlertTriangle,
   Cloud,
   CloudOff,
+  Eye,
+  EyeOff,
   GraduationCap,
   KeyRound,
   LogIn,
   RotateCcw,
   ShieldCheck,
+  UserPlus,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { StudentRecord, UserAccount } from '../types/assessment';
+import { Department, StudentRecord, UserAccount } from '../types/assessment';
 import { CloudSyncStatus } from '../services/cloudSyncService';
+import { ChangePasswordModal } from './ChangePasswordModal';
 
 interface GrenadeLoginScreenProps {
   schoolYear: string;
   accounts: UserAccount[];
   students: StudentRecord[];
+  availableSubjects: string[];
   firebaseUser: User | null;
   cloudStatus: CloudSyncStatus;
   authLoading: boolean;
@@ -28,6 +33,24 @@ interface GrenadeLoginScreenProps {
   onGoogleSignOut: () => Promise<void>;
   onEnterAsStaff: (accountId: string) => void;
   onEnterAsStudent: (student: StudentRecord) => void;
+  onCreateAccountAndLogin: (account: UserAccount) => void;
+  onUpdateAccountPassword: (
+    accountId: string,
+    payload: {
+      email: string;
+      passwordHash: string;
+      passwordUpdatedAt: string;
+      emailMessage: string;
+    }
+  ) => void;
+  onUpdateStudentPassword: (
+    studentId: string,
+    payload: {
+      email: string;
+      passwordHash: string;
+      emailMessage: string;
+    }
+  ) => void;
 }
 
 type GrenadePhase = 'armed' | 'detonating' | 'revealed';
@@ -120,10 +143,25 @@ function playTacticalBlastAudio(muted: boolean) {
   }
 }
 
+function findAccountByEmail(
+  accounts: UserAccount[],
+  rawEmail: string
+): UserAccount | undefined {
+  const clean = rawEmail.trim().toLowerCase();
+  if (!clean) return undefined;
+  const direct = accounts.find((a) => (a.email || '').trim().toLowerCase() === clean);
+  if (direct) return direct;
+  if (clean === 'blesstajale@gmail.com') {
+    return accounts.find((a) => a.role === 'super_admin');
+  }
+  return undefined;
+}
+
 export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   schoolYear,
   accounts,
   students,
+  availableSubjects,
   firebaseUser,
   cloudStatus,
   authLoading,
@@ -132,34 +170,61 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   onGoogleSignOut,
   onEnterAsStaff,
   onEnterAsStudent,
+  onCreateAccountAndLogin,
+  onUpdateAccountPassword,
+  onUpdateStudentPassword,
 }) => {
-  const prefersReducedMotion = useReducedMotion();
   const [phase, setPhase] = useState<GrenadePhase>('armed');
   const [pullPx, setPullPx] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [muted, setMuted] = useState(false);
 
-  // Login Form state
-  const [loginMode, setLoginMode] = useState<'staff' | 'student'>('staff');
-  const [selectedAccountId, setSelectedAccountId] = useState<string>(
-    accounts[0]?.id || 'admin-principal'
+  // Login Form Tabs: Sign In (Staff/Admin), Add Account, Student (LRN)
+  const [loginMode, setLoginMode] = useState<'signin' | 'add_account' | 'student'>('signin');
+
+  // Staff / Teacher / Super Admin Sign-In state
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffPassword, setStaffPassword] = useState('');
+  const [showStaffPassword, setShowStaffPassword] = useState(false);
+  const [staffSubmitting, setStaffSubmitting] = useState(false);
+  const [staffError, setStaffError] = useState<string | null>(null);
+
+  // Add Account form state
+  const [newName, setNewName] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [newRole, setNewRole] = useState<'teacher' | 'super_admin'>('teacher');
+  const [newDepartment, setNewDepartment] = useState<Department>('JHS');
+  const [newSubjectsInput, setNewSubjectsInput] = useState(
+    availableSubjects[0] || 'ENGLISH - 7'
   );
+  const [newAdviserGrade, setNewAdviserGrade] = useState('Grade 7');
+  const [newAdviserSection, setNewAdviserSection] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newConfirmPassword, setNewConfirmPassword] = useState('');
+  const [addAccountSubmitting, setAddAccountSubmitting] = useState(false);
+  const [addAccountError, setAddAccountError] = useState<string | null>(null);
+
+  // Student LRN Login state
   const [lrnInput, setLrnInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
+  const [studentSubmitting, setStudentSubmitting] = useState(false);
   const [studentError, setStudentError] = useState<string | null>(null);
+
+  // Change Password modal target from login screen
+  const [changePwTarget, setChangePwTarget] = useState<
+    | { kind: 'staff'; account: UserAccount }
+    | { kind: 'student'; student: StudentRecord }
+    | null
+  >(null);
 
   const dragStartXRef = useRef<number>(0);
   const draggedDistanceRef = useRef<number>(0);
   const detonationTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    if (
-      accounts.length > 0 &&
-      !accounts.some((a) => a.id === selectedAccountId)
-    ) {
-      setSelectedAccountId(accounts[0].id);
-    }
-  }, [accounts, selectedAccountId]);
+  const matchedGoogleAccount = useMemo(() => {
+    if (!firebaseUser?.email) return undefined;
+    return findAccountByEmail(accounts, firebaseUser.email);
+  }, [accounts, firebaseUser?.email]);
 
   useEffect(() => {
     return () => {
@@ -195,11 +260,6 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
     if (phase !== 'armed') return;
     setPullPx(PULL_THRESHOLD_PX + 18);
     setIsDragging(false);
-
-    if (prefersReducedMotion) {
-      setPhase('revealed');
-      return;
-    }
 
     playTacticalBlastAudio(muted);
     setPhase('detonating');
@@ -257,31 +317,219 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
       ? (Math.sin(pullPx * 0.7) * 2.5 * pullProgress)
       : 0;
 
-  const handleStaffContinueWithCloud = async () => {
-    if (firebaseUser) {
-      onEnterAsStaff(selectedAccountId);
+  const handleStaffEmailSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStaffError(null);
+    const matched = findAccountByEmail(accounts, staffEmail);
+    if (!matched) {
+      setStaffError(
+        'No registered Teacher or Super Admin account found for that email. Click "Add Account" to register a new account.'
+      );
       return;
     }
-    const user = await onGoogleSignIn();
-    if (user) {
-      onEnterAsStaff(selectedAccountId);
+
+    setStaffSubmitting(true);
+    try {
+      const res = await fetch('/api/auth/verify-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          password: staffPassword,
+          passwordHash: matched.passwordHash,
+        }),
+      });
+      const data = (await res.json()) as { valid?: boolean; error?: string };
+      if (!res.ok || !data.valid) {
+        setStaffError(
+          data.error ||
+            'Incorrect password. For initial demo accounts, the default password is "bnhs2026" until changed.'
+        );
+        return;
+      }
+      // Automatically enter the exact matched Teacher or Super Admin account
+      onEnterAsStaff(matched.id);
+    } catch {
+      setStaffError('Unable to verify credentials right now. Please try again.');
+    } finally {
+      setStaffSubmitting(false);
     }
   };
 
-  const handleStudentSubmit = (e: React.FormEvent) => {
+  const handleGoogleAutoSignIn = async () => {
+    setStaffError(null);
+    const user = firebaseUser || (await onGoogleSignIn());
+    if (!user?.email) return;
+
+    const matched = findAccountByEmail(accounts, user.email);
+    if (matched) {
+      onEnterAsStaff(matched.id);
+    } else {
+      setNewName(user.displayName || '');
+      setNewEmail(user.email);
+      setLoginMode('add_account');
+      setAddAccountError(
+        `No SUKOD account is linked to ${user.email} yet. Complete the form below to add your account and enter automatically.`
+      );
+    }
+  };
+
+  const handleAddAccountSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAddAccountError(null);
+
+    const cleanName = newName.trim();
+    const cleanEmail = newEmail.trim().toLowerCase();
+    if (!cleanName) {
+      setAddAccountError('Please enter your full name.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setAddAccountError('Please enter a valid email address.');
+      return;
+    }
+    if (findAccountByEmail(accounts, cleanEmail)) {
+      setAddAccountError(
+        'An account with this email address already exists. Switch to the Sign In tab to access it.'
+      );
+      return;
+    }
+    if (newPassword.trim().length < 6) {
+      setAddAccountError('Password must be at least 6 characters long.');
+      return;
+    }
+    if (newPassword !== newConfirmPassword) {
+      setAddAccountError('Password and confirm password do not match.');
+      return;
+    }
+
+    const parsedSubjects =
+      newRole === 'teacher'
+        ? newSubjectsInput
+            .split(',')
+            .map((s) => s.trim().toUpperCase())
+            .filter(Boolean)
+        : [];
+    if (newRole === 'teacher' && parsedSubjects.length === 0) {
+      setAddAccountError(
+        'Please enter at least one assigned subject (e.g., ENGLISH - 7).'
+      );
+      return;
+    }
+
+    setAddAccountSubmitting(true);
+    try {
+      const res = await fetch('/api/auth/hash-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: newPassword }),
+      });
+      const data = (await res.json()) as {
+        passwordHash?: string;
+        passwordUpdatedAt?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.passwordHash) {
+        setAddAccountError(data.error || 'Could not secure password. Please try again.');
+        return;
+      }
+
+      const newAcc: UserAccount = {
+        id: `${newRole === 'super_admin' ? 'admin' : 'teacher'}-${Date.now()}`,
+        name: cleanName,
+        role: newRole,
+        department: newRole === 'teacher' ? newDepartment : undefined,
+        title:
+          newRole === 'super_admin'
+            ? 'School Administrator / Super Admin'
+            : `${newDepartment} Subject Teacher${
+                newAdviserSection.trim()
+                  ? ` & ${newAdviserGrade} Adviser`
+                  : ''
+              }`,
+        email: cleanEmail,
+        assignedSubjects: parsedSubjects,
+        adviserGradeLevel:
+          newRole === 'teacher' && newAdviserSection.trim()
+            ? newAdviserGrade
+            : undefined,
+        adviserSection:
+          newRole === 'teacher' && newAdviserSection.trim()
+            ? newAdviserSection.trim().toUpperCase()
+            : undefined,
+        passwordHash: data.passwordHash,
+        passwordUpdatedAt: data.passwordUpdatedAt || new Date().toISOString(),
+      };
+
+      onCreateAccountAndLogin(newAcc);
+    } catch {
+      setAddAccountError('Unable to create account right now. Please try again.');
+    } finally {
+      setAddAccountSubmitting(false);
+    }
+  };
+
+  const handleOpenStaffChangePassword = () => {
+    setStaffError(null);
+    const matched = findAccountByEmail(accounts, staffEmail);
+    if (!matched) {
+      setStaffError(
+        'Enter your registered email address first (or pick an account below), then click "Change Password".'
+      );
+      return;
+    }
+    setChangePwTarget({ kind: 'staff', account: matched });
+  };
+
+  const handleOpenStudentChangePassword = () => {
+    setStudentError(null);
+    const cleanedLrn = lrnInput.replace(/\D/g, '');
+    const match = students.find((s) => s.lrn === cleanedLrn);
+    if (!match) {
+      setStudentError(
+        'Enter your registered 12-digit LRN first, then click "Change Password".'
+      );
+      return;
+    }
+    setChangePwTarget({ kind: 'student', student: match });
+  };
+
+  const handleStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setStudentError(null);
     const cleanedLrn = lrnInput.replace(/\D/g, '');
-    const match = students.find(
-      (s) => s.lrn === cleanedLrn && s.password === passwordInput.trim()
-    );
+    const match = students.find((s) => s.lrn === cleanedLrn);
     if (!match) {
       setStudentError(
         'Invalid 12-digit LRN or Password. Please verify with your Class Adviser or pick a registered sample learner below.'
       );
       return;
     }
-    onEnterAsStudent(match);
+
+    setStudentSubmitting(true);
+    try {
+      const isHashed = match.password.startsWith('scrypt$');
+      const res = await fetch('/api/auth/verify-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          password: passwordInput.trim(),
+          passwordHash: isHashed ? match.password : undefined,
+          fallbackPlain: isHashed ? undefined : match.password,
+        }),
+      });
+      const data = (await res.json()) as { valid?: boolean };
+      if (!res.ok || !data.valid) {
+        setStudentError(
+          'Invalid 12-digit LRN or Password. Please verify with your Class Adviser.'
+        );
+        return;
+      }
+      onEnterAsStudent(match);
+    } catch {
+      setStudentError('Unable to verify student credentials right now.');
+    } finally {
+      setStudentSubmitting(false);
+    }
   };
 
   return (
@@ -865,23 +1113,39 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                 </div>
               )}
 
-              {/* Role Mode Tabs */}
+              {/* 3-Tab Mode Selector: Sign In / Add Account / Student (LRN) */}
               <div className="px-5 sm:px-6 pt-4">
-                <div className="grid grid-cols-2 gap-1.5 p-1 bg-stone-100 rounded-lg border border-stone-200">
+                <div className="grid grid-cols-3 gap-1 p-1 bg-stone-100 rounded-lg border border-stone-200">
                   <button
                     type="button"
                     onClick={() => {
-                      setLoginMode('staff');
+                      setLoginMode('signin');
+                      setStaffError(null);
                       setStudentError(null);
                     }}
-                    className={`inline-flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                      loginMode === 'staff'
+                    className={`inline-flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                      loginMode === 'signin'
                         ? 'bg-[#661224] text-white shadow-xs'
                         : 'text-stone-600 hover:text-stone-900'
                     }`}
                   >
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    Admin / Teacher
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>Sign In</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginMode('add_account');
+                      setAddAccountError(null);
+                    }}
+                    className={`inline-flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                      loginMode === 'add_account'
+                        ? 'bg-[#661224] text-white shadow-xs'
+                        : 'text-stone-600 hover:text-stone-900'
+                    }`}
+                  >
+                    <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                    <span>Add Account</span>
                   </button>
                   <button
                     type="button"
@@ -889,92 +1153,364 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                       setLoginMode('student');
                       setStudentError(null);
                     }}
-                    className={`inline-flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    className={`inline-flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                       loginMode === 'student'
                         ? 'bg-[#661224] text-white shadow-xs'
                         : 'text-stone-600 hover:text-stone-900'
                     }`}
                   >
-                    <GraduationCap className="w-3.5 h-3.5" />
-                    Student (LRN)
+                    <GraduationCap className="w-3.5 h-3.5 shrink-0" />
+                    <span>Student</span>
                   </button>
                 </div>
               </div>
 
-              {/* Staff / Super Admin Login Panel */}
-              {loginMode === 'staff' ? (
-                <div className="p-5 sm:p-6 space-y-4">
-                  <div>
-                    <label
-                      htmlFor="grenade-staff-select"
-                      className="block text-xs font-semibold text-stone-700 mb-1.5"
-                    >
-                      Select School Role / Faculty Account
-                    </label>
-                    <select
-                      id="grenade-staff-select"
-                      value={selectedAccountId}
-                      onChange={(e) => setSelectedAccountId(e.target.value)}
-                      className="w-full px-3 py-2.5 text-xs font-medium bg-[#FAF8F8] border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
-                    >
-                      <optgroup label="Super Admin">
-                        {accounts
-                          .filter((a) => a.role === 'super_admin')
-                          .map((acc) => (
-                            <option key={acc.id} value={acc.id}>
-                              {acc.name} — Super Admin
-                            </option>
-                          ))}
-                      </optgroup>
-                      <optgroup label="JHS Teacher / Class Adviser">
-                        {accounts
-                          .filter((a) => a.role === 'teacher' && a.department === 'JHS')
-                          .map((acc) => (
-                            <option key={acc.id} value={acc.id}>
-                              {acc.name} ({acc.assignedSubjects[0] || 'JHS'})
-                            </option>
-                          ))}
-                      </optgroup>
-                      <optgroup label="SHS Teacher / Class Adviser">
-                        {accounts
-                          .filter((a) => a.role === 'teacher' && a.department === 'SHS')
-                          .map((acc) => (
-                            <option key={acc.id} value={acc.id}>
-                              {acc.name} (SHS)
-                            </option>
-                          ))}
-                      </optgroup>
-                    </select>
+              {/* ==================== TAB 1: AUTO-ROUTING SIGN IN ==================== */}
+              {loginMode === 'signin' && (
+                <form onSubmit={handleStaffEmailSignIn} className="p-5 sm:p-6 space-y-4">
+                  {/* Matched Google Account 1-Click Auto-Enter Banner */}
+                  {firebaseUser && matchedGoogleAccount && (
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-md p-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 text-xs">
+                        <p className="font-bold text-emerald-900 truncate">
+                          Matched Account: {matchedGoogleAccount.name}
+                        </p>
+                        <p className="text-[11px] text-emerald-700 truncate">
+                          {matchedGoogleAccount.role === 'super_admin'
+                            ? 'Super Admin Account'
+                            : `Teacher Account · ${matchedGoogleAccount.assignedSubjects.join(', ')}`}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onEnterAsStaff(matchedGoogleAccount.id)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-emerald-700 rounded-md hover:bg-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <LogIn className="w-3.5 h-3.5" />
+                        <span>Enter My Account</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {staffError && (
+                    <div className="flex items-start gap-2 px-3 py-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{staffError}</span>
+                    </div>
+                  )}
+
+                  <div className="space-y-3">
+                    <div>
+                      <label
+                        htmlFor="login-staff-email"
+                        className="block text-xs font-semibold text-stone-700 mb-1"
+                      >
+                        School Email Address
+                      </label>
+                      <input
+                        id="login-staff-email"
+                        type="email"
+                        required
+                        value={staffEmail}
+                        onChange={(e) => {
+                          setStaffEmail(e.target.value);
+                          setStaffError(null);
+                        }}
+                        placeholder="e.g. elena.reyes@barobonhs.edu.ph"
+                        className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label
+                          htmlFor="login-staff-password"
+                          className="block text-xs font-semibold text-stone-700"
+                        >
+                          Password
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleOpenStaffChangePassword}
+                          className="text-[11px] font-semibold text-[#661224] hover:underline cursor-pointer"
+                        >
+                          Change Password
+                        </button>
+                      </div>
+                      <div className="relative">
+                        <input
+                          id="login-staff-password"
+                          type={showStaffPassword ? 'text' : 'password'}
+                          required
+                          value={staffPassword}
+                          onChange={(e) => {
+                            setStaffPassword(e.target.value);
+                            setStaffError(null);
+                          }}
+                          placeholder="Enter your password"
+                          className="w-full px-3 py-2 pr-9 text-xs border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowStaffPassword((v) => !v)}
+                          aria-label={showStaffPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700 cursor-pointer"
+                        >
+                          {showStaffPassword ? (
+                            <EyeOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="space-y-2.5 pt-1">
+                  {/* Quick-Fill Registered Accounts (for rapid Barobo NHS demo access) */}
+                  <div className="bg-[#FAF8F8] border border-stone-200 rounded-md p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-semibold text-stone-500">
+                        Quick-fill registered faculty (auto-opens own account):
+                      </p>
+                      <span className="text-[10px] font-mono text-stone-400">
+                        Default PW: bnhs2026
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
+                      {accounts.map((acc) => (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => {
+                            setStaffEmail(acc.email || '');
+                            setStaffPassword(acc.passwordHash ? '' : 'bnhs2026');
+                            setStaffError(null);
+                          }}
+                          className="px-2 py-1 text-[11px] font-medium text-[#661224] bg-white border border-[#661224]/25 rounded hover:bg-[#FDF5F7] cursor-pointer"
+                        >
+                          {acc.role === 'super_admin'
+                            ? `${acc.name} (Super Admin)`
+                            : `${acc.name} (${acc.assignedSubjects[0] || acc.department || 'Teacher'})`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 pt-0.5">
+                    <button
+                      type="submit"
+                      disabled={staffSubmitting}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors cursor-pointer"
+                    >
+                      <LogIn className="w-4 h-4" />
+                      {staffSubmitting
+                        ? 'Signing in to your account...'
+                        : 'Sign In to My Account'}
+                    </button>
+
                     <button
                       type="button"
                       disabled={authLoading}
-                      onClick={() => void handleStaffContinueWithCloud()}
-                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors cursor-pointer"
+                      onClick={() => void handleGoogleAutoSignIn()}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-stone-700 bg-stone-50 border border-stone-300 rounded-md hover:bg-stone-100 disabled:opacity-60 transition-colors cursor-pointer"
                     >
-                      <Cloud className="w-4 h-4" />
-                      {firebaseUser
-                        ? 'Enter SUKOD Portal (Auto Cloud Synced)'
-                        : authLoading
-                        ? 'Signing in with Google...'
-                        : 'Sign in with Google & Enter Portal'}
+                      <Cloud className="w-3.5 h-3.5 text-[#661224]" />
+                      {authLoading
+                        ? 'Connecting Google Account...'
+                        : 'Continue with Google Account'}
                     </button>
+                  </div>
+                </form>
+              )}
 
-                    {!firebaseUser && (
-                      <button
-                        type="button"
-                        onClick={() => onEnterAsStaff(selectedAccountId)}
-                        className="w-full py-2 px-4 text-xs font-semibold text-stone-600 bg-stone-50 border border-stone-200 rounded-md hover:bg-stone-100 hover:text-stone-900 transition-colors cursor-pointer"
+              {/* ==================== TAB 2: ADD ACCOUNT ==================== */}
+              {loginMode === 'add_account' && (
+                <form
+                  onSubmit={handleAddAccountSubmit}
+                  className="p-5 sm:p-6 space-y-3.5 max-h-[68vh] overflow-y-auto"
+                >
+                  {addAccountError && (
+                    <div className="flex items-start gap-2 px-3 py-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{addAccountError}</span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-700 mb-1">
+                        Full Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={newName}
+                        onChange={(e) => setNewName(e.target.value)}
+                        placeholder="e.g. Ms. Maria Clara Santos"
+                        className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-700 mb-1">
+                        Email Address
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        value={newEmail}
+                        onChange={(e) => setNewEmail(e.target.value)}
+                        placeholder="name@barobonhs.edu.ph"
+                        className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-700 mb-1">
+                        Account Role
+                      </label>
+                      <select
+                        value={newRole}
+                        onChange={(e) =>
+                          setNewRole(e.target.value as 'teacher' | 'super_admin')
+                        }
+                        className="w-full px-3 py-2 text-xs bg-[#FAF8F8] border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
                       >
-                        Continue on this device (Local Mode)
-                      </button>
+                        <option value="teacher">Teacher / Class Adviser</option>
+                        <option value="super_admin">Super Admin / Principal</option>
+                      </select>
+                    </div>
+
+                    {newRole === 'teacher' && (
+                      <div>
+                        <label className="block text-xs font-semibold text-stone-700 mb-1">
+                          Department
+                        </label>
+                        <select
+                          value={newDepartment}
+                          onChange={(e) =>
+                            setNewDepartment(e.target.value as Department)
+                          }
+                          className="w-full px-3 py-2 text-xs bg-[#FAF8F8] border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                        >
+                          <option value="JHS">Junior High School (JHS)</option>
+                          <option value="SHS">Senior High School (SHS)</option>
+                        </select>
+                      </div>
                     )}
                   </div>
-                </div>
-              ) : (
-                /* Student LRN + Password Login Panel */
+
+                  {newRole === 'teacher' && (
+                    <>
+                      <div>
+                        <label className="block text-xs font-semibold text-stone-700 mb-1">
+                          Assigned Subject(s) (comma-separated)
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={newSubjectsInput}
+                          onChange={(e) => setNewSubjectsInput(e.target.value)}
+                          placeholder="e.g. ENGLISH - 7, MATHEMATICS - 8"
+                          className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                        />
+                        {availableSubjects.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-1">
+                            {availableSubjects.slice(0, 5).map((subj) => (
+                              <button
+                                key={subj}
+                                type="button"
+                                onClick={() => setNewSubjectsInput(subj)}
+                                className="px-2 py-0.5 text-[10px] font-medium text-[#661224] bg-[#FDF5F7] border border-[#661224]/20 rounded hover:bg-[#F8E8EC] cursor-pointer"
+                              >
+                                {subj}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            Advisory Grade (Optional)
+                          </label>
+                          <select
+                            value={newAdviserGrade}
+                            onChange={(e) => setNewAdviserGrade(e.target.value)}
+                            className="w-full px-3 py-2 text-xs bg-[#FAF8F8] border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                          >
+                            <option value="Grade 7">Grade 7</option>
+                            <option value="Grade 8">Grade 8</option>
+                            <option value="Grade 9">Grade 9</option>
+                            <option value="Grade 10">Grade 10</option>
+                            <option value="Grade 11">Grade 11</option>
+                            <option value="Grade 12">Grade 12</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            Advisory Section (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            value={newAdviserSection}
+                            onChange={(e) => setNewAdviserSection(e.target.value)}
+                            placeholder="e.g. SAMPAGUITA"
+                            className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-700 mb-1">
+                        Password
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={6}
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="Min. 6 characters"
+                        className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-700 mb-1">
+                        Confirm Password
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={6}
+                        value={newConfirmPassword}
+                        onChange={(e) => setNewConfirmPassword(e.target.value)}
+                        placeholder="Re-enter password"
+                        className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={addAccountSubmitting}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    <UserPlus className="w-4 h-4" />
+                    {addAccountSubmitting
+                      ? 'Creating Account...'
+                      : 'Create Account & Sign In Automatically'}
+                  </button>
+                </form>
+              )}
+
+              {/* ==================== TAB 3: STUDENT LRN LOGIN ==================== */}
+              {loginMode === 'student' && (
                 <form onSubmit={handleStudentSubmit} className="p-5 sm:p-6 space-y-4">
                   {studentError && (
                     <div className="flex items-start gap-2 px-3 py-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
@@ -992,20 +1528,35 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                         type="text"
                         required
                         value={lrnInput}
-                        onChange={(e) => setLrnInput(e.target.value)}
+                        onChange={(e) => {
+                          setLrnInput(e.target.value);
+                          setStudentError(null);
+                        }}
                         placeholder="e.g. 132601202601"
                         className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-semibold text-stone-700 mb-1">
-                        Password
-                      </label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-xs font-semibold text-stone-700">
+                          Password
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleOpenStudentChangePassword}
+                          className="text-[11px] font-semibold text-[#661224] hover:underline cursor-pointer"
+                        >
+                          Change Password
+                        </button>
+                      </div>
                       <input
                         type="password"
                         required
                         value={passwordInput}
-                        onChange={(e) => setPasswordInput(e.target.value)}
+                        onChange={(e) => {
+                          setPasswordInput(e.target.value);
+                          setStudentError(null);
+                        }}
                         placeholder="Adviser-issued password"
                         className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
                       />
@@ -1024,7 +1575,9 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                             type="button"
                             onClick={() => {
                               setLrnInput(st.lrn);
-                              setPasswordInput(st.password);
+                              setPasswordInput(
+                                st.password.startsWith('scrypt$') ? '' : st.password
+                              );
                               setStudentError(null);
                             }}
                             className="px-2 py-1 text-[11px] font-mono font-medium text-[#661224] bg-white border border-[#661224]/25 rounded hover:bg-[#FDF5F7] cursor-pointer"
@@ -1038,10 +1591,11 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
                   <button
                     type="submit"
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors cursor-pointer"
+                    disabled={studentSubmitting}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors cursor-pointer"
                   >
                     <KeyRound className="w-4 h-4" />
-                    Sign In with LRN
+                    {studentSubmitting ? 'Signing In...' : 'Sign In with LRN'}
                   </button>
                 </form>
               )}
@@ -1054,6 +1608,66 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
       <footer className="relative z-20 px-4 py-3 text-center text-[11px] text-stone-400/80">
         Barobo National High School · SUKOD (Student Understanding, Knowledge, Outcomes, and Data) Assessment and Academic Performance Monitoring Tool Developed by: Bless T. Tajale
       </footer>
+
+      {/* Change Password Modal accessible directly from Login Form */}
+      {changePwTarget && (
+        <ChangePasswordModal
+          isOpen={true}
+          onClose={() => setChangePwTarget(null)}
+          accountName={
+            changePwTarget.kind === 'staff'
+              ? changePwTarget.account.name
+              : changePwTarget.student.fullName
+          }
+          roleLabel={
+            changePwTarget.kind === 'staff'
+              ? changePwTarget.account.role === 'super_admin'
+                ? 'Super Admin'
+                : 'Teacher / Adviser'
+              : `Student · LRN ${changePwTarget.student.lrn}`
+          }
+          defaultEmail={
+            changePwTarget.kind === 'staff'
+              ? changePwTarget.account.email || ''
+              : changePwTarget.student.email || ''
+          }
+          existingPasswordHash={
+            changePwTarget.kind === 'staff'
+              ? changePwTarget.account.passwordHash
+              : changePwTarget.student.password.startsWith('scrypt$')
+              ? changePwTarget.student.password
+              : undefined
+          }
+          existingPlainPassword={
+            changePwTarget.kind === 'student' &&
+            !changePwTarget.student.password.startsWith('scrypt$')
+              ? changePwTarget.student.password
+              : undefined
+          }
+          showDefaultPasswordHint={
+            changePwTarget.kind === 'staff' && !changePwTarget.account.passwordHash
+          }
+          onPasswordUpdated={(res) => {
+            if (changePwTarget.kind === 'staff') {
+              onUpdateAccountPassword(changePwTarget.account.id, {
+                email: res.email,
+                passwordHash: res.newPasswordHash,
+                passwordUpdatedAt: res.passwordUpdatedAt,
+                emailMessage: res.emailMessage,
+              });
+              setStaffEmail(res.email);
+              setStaffPassword('');
+            } else {
+              onUpdateStudentPassword(changePwTarget.student.id, {
+                email: res.email,
+                passwordHash: res.newPasswordHash,
+                emailMessage: res.emailMessage,
+              });
+              setPasswordInput('');
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

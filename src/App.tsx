@@ -12,8 +12,9 @@ import {
   Download,
   FileSpreadsheet,
   GraduationCap,
+  KeyRound,
   Layers,
-  Lock,
+  LogOut,
   Menu,
   Plus,
   RefreshCw,
@@ -64,6 +65,7 @@ import {
 import { StudentExamPortalView } from './components/StudentExamPortalView';
 import { TeacherStudentScoresView } from './components/TeacherStudentScoresView';
 import { GrenadeLoginScreen } from './components/GrenadeLoginScreen';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { auth, googleProvider } from './firebase';
 import {
   CloudSyncStatus,
@@ -192,6 +194,7 @@ export default function App() {
 
   // Modals
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [changePasswordModalOpen, setChangePasswordModalOpen] = useState(false);
   const [examModalRecord, setExamModalRecord] = useState<SectionAssessment | null>(null);
   const [editModalState, setEditModalState] = useState<{
     open: boolean;
@@ -201,6 +204,7 @@ export default function App() {
 
   // Interactive Grenade Login Gate & Auto Cloud Sync State
   const [isPortalUnlocked, setIsPortalUnlocked] = useState<boolean>(false);
+  const [authenticatedAccountId, setAuthenticatedAccountId] = useState<string | null>(null);
   const [directStudentLogin, setDirectStudentLogin] = useState<StudentRecord | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(false);
@@ -393,9 +397,25 @@ export default function App() {
     return accounts.find((a) => a.id === activeAccountId) ?? accounts[0] ?? SEED_ACCOUNTS[0];
   }, [activeAccountId, accounts]);
 
+  const authenticatedAccount: UserAccount | null = useMemo(() => {
+    if (!authenticatedAccountId) return null;
+    if (authenticatedAccountId === STUDENT_PORTAL_ACCOUNT_ID) {
+      return STUDENT_PORTAL_PLACEHOLDER;
+    }
+    return accounts.find((a) => a.id === authenticatedAccountId) ?? null;
+  }, [authenticatedAccountId, accounts]);
+
+  const isAuthenticatedSuperAdmin = authenticatedAccount?.role === 'super_admin';
   const isSuperAdmin = activeAccount.role === 'super_admin';
   const isTeacher = activeAccount.role === 'teacher';
   const isStudentMode = activeAccount.role === 'student';
+
+  const allAvailableSubjects = useMemo(() => {
+    const set = new Set<string>();
+    accounts.forEach((a) => a.assignedSubjects.forEach((s) => set.add(s)));
+    assessments.forEach((r) => set.add(r.subjectHeader));
+    return Array.from(set).sort();
+  }, [accounts, assessments]);
 
   // Records scoped to the selected term
   const termRecords = useMemo(
@@ -457,6 +477,78 @@ export default function App() {
     if (acc?.role === 'teacher' && acc.assignedSubjects.length > 0) {
       setSelectedSubjectHeader(acc.assignedSubjects[0]);
     }
+  };
+
+  const handleLogout = () => {
+    setMobileMenuOpen(false);
+    setChangePasswordModalOpen(false);
+    setDirectStudentLogin(null);
+    setAuthenticatedAccountId(null);
+    setActiveTab('results');
+    setIsPortalUnlocked(false);
+  };
+
+  const handleCreateAccountFromLogin = (acc: UserAccount) => {
+    const normalized: UserAccount = {
+      ...acc,
+      id: sanitizeFirestoreId(acc.id, acc.role === 'super_admin' ? 'admin' : 'teacher'),
+    };
+    setAccounts((prev) => [...prev, normalized]);
+    runCloudSync((user) => syncAccountToCloud(normalized, user));
+    setDirectStudentLogin(null);
+    setAuthenticatedAccountId(normalized.id);
+    setActiveAccountId(normalized.id);
+    setActiveTab('results');
+    if (normalized.role === 'teacher' && normalized.assignedSubjects.length > 0) {
+      setSelectedSubjectHeader(normalized.assignedSubjects[0]);
+    }
+    setIsPortalUnlocked(true);
+    setNotice(
+      `Account created for ${normalized.name} and signed in automatically.`
+    );
+  };
+
+  const handleUpdateAccountPassword = (
+    accountId: string,
+    payload: {
+      email: string;
+      passwordHash: string;
+      passwordUpdatedAt: string;
+      emailMessage: string;
+    }
+  ) => {
+    const existing = latestWorkspaceRef.current.accounts.find((a) => a.id === accountId);
+    if (!existing) return;
+    const updated: UserAccount = {
+      ...existing,
+      email: payload.email,
+      passwordHash: payload.passwordHash,
+      passwordUpdatedAt: payload.passwordUpdatedAt,
+    };
+    setAccounts((prev) => prev.map((a) => (a.id === accountId ? updated : a)));
+    runCloudSync((user) => syncAccountToCloud(updated, user));
+    setNotice(payload.emailMessage);
+  };
+
+  const handleUpdateStudentPassword = (
+    studentId: string,
+    payload: {
+      email: string;
+      passwordHash: string;
+      emailMessage: string;
+    }
+  ) => {
+    const existing = latestWorkspaceRef.current.students.find((s) => s.id === studentId);
+    if (!existing) return;
+    const updated: StudentRecord = {
+      ...existing,
+      email: payload.email,
+      password: payload.passwordHash,
+    };
+    setStudents((prev) => prev.map((s) => (s.id === studentId ? updated : s)));
+    setDirectStudentLogin((prev) => (prev && prev.id === studentId ? updated : prev));
+    runCloudSync((user) => syncStudentToCloud(updated, user));
+    setNotice(payload.emailMessage);
   };
 
   // ==================== HANDLERS ====================
@@ -1015,6 +1107,7 @@ export default function App() {
         schoolYear={schoolYear}
         accounts={accounts}
         students={students}
+        availableSubjects={allAvailableSubjects}
         firebaseUser={firebaseUser}
         cloudStatus={cloudStatus}
         authLoading={authLoading}
@@ -1022,15 +1115,29 @@ export default function App() {
         onGoogleSignIn={handleGoogleSignIn}
         onGoogleSignOut={handleGoogleSignOut}
         onEnterAsStaff={(accountId) => {
+          const matched = accounts.find((a) => a.id === accountId);
           setDirectStudentLogin(null);
+          setAuthenticatedAccountId(accountId);
           handleAccountSwitch(accountId);
           setIsPortalUnlocked(true);
+          if (matched) {
+            setNotice(
+              `Signed in automatically to ${matched.name}'s ${
+                matched.role === 'super_admin' ? 'Super Admin' : 'Teacher'
+              } account.`
+            );
+          }
         }}
         onEnterAsStudent={(student) => {
           setDirectStudentLogin(student);
+          setAuthenticatedAccountId(STUDENT_PORTAL_ACCOUNT_ID);
           setActiveAccountId(STUDENT_PORTAL_ACCOUNT_ID);
           setIsPortalUnlocked(true);
+          setNotice(`Signed in as ${student.fullName} (LRN ${student.lrn}).`);
         }}
+        onCreateAccountAndLogin={handleCreateAccountFromLogin}
+        onUpdateAccountPassword={handleUpdateAccountPassword}
+        onUpdateStudentPassword={handleUpdateStudentPassword}
       />
     );
   }
@@ -1079,63 +1186,86 @@ export default function App() {
             </button>
           </div>
 
-          {/* 3-Role Portal Account Switcher */}
-          <div className="px-4 py-4 border-b border-stone-200">
-            <label
-              htmlFor="account-switcher"
-              className="block text-[11px] font-semibold text-stone-500 mb-1.5"
-            >
-              Active Portal Role / Account
-            </label>
-            <select
-              id="account-switcher"
-              value={activeAccountId}
-              onChange={(e) => handleAccountSwitch(e.target.value)}
-              className="w-full px-2.5 py-2 text-xs font-medium bg-[#FAF8F8] border border-stone-300 rounded-md text-stone-800 focus:outline-none focus:border-[#661224]"
-            >
-              <optgroup label="Super Admin">
-                {accounts
-                  .filter((a) => a.role === 'super_admin')
-                  .map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.name} (Super Admin)
-                    </option>
-                  ))}
-              </optgroup>
-              <optgroup label="JHS Teacher / Adviser Accounts">
-                {accounts
-                  .filter((a) => a.role === 'teacher' && a.department === 'JHS')
-                  .map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.name} ({acc.assignedSubjects[0] || 'JHS'})
-                    </option>
-                  ))}
-              </optgroup>
-              <optgroup label="SHS Teacher / Adviser Accounts">
-                {accounts
-                  .filter((a) => a.role === 'teacher' && a.department === 'SHS')
-                  .map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.name} (SHS)
-                    </option>
-                  ))}
-              </optgroup>
-              <optgroup label="Student Role">
-                <option value={STUDENT_PORTAL_ACCOUNT_ID}>
-                  Student Portal (LRN + Password Login)
-                </option>
-              </optgroup>
-            </select>
-            <div className="mt-2 flex items-center gap-1.5 text-[11px] text-stone-500">
-              {isSuperAdmin ? (
-                <ShieldCheck className="w-3.5 h-3.5 text-[#93640C] shrink-0" />
-              ) : isStudentMode ? (
-                <GraduationCap className="w-3.5 h-3.5 text-[#661224] shrink-0" />
-              ) : (
-                <UserCheck className="w-3.5 h-3.5 text-[#661224] shrink-0" />
-              )}
-              <span className="truncate">{activeAccount.title}</span>
+          {/* Logged-In Account Profile Card (Role-Locked for Teachers & Students; Inspect Switcher for Super Admin) */}
+          <div className="px-4 py-4 border-b border-stone-200 space-y-3">
+            <div className="bg-[#FAF8F8] border border-stone-200 rounded-lg p-3 space-y-1.5">
+              <div className="flex items-center gap-2 min-w-0">
+                {isSuperAdmin ? (
+                  <ShieldCheck className="w-4 h-4 text-[#93640C] shrink-0" />
+                ) : isStudentMode ? (
+                  <GraduationCap className="w-4 h-4 text-[#661224] shrink-0" />
+                ) : (
+                  <UserCheck className="w-4 h-4 text-[#661224] shrink-0" />
+                )}
+                <span className="text-xs font-bold text-stone-900 truncate">
+                  {isStudentMode && directStudentLogin
+                    ? directStudentLogin.fullName
+                    : activeAccount.name}
+                </span>
+              </div>
+              <div className="text-[11px] text-stone-600 truncate">
+                {isStudentMode && directStudentLogin
+                  ? `LRN ${directStudentLogin.lrn} · ${directStudentLogin.gradeLevel} - ${directStudentLogin.section}`
+                  : activeAccount.email || activeAccount.title}
+              </div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-[#661224] truncate">
+                {isSuperAdmin
+                  ? 'Super Admin Account'
+                  : isStudentMode
+                  ? 'Student Examination Account'
+                  : `Teacher Account · ${activeAccount.department || 'Faculty'}`}
+              </div>
             </div>
+
+            {isAuthenticatedSuperAdmin && (
+              <div>
+                <label
+                  htmlFor="account-switcher"
+                  className="block text-[10px] font-semibold text-stone-500 mb-1"
+                >
+                  Super Admin View Switcher
+                </label>
+                <select
+                  id="account-switcher"
+                  value={activeAccountId}
+                  onChange={(e) => handleAccountSwitch(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs font-medium bg-white border border-stone-300 rounded-md text-stone-800 focus:outline-none focus:border-[#661224]"
+                >
+                  <optgroup label="Super Admin">
+                    {accounts
+                      .filter((a) => a.role === 'super_admin')
+                      .map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.name} (Super Admin)
+                        </option>
+                      ))}
+                  </optgroup>
+                  <optgroup label="JHS Teacher / Adviser Accounts">
+                    {accounts
+                      .filter((a) => a.role === 'teacher' && a.department === 'JHS')
+                      .map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.name} ({acc.assignedSubjects[0] || 'JHS'})
+                        </option>
+                      ))}
+                  </optgroup>
+                  <optgroup label="SHS Teacher / Adviser Accounts">
+                    {accounts
+                      .filter((a) => a.role === 'teacher' && a.department === 'SHS')
+                      .map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.name} (SHS)
+                        </option>
+                      ))}
+                  </optgroup>
+                  <optgroup label="Student Role">
+                    <option value={STUDENT_PORTAL_ACCOUNT_ID}>
+                      Student Portal (LRN + Password Login)
+                    </option>
+                  </optgroup>
+                </select>
+              </div>
+            )}
           </div>
 
           {/* Primary Navigation */}
@@ -1504,25 +1634,34 @@ export default function App() {
               </button>
             </>
           )}
-          <button
-            type="button"
-            onClick={handleResetDemo}
-            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-stone-500 hover:bg-white hover:text-stone-800 rounded-md transition-colors cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-            <span className="whitespace-nowrap">Reset Sample Data</span>
-          </button>
+          {isAuthenticatedSuperAdmin && (
+            <button
+              type="button"
+              onClick={handleResetDemo}
+              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-stone-500 hover:bg-white hover:text-stone-800 rounded-md transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+              <span className="whitespace-nowrap">Reset Sample Data</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
               setMobileMenuOpen(false);
-              setDirectStudentLogin(null);
-              setIsPortalUnlocked(false);
+              setChangePasswordModalOpen(true);
             }}
-            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-[#661224] hover:bg-[#FDF5F7] rounded-md transition-colors cursor-pointer"
+            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-stone-700 hover:bg-white hover:text-[#661224] rounded-md transition-colors cursor-pointer"
           >
-            <Lock className="w-3.5 h-3.5 shrink-0" />
-            <span className="whitespace-nowrap">Lock / Grenade Login</span>
+            <KeyRound className="w-3.5 h-3.5 shrink-0" />
+            <span className="whitespace-nowrap">Change Password</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-bold text-[#661224] bg-[#FDF5F7] border border-[#661224]/20 hover:bg-[#F8E8EC] rounded-md transition-colors cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5 shrink-0" />
+            <span className="whitespace-nowrap">Logout</span>
           </button>
         </div>
       </aside>
@@ -1638,16 +1777,24 @@ export default function App() {
               </>
             )}
 
-            {isStudentMode && (
-              <button
-                type="button"
-                onClick={() => handleAccountSwitch(accounts[0]?.id || SEED_ACCOUNTS[0].id)}
-                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <span className="hidden sm:inline">Switch to Teacher / Super Admin</span>
-                <span className="sm:hidden">Switch Role</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setChangePasswordModalOpen(true)}
+              title="Change Password & Send Email Confirmation"
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-[#661224] shrink-0" />
+              <span className="hidden xl:inline">Change Password</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded-md hover:bg-[#F8E8EC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span>Logout</span>
+            </button>
           </div>
         </header>
 
@@ -1689,6 +1836,10 @@ export default function App() {
               onSubmitStudentExam={handleStudentSubmitExam}
               onRequestRetake={handleRequestRetake}
               initialStudent={directStudentLogin}
+              onLogout={handleLogout}
+              onOpenChangePassword={
+                directStudentLogin ? () => setChangePasswordModalOpen(true) : undefined
+              }
             />
           )}
 
@@ -1714,28 +1865,22 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                   <button
                     type="button"
-                    onClick={() => handleAccountSwitch(STUDENT_PORTAL_ACCOUNT_ID)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <GraduationCap className="w-3.5 h-3.5 text-[#661224]" />
-                    Student LRN Portal
-                  </button>
-                  <button
-                    type="button"
                     onClick={() => setActiveTab('item_analysis')}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <BarChart3 className="w-3.5 h-3.5 text-[#661224]" />
                     View Item Analysis
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleAccountSwitch('admin-principal')}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded-md hover:bg-[#F8E8EC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Building2 className="w-3.5 h-3.5" />
-                    Super Admin View
-                  </button>
+                  {isAuthenticatedSuperAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => handleAccountSwitch('admin-principal')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded-md hover:bg-[#F8E8EC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Building2 className="w-3.5 h-3.5" />
+                      Back to Super Admin
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1880,14 +2025,6 @@ export default function App() {
                         </p>
                       </div>
                       <div className="flex items-center gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => handleAccountSwitch(STUDENT_PORTAL_ACCOUNT_ID)}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors cursor-pointer"
-                        >
-                          <GraduationCap className="w-3.5 h-3.5 text-[#661224]" />
-                          Student LRN Exam Portal
-                        </button>
                         <button
                           type="button"
                           onClick={() => setExamModalRecord(rec)}
@@ -2260,6 +2397,60 @@ export default function App() {
           onSave={handleSaveSection}
         />
       )}
+
+      {/* Change Password Modal (automatically emails confirmation notice) */}
+      <ChangePasswordModal
+        isOpen={changePasswordModalOpen}
+        onClose={() => setChangePasswordModalOpen(false)}
+        accountName={
+          isStudentMode && directStudentLogin
+            ? directStudentLogin.fullName
+            : activeAccount.name
+        }
+        roleLabel={
+          isStudentMode && directStudentLogin
+            ? `Student · LRN ${directStudentLogin.lrn}`
+            : activeAccount.role === 'super_admin'
+            ? 'Super Admin'
+            : 'Teacher / Adviser'
+        }
+        defaultEmail={
+          isStudentMode && directStudentLogin
+            ? directStudentLogin.email || ''
+            : activeAccount.email || firebaseUser?.email || ''
+        }
+        existingPasswordHash={
+          isStudentMode && directStudentLogin
+            ? directStudentLogin.password.startsWith('scrypt$')
+              ? directStudentLogin.password
+              : undefined
+            : activeAccount.passwordHash
+        }
+        existingPlainPassword={
+          isStudentMode &&
+          directStudentLogin &&
+          !directStudentLogin.password.startsWith('scrypt$')
+            ? directStudentLogin.password
+            : undefined
+        }
+        showDefaultPasswordHint={!isStudentMode && !activeAccount.passwordHash}
+        onPasswordUpdated={(res) => {
+          if (isStudentMode && directStudentLogin) {
+            handleUpdateStudentPassword(directStudentLogin.id, {
+              email: res.email,
+              passwordHash: res.newPasswordHash,
+              emailMessage: res.emailMessage,
+            });
+          } else {
+            handleUpdateAccountPassword(activeAccount.id, {
+              email: res.email,
+              passwordHash: res.newPasswordHash,
+              passwordUpdatedAt: res.passwordUpdatedAt,
+              emailMessage: res.emailMessage,
+            });
+          }
+        }}
+      />
     </div>
   );
 }

@@ -47,6 +47,8 @@ interface StudentExamPortalViewProps {
   }) => void;
   onRequestRetake: (request: RetakeRequest) => void;
   initialStudent?: StudentRecord | null;
+  onLogout?: () => void;
+  onOpenChangePassword?: () => void;
 }
 
 interface ActiveExamRunState {
@@ -124,11 +126,14 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
   onSubmitStudentExam,
   onRequestRetake,
   initialStudent,
+  onLogout,
+  onOpenChangePassword,
 }) => {
   // Student Login State
   const [lrnInput, setLrnInput] = useState(initialStudent?.lrn || '');
   const [passwordInput, setPasswordInput] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginSubmitting, setLoginSubmitting] = useState(false);
   const [loggedInStudent, setLoggedInStudent] = useState<StudentRecord | null>(
     initialStudent ?? null
   );
@@ -141,7 +146,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
       setLoggedInStudent(initialStudent);
       setLoginTimestamp((prev) => prev || new Date().toISOString());
     }
-  }, [initialStudent?.id]);
+  }, [initialStudent]);
 
   // Live Exam & Result State
   const [activeRun, setActiveRun] = useState<ActiveExamRunState | null>(null);
@@ -169,26 +174,53 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
     }
   }, [activityLogs, activeRun]);
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
     const cleanedLrn = lrnInput.replace(/\D/g, '');
-    const match = students.find(
-      (s) => s.lrn === cleanedLrn && s.password === passwordInput.trim()
-    );
+    const match = students.find((s) => s.lrn === cleanedLrn);
     if (!match) {
       setLoginError(
         'Invalid LRN or Password. Please check your 12-digit Learner Reference Number and password from your Class Adviser.'
       );
       return;
     }
-    setLoggedInStudent(match);
-    setLoginTimestamp(new Date().toISOString());
-    setFeedback(null);
-    setActiveRun(null);
+
+    setLoginSubmitting(true);
+    try {
+      const isHashed = match.password.startsWith('scrypt$');
+      const res = await fetch('/api/auth/verify-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          password: passwordInput.trim(),
+          passwordHash: isHashed ? match.password : undefined,
+          fallbackPlain: isHashed ? undefined : match.password,
+        }),
+      });
+      const data = (await res.json()) as { valid?: boolean };
+      if (!res.ok || !data.valid) {
+        setLoginError(
+          'Invalid LRN or Password. Please check your 12-digit Learner Reference Number and password from your Class Adviser.'
+        );
+        return;
+      }
+      setLoggedInStudent(match);
+      setLoginTimestamp(new Date().toISOString());
+      setFeedback(null);
+      setActiveRun(null);
+    } catch {
+      setLoginError('Unable to verify student credentials right now.');
+    } finally {
+      setLoginSubmitting(false);
+    }
   };
 
   const handleLogout = () => {
+    if (onLogout) {
+      onLogout();
+      return;
+    }
     setLoggedInStudent(null);
     setActiveRun(null);
     setFeedback(null);
@@ -674,10 +706,11 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
               </span>
               <button
                 type="submit"
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                disabled={loginSubmitting}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <KeyRound className="w-4 h-4" />
-                Sign In with LRN
+                {loginSubmitting ? 'Signing In...' : 'Sign In with LRN'}
               </button>
             </div>
           </form>
@@ -710,14 +743,16 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
                     <span>·</span>
                     <span className="font-medium text-stone-700">{st.section}</span>
                     <span>·</span>
-                    <span className="font-mono">PW: {st.password}</span>
+                    <span className="font-mono">
+                      PW: {st.password.startsWith('scrypt$') ? '•••••• (Updated)' : st.password}
+                    </span>
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => {
                     setLrnInput(st.lrn);
-                    setPasswordInput(st.password);
+                    setPasswordInput(st.password.startsWith('scrypt$') ? '' : st.password);
                     setLoginError(null);
                   }}
                   className="px-3 py-2 text-xs font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded-md hover:bg-[#F8E8EC] whitespace-nowrap shrink-0 cursor-pointer"
@@ -758,14 +793,16 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
                       {st.section}
                     </td>
                     <td className="px-3 py-2.5 font-mono text-stone-500">
-                      {st.password}
+                      {st.password.startsWith('scrypt$') ? '•••••• (Updated)' : st.password}
                     </td>
                     <td className="px-3 py-2.5 text-right">
                       <button
                         type="button"
                         onClick={() => {
                           setLrnInput(st.lrn);
-                          setPasswordInput(st.password);
+                          setPasswordInput(
+                            st.password.startsWith('scrypt$') ? '' : st.password
+                          );
                           setLoginError(null);
                         }}
                         className="px-2.5 py-1 text-[11px] font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded hover:bg-[#F8E8EC] cursor-pointer"
@@ -1212,14 +1249,26 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleLogout}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          Sign Out
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {onOpenChangePassword && (
+            <button
+              type="button"
+              onClick={onOpenChangePassword}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded-md hover:bg-[#F8E8EC] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Change Password
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Logout
+          </button>
+        </div>
       </div>
 
       {/* Assigned Active Examinations */}

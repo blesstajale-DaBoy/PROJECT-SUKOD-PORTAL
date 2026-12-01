@@ -167,6 +167,9 @@ function serializeAccount(acc: UserAccount, ownerUid: string) {
   if (acc.adviserSection) mutable.adviserSection = clampStr(acc.adviserSection, 80);
   if (acc.adviserGradeLevel) mutable.adviserGradeLevel = clampStr(acc.adviserGradeLevel, 40);
   if (acc.adviserStrand) mutable.adviserStrand = clampStr(acc.adviserStrand, 60);
+  if (acc.email) mutable.contactEmail = clampStr(acc.email, 200);
+  if (acc.passwordHash) mutable.passwordHash = clampStr(acc.passwordHash, 256);
+  if (acc.passwordUpdatedAt) mutable.passwordUpdatedAt = clampStr(acc.passwordUpdatedAt, 64);
   if (acc.profile) mutable.profile = deepClean(acc.profile);
 
   return {
@@ -196,10 +199,11 @@ function serializeStudent(st: StudentRecord, ownerUid: string) {
     gradeLevel: clampStr(st.gradeLevel || 'Grade 7', 32, 'Grade 7'),
     section: clampStr(st.section || 'Section A', 80, 'Section A'),
     adviserId: clampStr(st.adviserId || 'adviser', 128, 'adviser'),
-    password: clampStr(st.password || 'bnhs2026', 120, 'bnhs2026'),
+    password: clampStr(st.password || 'bnhs2026', 256, 'bnhs2026'),
     registeredAt: clampStr(st.registeredAt || new Date().toISOString(), 64),
   };
   if (st.strand) mutable.strand = clampStr(st.strand, 60);
+  if (st.email) mutable.contactEmail = clampStr(st.email, 200);
 
   return {
     docId,
@@ -507,6 +511,11 @@ function deserializeAccount(data: Record<string, unknown>): UserAccount {
     assignedSubjects: Array.isArray(data.assignedSubjects)
       ? (data.assignedSubjects as string[])
       : [],
+    email: data.contactEmail ? String(data.contactEmail) : undefined,
+    passwordHash: data.passwordHash ? String(data.passwordHash) : undefined,
+    passwordUpdatedAt: data.passwordUpdatedAt
+      ? String(data.passwordUpdatedAt)
+      : undefined,
     profile: data.profile as UserAccount['profile'],
   };
 }
@@ -522,6 +531,7 @@ function deserializeStudent(data: Record<string, unknown>): StudentRecord {
     strand: data.strand ? String(data.strand) : undefined,
     section: String(data.section || ''),
     adviserId: String(data.adviserId || ''),
+    email: data.contactEmail ? String(data.contactEmail) : undefined,
     password: String(data.password || ''),
     registeredAt: String(data.registeredAt || ''),
   };

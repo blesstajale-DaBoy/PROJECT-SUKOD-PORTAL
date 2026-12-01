@@ -1,14 +1,155 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import mammoth from 'mammoth';
+import nodemailer from 'nodemailer';
 import { GoogleGenAI, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const DEFAULT_INITIAL_PASSWORD = 'bnhs2026';
+
+function hashPasswordScrypt(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function verifyPasswordScrypt(
+  password: string,
+  storedHash?: string,
+  fallbackPlain?: string
+): boolean {
+  if (typeof storedHash === 'string' && storedHash.startsWith('scrypt$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, expectedHex] = parts;
+    try {
+      const derived = crypto.scryptSync(password, salt, 64);
+      const expected = Buffer.from(expectedHex, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+  const target =
+    typeof fallbackPlain === 'string' && fallbackPlain.length > 0
+      ? fallbackPlain
+      : DEFAULT_INITIAL_PASSWORD;
+  return safeEqualStrings(password, target);
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isValidEmailAddress(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) && email.length <= 200;
+}
+
+async function sendPasswordChangedEmail(params: {
+  toEmail: string;
+  accountName: string;
+  roleLabel: string;
+  changedAtIso: string;
+}): Promise<{ status: 'sent' | 'smtp_not_configured' | 'failed'; message: string }> {
+  const host = process.env.SMTP_HOST?.trim();
+  const user = process.env.SMTP_USER?.trim();
+  const pass = process.env.SMTP_PASS?.trim();
+  const port = Number(process.env.SMTP_PORT) || 587;
+  const from = process.env.SMTP_FROM?.trim() || user || 'noreply@barobonhs.edu.ph';
+
+  if (!host || !user || !pass) {
+    return {
+      status: 'smtp_not_configured',
+      message: `Password updated and synced. To deliver live emails automatically to ${params.toEmail}, configure SMTP_HOST, SMTP_USER, and SMTP_PASS in Settings > Secrets.`,
+    };
+  }
+
+  try {
+    const transporter = nodemailer.createTransport({
+      host,
+      port,
+      secure: port === 465,
+      auth: { user, pass },
+    });
+
+    const formattedTime = new Date(params.changedAtIso).toLocaleString('en-PH', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+
+    const safeName = escapeHtml(params.accountName);
+    const safeRole = escapeHtml(params.roleLabel);
+    const safeEmail = escapeHtml(params.toEmail);
+    const safeTime = escapeHtml(formattedTime);
+
+    await transporter.sendMail({
+      from: `"SUKOD Portal — Barobo NHS" <${from}>`,
+      to: params.toEmail,
+      subject: 'SUKOD Portal — Password Changed Confirmation',
+      text: [
+        `Hello ${params.accountName},`,
+        '',
+        'Your SUKOD Portal password at Barobo National High School was successfully changed.',
+        `Account Role: ${params.roleLabel}`,
+        `Registered Email: ${params.toEmail}`,
+        `Date & Time: ${formattedTime}`,
+        '',
+        'If you did not authorize this change, please contact the Barobo NHS Super Admin immediately.',
+        '',
+        'Barobo National High School · SUKOD Assessment & Academic Performance Monitoring Tool',
+      ].join('\n'),
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; border: 1px solid #e7e5e4; border-radius: 8px; overflow: hidden;">
+          <div style="background: #661224; color: #ffffff; padding: 18px 22px;">
+            <h2 style="margin: 0; font-size: 16px;">SUKOD Portal — Password Updated</h2>
+            <p style="margin: 4px 0 0; font-size: 12px; color: #fbf1d6;">Barobo National High School</p>
+          </div>
+          <div style="padding: 20px 22px; color: #1c1917; font-size: 13px; line-height: 1.6;">
+            <p>Hello <strong>${safeName}</strong>,</p>
+            <p>Your SUKOD Portal password has been successfully updated.</p>
+            <div style="background: #faf8f8; border: 1px solid #e7e5e4; border-radius: 6px; padding: 12px 14px; margin: 14px 0;">
+              <div><strong>Account Role:</strong> ${safeRole}</div>
+              <div><strong>Email:</strong> ${safeEmail}</div>
+              <div><strong>Updated On:</strong> ${safeTime}</div>
+            </div>
+            <p style="color: #57534e; font-size: 12px;">If you did not make this change, please contact your School Principal / Super Admin immediately.</p>
+          </div>
+        </div>
+      `,
+    });
+
+    return {
+      status: 'sent',
+      message: `Password updated and confirmation email automatically sent to ${params.toEmail}.`,
+    };
+  } catch (err) {
+    console.error('SMTP email dispatch error:', err instanceof Error ? err.message : err);
+    return {
+      status: 'failed',
+      message: `Password updated and synced, but email delivery to ${params.toEmail} failed. Please verify your SMTP settings in Settings > Secrets.`,
+    };
+  }
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_UPLOAD_BYTES = 12 * 1024 * 1024; // 12 MB
@@ -280,6 +421,113 @@ async function createServer() {
         : req.ip || req.socket?.remoteAddress || '127.0.0.1';
     const userAgent = req.headers['user-agent'] || 'Unknown Browser';
     res.json({ ip, userAgent });
+  });
+
+  // 0b. Server-side salted scrypt password hashing for new accounts
+  app.post('/api/auth/hash-password', (req: Request, res: Response) => {
+    const { password } = req.body as { password?: unknown };
+    if (typeof password !== 'string' || password.trim().length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+    res.json({
+      passwordHash: hashPasswordScrypt(password),
+      passwordUpdatedAt: new Date().toISOString(),
+    });
+  });
+
+  // 0c. Server-side password verification for account login
+  app.post('/api/auth/verify-password', (req: Request, res: Response) => {
+    const { password, passwordHash, fallbackPlain } = req.body as {
+      password?: unknown;
+      passwordHash?: unknown;
+      fallbackPlain?: unknown;
+    };
+    if (typeof password !== 'string' || password.length === 0 || password.length > 128) {
+      res.status(400).json({ valid: false, error: 'Please enter your password.' });
+      return;
+    }
+    const valid = verifyPasswordScrypt(
+      password,
+      typeof passwordHash === 'string' ? passwordHash : undefined,
+      typeof fallbackPlain === 'string' ? fallbackPlain : undefined
+    );
+    res.json({ valid });
+  });
+
+  // 0d. Change Password + Automatic Email Notification
+  app.post('/api/auth/change-password', async (req: Request, res: Response) => {
+    const {
+      accountName,
+      email,
+      roleLabel,
+      currentPassword,
+      existingPasswordHash,
+      existingPlainPassword,
+      newPassword,
+    } = req.body as {
+      accountName?: unknown;
+      email?: unknown;
+      roleLabel?: unknown;
+      currentPassword?: unknown;
+      existingPasswordHash?: unknown;
+      existingPlainPassword?: unknown;
+      newPassword?: unknown;
+    };
+
+    if (typeof currentPassword !== 'string' || currentPassword.length === 0) {
+      res.status(400).json({ error: 'Please enter your current password.' });
+      return;
+    }
+    if (
+      typeof newPassword !== 'string' ||
+      newPassword.trim().length < 6 ||
+      newPassword.length > 128
+    ) {
+      res.status(400).json({ error: 'New password must be at least 6 characters long.' });
+      return;
+    }
+    if (typeof email !== 'string' || !isValidEmailAddress(email.trim())) {
+      res.status(400).json({ error: 'Please enter a valid email address for notification.' });
+      return;
+    }
+
+    const currentValid = verifyPasswordScrypt(
+      currentPassword,
+      typeof existingPasswordHash === 'string' ? existingPasswordHash : undefined,
+      typeof existingPlainPassword === 'string' ? existingPlainPassword : undefined
+    );
+    if (!currentValid) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    const passwordHash = hashPasswordScrypt(newPassword);
+    const changedAt = new Date().toISOString();
+    const cleanEmail = email.trim();
+    const cleanName =
+      typeof accountName === 'string' && accountName.trim()
+        ? accountName.trim().slice(0, 120)
+        : 'SUKOD Portal User';
+    const cleanRole =
+      typeof roleLabel === 'string' && roleLabel.trim()
+        ? roleLabel.trim().slice(0, 120)
+        : 'Portal Account';
+
+    const emailResult = await sendPasswordChangedEmail({
+      toEmail: cleanEmail,
+      accountName: cleanName,
+      roleLabel: cleanRole,
+      changedAtIso: changedAt,
+    });
+
+    res.json({
+      ok: true,
+      passwordHash,
+      passwordUpdatedAt: changedAt,
+      emailStatus: emailResult.status,
+      emailMessage: emailResult.message,
+    });
   });
 
   // 1. Fetch a Google Sheets / Drive Excel file for Assessment Data import
@@ -559,11 +807,38 @@ ${prepared.extractedText ? `\n--- TOS DOCUMENT CONTENT ---\n${prepared.extracted
       }
     });
   } else {
+    process.env.VITE_CONFIG_NATIVE_IGNORE_WARNING ??= 'true';
+    process.env.DISABLE_HMR ??= 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
     });
+
+    // Preserve Vite's client helpers (CSS updateStyle, createHotContext) while
+    // skipping the HMR WebSocket connect call that fails behind the preview proxy.
+    app.get('/@vite/client', async (req, res, next) => {
+      try {
+        const result = await vite.transformRequest(req.originalUrl);
+        if (!result) {
+          next();
+          return;
+        }
+        const code = result.code.replace(
+          /transport\.connect\(createHMRHandler\([^)]*\)\);/g,
+          '/* HMR WebSocket disabled */'
+        );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.send(code);
+      } catch {
+        next();
+      }
+    });
+
     app.use(vite.middlewares);
   }
 

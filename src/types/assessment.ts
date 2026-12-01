@@ -166,6 +166,8 @@ export interface UserAccount {
   adviserStrand?: string;
   assignedSubjects: string[];
   email?: string;
+  passwordHash?: string; // Salted scrypt hash generated server-side
+  passwordUpdatedAt?: string;
   profile?: TeacherProfile;
 }
 
@@ -179,6 +181,7 @@ export interface StudentRecord {
   strand?: string; // e.g. HUMSS 1, STEM, ABM (SHS)
   section: string;
   adviserId: string;
+  email?: string;
   password: string; // Used for Student LRN + Password login
   registeredAt: string;
 }

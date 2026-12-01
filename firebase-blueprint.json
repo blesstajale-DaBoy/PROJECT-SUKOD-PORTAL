@@ -64,6 +64,9 @@
         "adviserGradeLevel": { "type": "string", "maxLength": 40 },
         "adviserStrand": { "type": "string", "maxLength": 60 },
         "assignedSubjects": { "type": "array" },
+        "contactEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "passwordHash": { "type": "string", "maxLength": 256 },
+        "passwordUpdatedAt": { "type": "string", "maxLength": 64 },
         "profile": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -85,7 +88,8 @@
         "strand": { "type": "string", "maxLength": 60 },
         "section": { "type": "string", "maxLength": 80 },
         "adviserId": { "type": "string", "maxLength": 128 },
-        "password": { "type": "string", "maxLength": 120 },
+        "contactEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "password": { "type": "string", "maxLength": 256 },
         "registeredAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
