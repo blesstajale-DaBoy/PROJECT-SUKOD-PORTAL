@@ -1,0 +1,1057 @@
+import { User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  Unsubscribe,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  db,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
+import {
+  ExamActivityLog,
+  ExamScheduleConfig,
+  RetakeRequest,
+  SectionAssessment,
+  StudentRecord,
+  SubjectExamPackage,
+  UserAccount,
+} from '../types/assessment';
+
+export type CloudSyncStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'syncing'
+  | 'synced'
+  | 'error';
+
+export interface WorkspaceSnapshotData {
+  schoolYear?: string;
+  accounts?: UserAccount[];
+  students?: StudentRecord[];
+  assessments?: SectionAssessment[];
+  examPackages?: SubjectExamPackage[];
+  schedules?: ExamScheduleConfig[];
+  activityLogs?: ExamActivityLog[];
+  retakeRequests?: RetakeRequest[];
+}
+
+export interface FullWorkspacePayload {
+  schoolYear: string;
+  accounts: UserAccount[];
+  students: StudentRecord[];
+  assessments: SectionAssessment[];
+  examPackages: SubjectExamPackage[];
+  schedules: ExamScheduleConfig[];
+  activityLogs: ExamActivityLog[];
+  retakeRequests: RetakeRequest[];
+}
+
+export const CLOUD_COLLECTIONS = {
+  portalConfig: 'portal_config',
+  accounts: 'accounts',
+  students: 'students',
+  assessments: 'assessments',
+  examPackages: 'exam_packages',
+  schedules: 'schedules',
+  activityLogs: 'activity_logs',
+  retakeRequests: 'retake_requests',
+} as const;
+
+export function isBootstrappedAdminUser(user: User | null): boolean {
+  return Boolean(
+    user &&
+      user.emailVerified &&
+      user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+  );
+}
+
+/**
+ * Sanitizes any entity ID to satisfy Firestore rule isValidId():
+ * ^[a-zA-Z0-9_\-]+$, length 1..128
+ */
+export function sanitizeFirestoreId(rawId: string, fallbackPrefix = 'doc'): string {
+  const cleaned = String(rawId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 128);
+  return cleaned.length > 0
+    ? cleaned
+    : `${fallbackPrefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function clampStr(val: unknown, maxLen: number, fallback = ''): string {
+  const s = typeof val === 'string' ? val : fallback;
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function safeNum(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Recursively strips `undefined` values and converts NaN/Infinity to 0
+ * because Firestore rejects `undefined` anywhere inside nested maps/arrays.
+ */
+function deepClean<T>(value: T): T {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'number') {
+    return (Number.isFinite(value) ? value : 0) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => deepClean(item)) as unknown as T;
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = deepClean(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+// ==================== SERIALIZERS (SCHEMA-STRICT) ====================
+
+function serializePortalConfig(schoolYear: string, user: User) {
+  const docId = 'main';
+  return {
+    docId,
+    createData: {
+      id: docId,
+      ownerUid: user.uid,
+      schoolYear: clampStr(schoolYear || 'SY 2026–2027', 40, 'SY 2026–2027'),
+      updatedBy: clampStr(user.displayName || user.email || 'Portal User', 120, 'Portal User'),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    updateData: {
+      schoolYear: clampStr(schoolYear || 'SY 2026–2027', 40, 'SY 2026–2027'),
+      updatedBy: clampStr(user.displayName || user.email || 'Portal User', 120, 'Portal User'),
+      updatedAt: serverTimestamp(),
+    },
+  };
+}
+
+function serializeAccount(acc: UserAccount, ownerUid: string) {
+  const docId = sanitizeFirestoreId(acc.id, 'acc');
+  const mutable: Record<string, unknown> = {
+    name: clampStr(acc.name || 'Teacher', 120, 'Teacher'),
+    role: ['super_admin', 'teacher', 'student'].includes(acc.role) ? acc.role : 'teacher',
+    title: clampStr(acc.title || 'Faculty', 160, 'Faculty'),
+    assignedSubjects: Array.isArray(acc.assignedSubjects)
+      ? acc.assignedSubjects.slice(0, 40).map((s) => clampStr(s, 100))
+      : [],
+  };
+  if (acc.department === 'JHS' || acc.department === 'SHS') {
+    mutable.department = acc.department;
+  }
+  if (acc.adviserSection) mutable.adviserSection = clampStr(acc.adviserSection, 80);
+  if (acc.adviserGradeLevel) mutable.adviserGradeLevel = clampStr(acc.adviserGradeLevel, 40);
+  if (acc.adviserStrand) mutable.adviserStrand = clampStr(acc.adviserStrand, 60);
+  if (acc.profile) mutable.profile = deepClean(acc.profile);
+
+  return {
+    docId,
+    createData: {
+      id: docId,
+      ownerUid,
+      ...mutable,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    updateData: {
+      ...mutable,
+      updatedAt: serverTimestamp(),
+    },
+  };
+}
+
+function serializeStudent(st: StudentRecord, ownerUid: string) {
+  const docId = sanitizeFirestoreId(st.id, 'stu');
+  const lrnClean = clampStr(st.lrn || '000000', 24, '000000');
+  const mutable: Record<string, unknown> = {
+    lrn: lrnClean.length >= 6 ? lrnClean : lrnClean.padEnd(6, '0'),
+    fullName: clampStr(st.fullName || 'Learner', 140, 'Learner'),
+    sex: st.sex === 'Female' ? 'Female' : 'Male',
+    department: st.department === 'SHS' ? 'SHS' : 'JHS',
+    gradeLevel: clampStr(st.gradeLevel || 'Grade 7', 32, 'Grade 7'),
+    section: clampStr(st.section || 'Section A', 80, 'Section A'),
+    adviserId: clampStr(st.adviserId || 'adviser', 128, 'adviser'),
+    password: clampStr(st.password || 'bnhs2026', 120, 'bnhs2026'),
+    registeredAt: clampStr(st.registeredAt || new Date().toISOString(), 64),
+  };
+  if (st.strand) mutable.strand = clampStr(st.strand, 60);
+
+  return {
+    docId,
+    createData: {
+      id: docId,
+      ownerUid,
+      ...mutable,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    updateData: {
+      ...mutable,
+      updatedAt: serverTimestamp(),
+    },
+  };
+}
+
+function serializeAssessment(rec: SectionAssessment, ownerUid: string) {
+  const docId = sanitizeFirestoreId(rec.id, 'sec');
+  const mutable: Record<string, unknown> = {
+    subject: clampStr(rec.subject || 'SUBJECT', 100, 'SUBJECT'),
+    department: rec.department === 'SHS' ? 'SHS' : 'JHS',
+    gradeLevel: clampStr(rec.gradeLevel || 'Grade 7', 32, 'Grade 7'),
+    subjectHeader: clampStr(rec.subjectHeader || 'SUBJECT - 7', 120, 'SUBJECT - 7'),
+    term: ['Term 1', 'Term 2', 'Term 3'].includes(rec.term) ? rec.term : 'Term 1',
+    schoolYear: clampStr(rec.schoolYear || 'SY 2026–2027', 40, 'SY 2026–2027'),
+    section: clampStr(rec.section || 'SECTION', 80, 'SECTION'),
+    teacherId: clampStr(rec.teacherId || 'teacher', 128, 'teacher'),
+    teacherProfile: deepClean(rec.teacherProfile || {}),
+    examStatus: rec.examStatus === 'completed' ? 'completed' : 'pending',
+    totalItems: Math.max(0, safeNum(rec.totalItems, 0)),
+    actualTakers: Math.max(0, safeNum(rec.actualTakers, 0)),
+    minScore: safeNum(rec.minScore, 0),
+    maxScore: safeNum(rec.maxScore, 0),
+    average: safeNum(rec.average, 0),
+    median: safeNum(rec.median, 0),
+    stdDeviation: safeNum(rec.stdDeviation, 0),
+    mps: safeNum(rec.mps, 0),
+    proficiency: deepClean(rec.proficiency),
+    updatedAtStr: clampStr(rec.updatedAt || new Date().toISOString(), 64),
+  };
+
+  if (rec.shsCategory) mutable.shsCategory = clampStr(rec.shsCategory, 80);
+  if (Array.isArray(rec.studentSubmissions)) {
+    mutable.studentSubmissions = deepClean(rec.studentSubmissions.slice(0, 250));
+  }
+  if (rec.itemResults) mutable.itemResults = deepClean(rec.itemResults);
+  if (rec.sourceFileName) mutable.sourceFileName = clampStr(rec.sourceFileName, 200);
+  if (rec.rawUploaded) mutable.rawUploaded = deepClean(rec.rawUploaded);
+
+  return {
+    docId,
+    createData: {
+      id: docId,
+      ownerUid,
+      ...mutable,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    updateData: {
+      ...mutable,
+      updatedAt: serverTimestamp(),
+    },
+  };
+}
+
+function serializeExamPackage(pkg: SubjectExamPackage, ownerUid: string) {
+  const docId = sanitizeFirestoreId(
+    pkg.id || `${pkg.subjectHeader}__${pkg.term}`,
+    'pkg'
+  );
+  const mutable: Record<string, unknown> = {
+    subjectHeader: clampStr(pkg.subjectHeader || 'SUBJECT', 120, 'SUBJECT'),
+    subject: clampStr(pkg.subject || 'SUBJECT', 100, 'SUBJECT'),
+    department: pkg.department === 'SHS' ? 'SHS' : 'JHS',
+    gradeLevel: clampStr(pkg.gradeLevel || 'Grade 7', 32, 'Grade 7'),
+    term: ['Term 1', 'Term 2', 'Term 3'].includes(pkg.term) ? pkg.term : 'Term 1',
+    tosEntries: deepClean((pkg.tosEntries || []).slice(0, 150)),
+    questions: deepClean((pkg.questions || []).slice(0, 200)),
+    updatedAtStr: clampStr(pkg.updatedAt || new Date().toISOString(), 64),
+  };
+  if (pkg.shsCategory) mutable.shsCategory = clampStr(pkg.shsCategory, 80);
+  if (pkg.tosSourceName) mutable.tosSourceName = clampStr(pkg.tosSourceName, 200);
+  if (pkg.questionnaireSourceName) {
+    mutable.questionnaireSourceName = clampStr(pkg.questionnaireSourceName, 200);
+  }
+
+  return {
+    docId,
+    createData: {
+      id: docId,
+      ownerUid,
+      ...mutable,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    updateData: {
+      ...mutable,
+      updatedAt: serverTimestamp(),
+    },
+  };
+}
+
+function serializeSchedule(sch: ExamScheduleConfig, ownerUid: string) {
+  const docId = sanitizeFirestoreId(sch.id, 'sch');
+  const mutable: Record<string, unknown> = {
+    sectionAssessmentId: sanitizeFirestoreId(sch.sectionAssessmentId, 'sec'),
+    subjectHeader: clampStr(sch.subjectHeader || 'SUBJECT', 120, 'SUBJECT'),
+    subject: clampStr(sch.subject || 'SUBJECT', 100, 'SUBJECT'),
+    section: clampStr(sch.section || 'SECTION', 80, 'SECTION'),
+    department: sch.department === 'SHS' ? 'SHS' : 'JHS',
+    gradeLevel: clampStr(sch.gradeLevel || 'Grade 7', 32, 'Grade 7'),
+    term: ['Term 1', 'Term 2', 'Term 3'].includes(sch.term) ? sch.term : 'Term 1',
+    startDateTime: clampStr(sch.startDateTime || '', 40),
+    endDateTime: clampStr(sch.endDateTime || '', 40),
+    totalTimeLimitMinutes: Math.min(480, Math.max(1, safeNum(sch.totalTimeLimitMinutes, 60))),
+    perQuestionTimeLimitMinutes: Math.min(60, Math.max(0, safeNum(sch.perQuestionTimeLimitMinutes, 0))),
+    passingScorePct: Math.min(100, Math.max(0, safeNum(sch.passingScorePct, 75))),
+    allowRetake: Boolean(sch.allowRetake),
+    randomizeQuestions: Boolean(sch.randomizeQuestions),
+    assignedStudentLrns: Array.isArray(sch.assignedStudentLrns)
+      ? sch.assignedStudentLrns.slice(0, 250).map((l) => clampStr(l, 24))
+      : [],
+    isActive: Boolean(sch.isActive),
+  };
+  if (sch.shsCategory) mutable.shsCategory = clampStr(sch.shsCategory, 80);
+  if (sch.retakeDateTime) mutable.retakeDateTime = clampStr(sch.retakeDateTime, 40);
+
+  return {
+    docId,
+    createData: {
+      id: docId,
+      ownerUid,
+      ...mutable,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    updateData: {
+      ...mutable,
+      updatedAt: serverTimestamp(),
+    },
+  };
+}
+
+function serializeActivityLog(log: ExamActivityLog, ownerUid: string) {
+  const docId = sanitizeFirestoreId(log.id, 'log');
+  const mutableOnUpdate: Record<string, unknown> = {
+    durationSeconds: Math.max(0, safeNum(log.durationSeconds, 0)),
+    tabSwitchCount: Math.max(0, safeNum(log.tabSwitchCount, 0)),
+    lockEvents: deepClean((log.lockEvents || []).slice(0, 50)),
+    isLocked: Boolean(log.isLocked),
+    timePerQuestionSec: deepClean(log.timePerQuestionSec || {}),
+    status: ['in_progress', 'locked', 'submitted'].includes(log.status)
+      ? log.status
+      : 'in_progress',
+  };
+  if (log.submitTime) mutableOnUpdate.submitTime = clampStr(log.submitTime, 64);
+  if (log.warningIssuedAt) mutableOnUpdate.warningIssuedAt = clampStr(log.warningIssuedAt, 64);
+  if (log.savedAnswers) mutableOnUpdate.savedAnswers = deepClean(log.savedAnswers);
+  if (Array.isArray(log.savedDisplayOrder)) {
+    mutableOnUpdate.savedDisplayOrder = log.savedDisplayOrder.slice(0, 200).map((n) => safeNum(n, 0));
+  }
+  if (typeof log.score === 'number' && Number.isFinite(log.score)) mutableOnUpdate.score = log.score;
+  if (typeof log.totalItems === 'number' && Number.isFinite(log.totalItems)) {
+    mutableOnUpdate.totalItems = log.totalItems;
+  }
+  if (typeof log.percentage === 'number' && Number.isFinite(log.percentage)) {
+    mutableOnUpdate.percentage = log.percentage;
+  }
+  if (typeof log.passed === 'boolean') mutableOnUpdate.passed = log.passed;
+
+  const createOnly: Record<string, unknown> = {
+    id: docId,
+    ownerUid,
+    studentLrn: clampStr(log.studentLrn || '', 24),
+    studentName: clampStr(log.studentName || 'Learner', 140, 'Learner'),
+    studentSex: log.studentSex === 'Female' ? 'Female' : 'Male',
+    section: clampStr(log.section || 'SECTION', 80, 'SECTION'),
+    subjectHeader: clampStr(log.subjectHeader || 'SUBJECT', 120, 'SUBJECT'),
+    subject: clampStr(log.subject || 'SUBJECT', 100, 'SUBJECT'),
+    term: ['Term 1', 'Term 2', 'Term 3'].includes(log.term) ? log.term : 'Term 1',
+    sectionAssessmentId: sanitizeFirestoreId(log.sectionAssessmentId, 'sec'),
+    loginTime: clampStr(log.loginTime || new Date().toISOString(), 64),
+    startTime: clampStr(log.startTime || new Date().toISOString(), 64),
+    retakeAttemptNumber: Math.max(1, safeNum(log.retakeAttemptNumber, 1)),
+    ipAddress: clampStr(log.ipAddress || '127.0.0.1', 64, '127.0.0.1'),
+    deviceInfo: clampStr(log.deviceInfo || 'Browser', 240, 'Browser'),
+  };
+
+  return {
+    docId,
+    createData: {
+      ...createOnly,
+      ...mutableOnUpdate,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    updateData: {
+      ...mutableOnUpdate,
+      updatedAt: serverTimestamp(),
+    },
+  };
+}
+
+function serializeRetakeRequest(req: RetakeRequest, ownerUid: string) {
+  const docId = sanitizeFirestoreId(req.id, 'retake');
+  const mutableOnUpdate: Record<string, unknown> = {
+    status: ['pending', 'approved', 'declined'].includes(req.status) ? req.status : 'pending',
+  };
+  if (req.scheduledRetakeDateTime) {
+    mutableOnUpdate.scheduledRetakeDateTime = clampStr(req.scheduledRetakeDateTime, 40);
+  }
+  if (req.reviewedBy) mutableOnUpdate.reviewedBy = clampStr(req.reviewedBy, 120);
+  if (req.teacherNote) mutableOnUpdate.teacherNote = clampStr(req.teacherNote, 300);
+
+  return {
+    docId,
+    createData: {
+      id: docId,
+      ownerUid,
+      studentLrn: clampStr(req.studentLrn || '', 24),
+      studentName: clampStr(req.studentName || 'Learner', 140, 'Learner'),
+      section: clampStr(req.section || 'SECTION', 80, 'SECTION'),
+      subjectHeader: clampStr(req.subjectHeader || 'SUBJECT', 120, 'SUBJECT'),
+      subject: clampStr(req.subject || 'SUBJECT', 100, 'SUBJECT'),
+      term: ['Term 1', 'Term 2', 'Term 3'].includes(req.term) ? req.term : 'Term 1',
+      sectionAssessmentId: sanitizeFirestoreId(req.sectionAssessmentId, 'sec'),
+      previousScore: safeNum(req.previousScore, 0),
+      previousTotal: safeNum(req.previousTotal, 0),
+      previousPct: safeNum(req.previousPct, 0),
+      requestedAt: clampStr(req.requestedAt || new Date().toISOString(), 64),
+      ...mutableOnUpdate,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    updateData: {
+      ...mutableOnUpdate,
+      updatedAt: serverTimestamp(),
+    },
+  };
+}
+
+// ==================== DESERIALIZERS ====================
+
+function deserializeAssessment(data: Record<string, unknown>): SectionAssessment {
+  return {
+    id: String(data.id || ''),
+    subject: String(data.subject || ''),
+    department: data.department === 'SHS' ? 'SHS' : 'JHS',
+    gradeLevel: String(data.gradeLevel || 'Grade 7'),
+    shsCategory: data.shsCategory as SectionAssessment['shsCategory'],
+    subjectHeader: String(data.subjectHeader || ''),
+    term: (data.term as SectionAssessment['term']) || 'Term 1',
+    schoolYear: String(data.schoolYear || 'SY 2026–2027'),
+    section: String(data.section || ''),
+    teacherId: String(data.teacherId || ''),
+    teacherProfile: data.teacherProfile as SectionAssessment['teacherProfile'],
+    examStatus: data.examStatus === 'completed' ? 'completed' : 'pending',
+    totalItems: safeNum(data.totalItems, 0),
+    actualTakers: safeNum(data.actualTakers, 0),
+    minScore: safeNum(data.minScore, 0),
+    maxScore: safeNum(data.maxScore, 0),
+    average: safeNum(data.average, 0),
+    median: safeNum(data.median, 0),
+    stdDeviation: safeNum(data.stdDeviation, 0),
+    mps: safeNum(data.mps, 0),
+    proficiency: data.proficiency as SectionAssessment['proficiency'],
+    studentSubmissions: data.studentSubmissions as SectionAssessment['studentSubmissions'],
+    itemResults: data.itemResults as SectionAssessment['itemResults'],
+    sourceFileName: data.sourceFileName ? String(data.sourceFileName) : undefined,
+    rawUploaded: data.rawUploaded as SectionAssessment['rawUploaded'],
+    updatedAt: String(data.updatedAtStr || new Date().toISOString()),
+  };
+}
+
+function deserializeExamPackage(data: Record<string, unknown>): SubjectExamPackage {
+  return {
+    id: String(data.id || ''),
+    subjectHeader: String(data.subjectHeader || ''),
+    subject: String(data.subject || ''),
+    department: data.department === 'SHS' ? 'SHS' : 'JHS',
+    gradeLevel: String(data.gradeLevel || 'Grade 7'),
+    shsCategory: data.shsCategory as SubjectExamPackage['shsCategory'],
+    term: (data.term as SubjectExamPackage['term']) || 'Term 1',
+    tosEntries: (data.tosEntries as SubjectExamPackage['tosEntries']) || [],
+    tosSourceName: data.tosSourceName ? String(data.tosSourceName) : undefined,
+    questions: (data.questions as SubjectExamPackage['questions']) || [],
+    questionnaireSourceName: data.questionnaireSourceName
+      ? String(data.questionnaireSourceName)
+      : undefined,
+    updatedAt: String(data.updatedAtStr || new Date().toISOString()),
+  };
+}
+
+function deserializeAccount(data: Record<string, unknown>): UserAccount {
+  return {
+    id: String(data.id || ''),
+    name: String(data.name || ''),
+    role: (data.role as UserAccount['role']) || 'teacher',
+    title: String(data.title || ''),
+    department: data.department as UserAccount['department'],
+    adviserSection: data.adviserSection ? String(data.adviserSection) : undefined,
+    adviserGradeLevel: data.adviserGradeLevel ? String(data.adviserGradeLevel) : undefined,
+    adviserStrand: data.adviserStrand ? String(data.adviserStrand) : undefined,
+    assignedSubjects: Array.isArray(data.assignedSubjects)
+      ? (data.assignedSubjects as string[])
+      : [],
+    profile: data.profile as UserAccount['profile'],
+  };
+}
+
+function deserializeStudent(data: Record<string, unknown>): StudentRecord {
+  return {
+    id: String(data.id || ''),
+    lrn: String(data.lrn || ''),
+    fullName: String(data.fullName || ''),
+    sex: data.sex === 'Female' ? 'Female' : 'Male',
+    department: data.department === 'SHS' ? 'SHS' : 'JHS',
+    gradeLevel: String(data.gradeLevel || 'Grade 7'),
+    strand: data.strand ? String(data.strand) : undefined,
+    section: String(data.section || ''),
+    adviserId: String(data.adviserId || ''),
+    password: String(data.password || ''),
+    registeredAt: String(data.registeredAt || ''),
+  };
+}
+
+function deserializeSchedule(data: Record<string, unknown>): ExamScheduleConfig {
+  return {
+    id: String(data.id || ''),
+    sectionAssessmentId: String(data.sectionAssessmentId || ''),
+    subjectHeader: String(data.subjectHeader || ''),
+    subject: String(data.subject || ''),
+    section: String(data.section || ''),
+    department: data.department === 'SHS' ? 'SHS' : 'JHS',
+    gradeLevel: String(data.gradeLevel || 'Grade 7'),
+    shsCategory: data.shsCategory as ExamScheduleConfig['shsCategory'],
+    term: (data.term as ExamScheduleConfig['term']) || 'Term 1',
+    startDateTime: String(data.startDateTime || ''),
+    endDateTime: String(data.endDateTime || ''),
+    totalTimeLimitMinutes: safeNum(data.totalTimeLimitMinutes, 60),
+    perQuestionTimeLimitMinutes: safeNum(data.perQuestionTimeLimitMinutes, 0),
+    passingScorePct: safeNum(data.passingScorePct, 75),
+    allowRetake: Boolean(data.allowRetake),
+    retakeDateTime: data.retakeDateTime ? String(data.retakeDateTime) : undefined,
+    randomizeQuestions: Boolean(data.randomizeQuestions),
+    assignedStudentLrns: Array.isArray(data.assignedStudentLrns)
+      ? (data.assignedStudentLrns as string[])
+      : [],
+    isActive: Boolean(data.isActive),
+  };
+}
+
+function deserializeActivityLog(data: Record<string, unknown>): ExamActivityLog {
+  return {
+    id: String(data.id || ''),
+    studentLrn: String(data.studentLrn || ''),
+    studentName: String(data.studentName || ''),
+    studentSex: data.studentSex === 'Female' ? 'Female' : 'Male',
+    section: String(data.section || ''),
+    subjectHeader: String(data.subjectHeader || ''),
+    subject: String(data.subject || ''),
+    term: (data.term as ExamActivityLog['term']) || 'Term 1',
+    sectionAssessmentId: String(data.sectionAssessmentId || ''),
+    loginTime: String(data.loginTime || ''),
+    startTime: String(data.startTime || ''),
+    submitTime: data.submitTime ? String(data.submitTime) : undefined,
+    durationSeconds: safeNum(data.durationSeconds, 0),
+    tabSwitchCount: safeNum(data.tabSwitchCount, 0),
+    warningIssuedAt: data.warningIssuedAt ? String(data.warningIssuedAt) : undefined,
+    lockEvents: (data.lockEvents as ExamActivityLog['lockEvents']) || [],
+    isLocked: Boolean(data.isLocked),
+    timePerQuestionSec: (data.timePerQuestionSec as Record<number, number>) || {},
+    savedAnswers: data.savedAnswers as ExamActivityLog['savedAnswers'],
+    savedDisplayOrder: data.savedDisplayOrder as number[] | undefined,
+    retakeAttemptNumber: safeNum(data.retakeAttemptNumber, 1),
+    score: typeof data.score === 'number' ? data.score : undefined,
+    totalItems: typeof data.totalItems === 'number' ? data.totalItems : undefined,
+    percentage: typeof data.percentage === 'number' ? data.percentage : undefined,
+    passed: typeof data.passed === 'boolean' ? data.passed : undefined,
+    ipAddress: String(data.ipAddress || ''),
+    deviceInfo: String(data.deviceInfo || ''),
+    status: (data.status as ExamActivityLog['status']) || 'in_progress',
+  };
+}
+
+function deserializeRetakeRequest(data: Record<string, unknown>): RetakeRequest {
+  return {
+    id: String(data.id || ''),
+    studentLrn: String(data.studentLrn || ''),
+    studentName: String(data.studentName || ''),
+    section: String(data.section || ''),
+    subjectHeader: String(data.subjectHeader || ''),
+    subject: String(data.subject || ''),
+    term: (data.term as RetakeRequest['term']) || 'Term 1',
+    sectionAssessmentId: String(data.sectionAssessmentId || ''),
+    previousScore: safeNum(reqNum(data.previousScore), 0),
+    previousTotal: safeNum(reqNum(data.previousTotal), 0),
+    previousPct: safeNum(reqNum(data.previousPct), 0),
+    requestedAt: String(data.requestedAt || ''),
+    status: (data.status as RetakeRequest['status']) || 'pending',
+    scheduledRetakeDateTime: data.scheduledRetakeDateTime
+      ? String(data.scheduledRetakeDateTime)
+      : undefined,
+    reviewedBy: data.reviewedBy ? String(data.reviewedBy) : undefined,
+    teacherNote: data.teacherNote ? String(data.teacherNote) : undefined,
+  };
+}
+
+function reqNum(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+// ==================== PROFILE & ADMIN BOOTSTRAP ====================
+
+export async function ensureUserProfile(user: User): Promise<void> {
+  if (!user.emailVerified) return;
+  const userRef = doc(db, 'users', user.uid);
+  const privateRef = doc(db, 'users', user.uid, 'private', 'info');
+  const displayName = clampStr(user.displayName || user.email || 'Portal User', 120, 'Portal User');
+  const email = clampStr(user.email || 'user@bnhs.edu.ph', 200, 'user@bnhs.edu.ph');
+  const portalRole = isBootstrappedAdminUser(user) ? 'super_admin' : 'teacher';
+
+  try {
+    const existing = await getDoc(userRef);
+    if (!existing.exists()) {
+      // Atomic batch creation so existsAfter(/users/$(userId)) passes on /private/info
+      const batch = writeBatch(db);
+      batch.set(userRef, {
+        uid: user.uid,
+        displayName,
+        portalRole,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(privateRef, {
+        uid: user.uid,
+        email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    } else {
+      await updateDoc(userRef, {
+        displayName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+  }
+}
+
+// ==================== REAL-TIME AUTO CLOUD SYNC SUBSCRIPTION ====================
+
+function scopedCollectionQuery(colName: string, user: User) {
+  const colRef = collection(db, colName);
+  if (isBootstrappedAdminUser(user)) {
+    return colRef;
+  }
+  return query(colRef, where('ownerUid', '==', user.uid));
+}
+
+export interface SubscribeCallbacks {
+  onHydrate: (partial: WorkspaceSnapshotData) => void;
+  onInitialEmpty: () => Promise<void>;
+  onSyncMeta: (info: { status: CloudSyncStatus; lastSyncedAt?: string; error?: string }) => void;
+}
+
+export function subscribeToCloudWorkspace(
+  user: User,
+  callbacks: SubscribeCallbacks
+): Unsubscribe {
+  const unsubs: Unsubscribe[] = [];
+  const loadedCollections = new Set<string>();
+  const counts: Record<string, number> = {};
+  let initialSeedChecked = false;
+
+  const markCollectionLoaded = (key: string, docCount: number) => {
+    loadedCollections.add(key);
+    counts[key] = docCount;
+
+    if (!initialSeedChecked && loadedCollections.size === 8) {
+      initialSeedChecked = true;
+      const totalDocs = Object.values(counts).reduce((sum, n) => sum + n, 0);
+      if (totalDocs === 0) {
+        callbacks.onSyncMeta({ status: 'syncing' });
+        void callbacks
+          .onInitialEmpty()
+          .then(() => {
+            callbacks.onSyncMeta({
+              status: 'synced',
+              lastSyncedAt: new Date().toISOString(),
+            });
+          })
+          .catch((err) => {
+            callbacks.onSyncMeta({
+              status: 'error',
+              error: err instanceof Error ? err.message : 'Initial cloud seed failed.',
+            });
+          });
+        return;
+      }
+    }
+
+    callbacks.onSyncMeta({
+      status: 'synced',
+      lastSyncedAt: new Date().toISOString(),
+    });
+  };
+
+  const handleSubError = (colName: string) => (err: unknown) => {
+    callbacks.onSyncMeta({
+      status: 'error',
+      error: err instanceof Error ? err.message : `Sync error on ${colName}`,
+    });
+    try {
+      handleFirestoreError(err, OperationType.LIST, colName);
+    } catch {
+      // Logged in structured JSON format; UI stays responsive via error badge
+    }
+  };
+
+  // 1. Portal Config (School Year)
+  unsubs.push(
+    onSnapshot(
+      scopedCollectionQuery(CLOUD_COLLECTIONS.portalConfig, user),
+      (snap) => {
+        const mainDoc =
+          snap.docs.find((d) => d.id === 'main') || snap.docs[0];
+        if (mainDoc) {
+          const data = mainDoc.data();
+          if (typeof data.schoolYear === 'string' && data.schoolYear.trim()) {
+            callbacks.onHydrate({ schoolYear: data.schoolYear });
+          }
+        }
+        markCollectionLoaded(CLOUD_COLLECTIONS.portalConfig, snap.size);
+      },
+      handleSubError(CLOUD_COLLECTIONS.portalConfig)
+    )
+  );
+
+  // 2. Accounts
+  unsubs.push(
+    onSnapshot(
+      scopedCollectionQuery(CLOUD_COLLECTIONS.accounts, user),
+      (snap) => {
+        if (snap.size > 0) {
+          const list = snap.docs.map((d) =>
+            deserializeAccount(d.data() as Record<string, unknown>)
+          );
+          callbacks.onHydrate({ accounts: list });
+        }
+        markCollectionLoaded(CLOUD_COLLECTIONS.accounts, snap.size);
+      },
+      handleSubError(CLOUD_COLLECTIONS.accounts)
+    )
+  );
+
+  // 3. Students
+  unsubs.push(
+    onSnapshot(
+      scopedCollectionQuery(CLOUD_COLLECTIONS.students, user),
+      (snap) => {
+        if (snap.size > 0 || initialSeedChecked) {
+          const list = snap.docs.map((d) =>
+            deserializeStudent(d.data() as Record<string, unknown>)
+          );
+          callbacks.onHydrate({ students: list });
+        }
+        markCollectionLoaded(CLOUD_COLLECTIONS.students, snap.size);
+      },
+      handleSubError(CLOUD_COLLECTIONS.students)
+    )
+  );
+
+  // 4. Section Assessments
+  unsubs.push(
+    onSnapshot(
+      scopedCollectionQuery(CLOUD_COLLECTIONS.assessments, user),
+      (snap) => {
+        if (snap.size > 0 || initialSeedChecked) {
+          const list = snap.docs.map((d) =>
+            deserializeAssessment(d.data() as Record<string, unknown>)
+          );
+          callbacks.onHydrate({ assessments: list });
+        }
+        markCollectionLoaded(CLOUD_COLLECTIONS.assessments, snap.size);
+      },
+      handleSubError(CLOUD_COLLECTIONS.assessments)
+    )
+  );
+
+  // 5. Exam Packages (TOS & Questionnaires)
+  unsubs.push(
+    onSnapshot(
+      scopedCollectionQuery(CLOUD_COLLECTIONS.examPackages, user),
+      (snap) => {
+        if (snap.size > 0 || initialSeedChecked) {
+          const list = snap.docs.map((d) =>
+            deserializeExamPackage(d.data() as Record<string, unknown>)
+          );
+          callbacks.onHydrate({ examPackages: list });
+        }
+        markCollectionLoaded(CLOUD_COLLECTIONS.examPackages, snap.size);
+      },
+      handleSubError(CLOUD_COLLECTIONS.examPackages)
+    )
+  );
+
+  // 6. Exam Schedules
+  unsubs.push(
+    onSnapshot(
+      scopedCollectionQuery(CLOUD_COLLECTIONS.schedules, user),
+      (snap) => {
+        if (snap.size > 0 || initialSeedChecked) {
+          const list = snap.docs.map((d) =>
+            deserializeSchedule(d.data() as Record<string, unknown>)
+          );
+          callbacks.onHydrate({ schedules: list });
+        }
+        markCollectionLoaded(CLOUD_COLLECTIONS.schedules, snap.size);
+      },
+      handleSubError(CLOUD_COLLECTIONS.schedules)
+    )
+  );
+
+  // 7. Activity Logs
+  unsubs.push(
+    onSnapshot(
+      scopedCollectionQuery(CLOUD_COLLECTIONS.activityLogs, user),
+      (snap) => {
+        if (snap.size > 0 || initialSeedChecked) {
+          const list = snap.docs.map((d) =>
+            deserializeActivityLog(d.data() as Record<string, unknown>)
+          );
+          callbacks.onHydrate({ activityLogs: list });
+        }
+        markCollectionLoaded(CLOUD_COLLECTIONS.activityLogs, snap.size);
+      },
+      handleSubError(CLOUD_COLLECTIONS.activityLogs)
+    )
+  );
+
+  // 8. Retake Requests
+  unsubs.push(
+    onSnapshot(
+      scopedCollectionQuery(CLOUD_COLLECTIONS.retakeRequests, user),
+      (snap) => {
+        if (snap.size > 0 || initialSeedChecked) {
+          const list = snap.docs.map((d) =>
+            deserializeRetakeRequest(d.data() as Record<string, unknown>)
+          );
+          callbacks.onHydrate({ retakeRequests: list });
+        }
+        markCollectionLoaded(CLOUD_COLLECTIONS.retakeRequests, snap.size);
+      },
+      handleSubError(CLOUD_COLLECTIONS.retakeRequests)
+    )
+  );
+
+  return () => {
+    unsubs.forEach((u) => u());
+  };
+}
+
+// ==================== ATOMIC UPSERT & DELETE HELPERS ====================
+
+async function upsertRecord(
+  colName: string,
+  docId: string,
+  createData: Record<string, unknown>,
+  updateData: Record<string, unknown>
+): Promise<void> {
+  const ref = doc(db, colName, docId);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, updateData);
+    } else {
+      await setDoc(ref, createData);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `${colName}/${docId}`);
+  }
+}
+
+export async function syncSchoolYearToCloud(
+  schoolYear: string,
+  user: User
+): Promise<void> {
+  const { docId, createData, updateData } = serializePortalConfig(schoolYear, user);
+  await upsertRecord(CLOUD_COLLECTIONS.portalConfig, docId, createData, updateData);
+}
+
+export async function syncAccountToCloud(
+  acc: UserAccount,
+  user: User
+): Promise<void> {
+  const { docId, createData, updateData } = serializeAccount(acc, user.uid);
+  await upsertRecord(CLOUD_COLLECTIONS.accounts, docId, createData, updateData);
+}
+
+export async function deleteAccountFromCloud(accountId: string): Promise<void> {
+  const docId = sanitizeFirestoreId(accountId, 'acc');
+  try {
+    await deleteDoc(doc(db, CLOUD_COLLECTIONS.accounts, docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `${CLOUD_COLLECTIONS.accounts}/${docId}`);
+  }
+}
+
+export async function syncStudentToCloud(
+  student: StudentRecord,
+  user: User
+): Promise<void> {
+  const { docId, createData, updateData } = serializeStudent(student, user.uid);
+  await upsertRecord(CLOUD_COLLECTIONS.students, docId, createData, updateData);
+}
+
+export async function deleteStudentFromCloud(studentId: string): Promise<void> {
+  const docId = sanitizeFirestoreId(studentId, 'stu');
+  try {
+    await deleteDoc(doc(db, CLOUD_COLLECTIONS.students, docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `${CLOUD_COLLECTIONS.students}/${docId}`);
+  }
+}
+
+export async function syncAssessmentToCloud(
+  rec: SectionAssessment,
+  user: User
+): Promise<void> {
+  const { docId, createData, updateData } = serializeAssessment(rec, user.uid);
+  await upsertRecord(CLOUD_COLLECTIONS.assessments, docId, createData, updateData);
+}
+
+export async function deleteAssessmentFromCloud(assessmentId: string): Promise<void> {
+  const docId = sanitizeFirestoreId(assessmentId, 'sec');
+  try {
+    await deleteDoc(doc(db, CLOUD_COLLECTIONS.assessments, docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `${CLOUD_COLLECTIONS.assessments}/${docId}`);
+  }
+}
+
+export async function syncExamPackageToCloud(
+  pkg: SubjectExamPackage,
+  user: User
+): Promise<void> {
+  const { docId, createData, updateData } = serializeExamPackage(pkg, user.uid);
+  await upsertRecord(CLOUD_COLLECTIONS.examPackages, docId, createData, updateData);
+}
+
+export async function syncScheduleToCloud(
+  schedule: ExamScheduleConfig,
+  user: User
+): Promise<void> {
+  const { docId, createData, updateData } = serializeSchedule(schedule, user.uid);
+  await upsertRecord(CLOUD_COLLECTIONS.schedules, docId, createData, updateData);
+}
+
+export async function syncActivityLogToCloud(
+  log: ExamActivityLog,
+  user: User
+): Promise<void> {
+  const { docId, createData, updateData } = serializeActivityLog(log, user.uid);
+  await upsertRecord(CLOUD_COLLECTIONS.activityLogs, docId, createData, updateData);
+}
+
+export async function syncRetakeRequestToCloud(
+  request: RetakeRequest,
+  user: User
+): Promise<void> {
+  const { docId, createData, updateData } = serializeRetakeRequest(request, user.uid);
+  await upsertRecord(CLOUD_COLLECTIONS.retakeRequests, docId, createData, updateData);
+}
+
+/**
+ * Uploads a full workspace (used for first-time empty cloud seeding,
+ * Super Admin backup restore, or sample dataset reset).
+ */
+export async function pushFullWorkspaceToCloud(
+  payload: FullWorkspacePayload,
+  user: User,
+  clearExistingFirst = false
+): Promise<void> {
+  try {
+    if (clearExistingFirst) {
+      const cols = Object.values(CLOUD_COLLECTIONS);
+      for (const colName of cols) {
+        const snap = await getDocs(scopedCollectionQuery(colName, user));
+        if (snap.empty) continue;
+        let delBatch = writeBatch(db);
+        let count = 0;
+        for (const d of snap.docs) {
+          delBatch.delete(d.ref);
+          count += 1;
+          if (count >= 400) {
+            await delBatch.commit();
+            delBatch = writeBatch(db);
+            count = 0;
+          }
+        }
+        if (count > 0) await delBatch.commit();
+      }
+    }
+
+    const ops: Array<{ col: string; docId: string; data: Record<string, unknown> }> = [];
+
+    const cfg = serializePortalConfig(payload.schoolYear, user);
+    ops.push({ col: CLOUD_COLLECTIONS.portalConfig, docId: cfg.docId, data: cfg.createData });
+
+    for (const acc of payload.accounts) {
+      const s = serializeAccount(acc, user.uid);
+      ops.push({ col: CLOUD_COLLECTIONS.accounts, docId: s.docId, data: s.createData });
+    }
+    for (const st of payload.students) {
+      const s = serializeStudent(st, user.uid);
+      ops.push({ col: CLOUD_COLLECTIONS.students, docId: s.docId, data: s.createData });
+    }
+    for (const rec of payload.assessments) {
+      const s = serializeAssessment(rec, user.uid);
+      ops.push({ col: CLOUD_COLLECTIONS.assessments, docId: s.docId, data: s.createData });
+    }
+    for (const pkg of payload.examPackages) {
+      const s = serializeExamPackage(pkg, user.uid);
+      ops.push({ col: CLOUD_COLLECTIONS.examPackages, docId: s.docId, data: s.createData });
+    }
+    for (const sch of payload.schedules) {
+      const s = serializeSchedule(sch, user.uid);
+      ops.push({ col: CLOUD_COLLECTIONS.schedules, docId: s.docId, data: s.createData });
+    }
+    for (const log of payload.activityLogs) {
+      const s = serializeActivityLog(log, user.uid);
+      ops.push({ col: CLOUD_COLLECTIONS.activityLogs, docId: s.docId, data: s.createData });
+    }
+    for (const req of payload.retakeRequests) {
+      const s = serializeRetakeRequest(req, user.uid);
+      ops.push({ col: CLOUD_COLLECTIONS.retakeRequests, docId: s.docId, data: s.createData });
+    }
+
+    // Commit in batches of 400
+    for (let i = 0; i < ops.length; i += 400) {
+      const chunk = ops.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        batch.set(doc(db, op.col, op.docId), op.data);
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'workspace_batch_sync');
+  }
+}

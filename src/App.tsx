@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   Award,
   BarChart3,
@@ -6,12 +7,16 @@ import {
   Building2,
   CheckCircle2,
   ClipboardCheck,
+  Cloud,
+  CloudOff,
   Download,
   FileSpreadsheet,
   GraduationCap,
   Layers,
+  Lock,
   Menu,
   Plus,
+  RefreshCw,
   RotateCcw,
   Settings,
   ShieldAlert,
@@ -58,6 +63,27 @@ import {
 } from './components/SuperAdminSystemView';
 import { StudentExamPortalView } from './components/StudentExamPortalView';
 import { TeacherStudentScoresView } from './components/TeacherStudentScoresView';
+import { GrenadeLoginScreen } from './components/GrenadeLoginScreen';
+import { auth, googleProvider } from './firebase';
+import {
+  CloudSyncStatus,
+  deleteAccountFromCloud,
+  deleteAssessmentFromCloud,
+  deleteStudentFromCloud,
+  ensureUserProfile,
+  FullWorkspacePayload,
+  pushFullWorkspaceToCloud,
+  sanitizeFirestoreId,
+  subscribeToCloudWorkspace,
+  syncAccountToCloud,
+  syncActivityLogToCloud,
+  syncAssessmentToCloud,
+  syncExamPackageToCloud,
+  syncRetakeRequestToCloud,
+  syncScheduleToCloud,
+  syncSchoolYearToCloud,
+  syncStudentToCloud,
+} from './services/cloudSyncService';
 import { downloadOfficialTemplate } from './utils/excelService';
 import {
   computeSchoolSummary,
@@ -173,8 +199,161 @@ export default function App() {
     isNew: boolean;
   }>({ open: false, record: null, isNew: false });
 
+  // Interactive Grenade Login Gate & Auto Cloud Sync State
+  const [isPortalUnlocked, setIsPortalUnlocked] = useState<boolean>(false);
+  const [directStudentLogin, setDirectStudentLogin] = useState<StudentRecord | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>('disconnected');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  // Latest local state ref for initial empty cloud seed
+  const latestWorkspaceRef = useRef<FullWorkspacePayload>({
+    schoolYear,
+    accounts,
+    students,
+    assessments,
+    examPackages,
+    schedules,
+    activityLogs,
+    retakeRequests,
+  });
+  latestWorkspaceRef.current = {
+    schoolYear,
+    accounts,
+    students,
+    assessments,
+    examPackages,
+    schedules,
+    activityLogs,
+    retakeRequests,
+  };
+
   // Notification banner
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Firebase Auth listener
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      if (!user) {
+        setCloudStatus('disconnected');
+        setLastSyncedAt(null);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Bidirectional Real-Time Auto Cloud Sync (Preview <-> Live Publish)
+  useEffect(() => {
+    if (!firebaseUser || !firebaseUser.emailVerified) {
+      setCloudStatus('disconnected');
+      return;
+    }
+
+    let cancelled = false;
+    let unsubCloud: (() => void) | null = null;
+    setCloudStatus('connecting');
+
+    void (async () => {
+      try {
+        await ensureUserProfile(firebaseUser);
+        if (cancelled) return;
+
+        unsubCloud = subscribeToCloudWorkspace(firebaseUser, {
+          onHydrate: (partial) => {
+            if (partial.schoolYear) setSchoolYear(partial.schoolYear);
+            if (partial.accounts && partial.accounts.length > 0) {
+              setAccounts(partial.accounts);
+            }
+            if (partial.students) setStudents(partial.students);
+            if (partial.assessments) setAssessments(partial.assessments);
+            if (partial.examPackages) setExamPackages(partial.examPackages);
+            if (partial.schedules) setSchedules(partial.schedules);
+            if (partial.activityLogs) setActivityLogs(partial.activityLogs);
+            if (partial.retakeRequests) setRetakeRequests(partial.retakeRequests);
+          },
+          onInitialEmpty: async () => {
+            await pushFullWorkspaceToCloud(
+              latestWorkspaceRef.current,
+              firebaseUser,
+              false
+            );
+          },
+          onSyncMeta: (meta) => {
+            setCloudStatus(meta.status);
+            if (meta.lastSyncedAt) setLastSyncedAt(meta.lastSyncedAt);
+            if (meta.error) {
+              setAuthError(meta.error);
+            } else {
+              setAuthError(null);
+            }
+          },
+        });
+      } catch (err) {
+        if (!cancelled) {
+          setCloudStatus('error');
+          setAuthError(
+            err instanceof Error ? err.message : 'Unable to initialize cloud sync.'
+          );
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (unsubCloud) unsubCloud();
+    };
+  }, [firebaseUser]);
+
+  const runCloudSync = useCallback(
+    (task: (user: User) => Promise<void>) => {
+      if (!firebaseUser || !firebaseUser.emailVerified) return;
+      setCloudStatus('syncing');
+      void task(firebaseUser)
+        .then(() => {
+          setCloudStatus('synced');
+          setLastSyncedAt(new Date().toISOString());
+        })
+        .catch((err) => {
+          setCloudStatus('error');
+          console.error('Auto Cloud Sync write failed:', err);
+        });
+    },
+    [firebaseUser]
+  );
+
+  const handleGoogleSignIn = useCallback(async (): Promise<User | null> => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      setFirebaseUser(cred.user);
+      setNotice(
+        `Auto Cloud Sync enabled as ${cred.user.displayName || cred.user.email}. Changes now sync live across Preview and Live Publish.`
+      );
+      return cred.user;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Google sign-in was cancelled or blocked.';
+      setAuthError(msg);
+      return null;
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleGoogleSignOut = useCallback(async () => {
+    try {
+      await signOut(auth);
+      setFirebaseUser(null);
+      setCloudStatus('disconnected');
+      setLastSyncedAt(null);
+    } catch (err) {
+      console.error('Sign out failed:', err);
+    }
+  }, []);
 
   // Persist state in localStorage
   useEffect(() => {
@@ -281,38 +460,60 @@ export default function App() {
   };
 
   // ==================== HANDLERS ====================
+  const handleChangeSchoolYear = (nextSy: string) => {
+    setSchoolYear(nextSy);
+    runCloudSync((user) => syncSchoolYearToCloud(nextSy, user));
+  };
+
   const handleImportRecords = (
     imported: SectionAssessment[],
     replaceMatching: boolean
   ) => {
-    setAssessments((prev) => {
-      const next = [...prev];
-      for (const incoming of imported) {
-        const matchedTeacher = accounts.find(
-          (a) =>
-            a.role === 'teacher' &&
-            a.assignedSubjects.includes(incoming.subjectHeader)
-        );
-        const enriched: SectionAssessment = {
-          ...incoming,
-          teacherId: matchedTeacher ? matchedTeacher.id : incoming.teacherId,
+    const prevList = latestWorkspaceRef.current.assessments;
+    const next = [...prevList];
+    const syncedToPush: SectionAssessment[] = [];
+
+    for (const incoming of imported) {
+      const matchedTeacher = accounts.find(
+        (a) =>
+          a.role === 'teacher' &&
+          a.assignedSubjects.includes(incoming.subjectHeader)
+      );
+      const enriched: SectionAssessment = {
+        ...incoming,
+        id: sanitizeFirestoreId(incoming.id, 'sec'),
+        teacherId: matchedTeacher ? matchedTeacher.id : incoming.teacherId,
+      };
+
+      const existingIdx = next.findIndex(
+        (r) =>
+          r.subjectHeader === enriched.subjectHeader &&
+          r.section.toUpperCase() === enriched.section.toUpperCase() &&
+          r.term === enriched.term
+      );
+
+      if (existingIdx >= 0 && replaceMatching) {
+        const merged = {
+          ...enriched,
+          id: sanitizeFirestoreId(next[existingIdx].id, 'sec'),
         };
-
-        const existingIdx = next.findIndex(
-          (r) =>
-            r.subjectHeader === enriched.subjectHeader &&
-            r.section.toUpperCase() === enriched.section.toUpperCase() &&
-            r.term === enriched.term
-        );
-
-        if (existingIdx >= 0 && replaceMatching) {
-          next[existingIdx] = { ...enriched, id: next[existingIdx].id };
-        } else {
-          next.push(enriched);
-        }
+        next[existingIdx] = merged;
+        syncedToPush.push(merged);
+      } else {
+        next.push(enriched);
+        syncedToPush.push(enriched);
       }
-      return next;
-    });
+    }
+
+    setAssessments(next);
+
+    if (syncedToPush.length > 0) {
+      runCloudSync(async (user) => {
+        for (const rec of syncedToPush) {
+          await syncAssessmentToCloud(rec, user);
+        }
+      });
+    }
 
     if (imported.length > 0) {
       setSelectedTerm(imported[0].term);
@@ -326,119 +527,159 @@ export default function App() {
   };
 
   const handleSaveSection = (updated: SectionAssessment) => {
+    const normalized: SectionAssessment = {
+      ...updated,
+      id: sanitizeFirestoreId(updated.id, 'sec'),
+    };
     setAssessments((prev) => {
-      const idx = prev.findIndex((r) => r.id === updated.id);
+      const idx = prev.findIndex((r) => r.id === normalized.id);
       if (idx >= 0) {
         const copy = [...prev];
-        copy[idx] = updated;
+        copy[idx] = normalized;
         return copy;
       }
-      return [...prev, updated];
+      return [...prev, normalized];
     });
-    setSelectedSubjectHeader(updated.subjectHeader);
+    runCloudSync((user) => syncAssessmentToCloud(normalized, user));
+    setSelectedSubjectHeader(normalized.subjectHeader);
     setNotice(
-      `Saved ${updated.subjectHeader} (${updated.section}). Exam metrics will reveal automatically once learners complete the exam.`
+      `Saved ${normalized.subjectHeader} (${normalized.section}). Exam metrics will reveal automatically once learners complete the exam.`
     );
   };
 
   const handleCompleteExamReveal = (updated: SectionAssessment) => {
+    const normalized: SectionAssessment = {
+      ...updated,
+      id: sanitizeFirestoreId(updated.id, 'sec'),
+    };
     setAssessments((prev) =>
-      prev.map((r) => (r.id === updated.id ? updated : r))
+      prev.map((r) => (r.id === normalized.id ? normalized : r))
     );
-    setSelectedSubjectHeader(updated.subjectHeader);
+    runCloudSync((user) => syncAssessmentToCloud(normalized, user));
+    setSelectedSubjectHeader(normalized.subjectHeader);
     setNotice(
-      `Exam graded for ${updated.section} (${updated.actualTakers} takers). Assessment Table, Admin Consolidated Results, and Item Analysis updated automatically.`
+      `Exam graded for ${normalized.section} (${normalized.actualTakers} takers). Assessment Table, Admin Consolidated Results, and Item Analysis updated automatically.`
     );
   };
 
   const handleDeleteSection = (recordId: string) => {
     setAssessments((prev) => prev.filter((r) => r.id !== recordId));
+    runCloudSync(() => deleteAssessmentFromCloud(recordId));
     setNotice('Section assessment record removed.');
   };
 
   const handleSaveExamPackage = (pkg: SubjectExamPackage) => {
+    const normalized: SubjectExamPackage = {
+      ...pkg,
+      id: sanitizeFirestoreId(pkg.id || `${pkg.subjectHeader}__${pkg.term}`, 'pkg'),
+    };
     setExamPackages((prev) => {
       const idx = prev.findIndex(
-        (p) => p.subjectHeader === pkg.subjectHeader && p.term === pkg.term
+        (p) => p.subjectHeader === normalized.subjectHeader && p.term === normalized.term
       );
       if (idx >= 0) {
         const copy = [...prev];
-        copy[idx] = pkg;
+        copy[idx] = normalized;
         return copy;
       }
-      return [...prev, pkg];
+      return [...prev, normalized];
     });
+    runCloudSync((user) => syncExamPackageToCloud(normalized, user));
     setNotice(
-      `Saved Test Questionnaire & TOS for ${pkg.subjectHeader} (${pkg.term}) with original item sequence preserved.`
+      `Saved Test Questionnaire & TOS for ${normalized.subjectHeader} (${normalized.term}) with original item sequence preserved.`
     );
   };
 
   const handleAddStudent = (student: StudentRecord) => {
-    setStudents((prev) => [student, ...prev]);
+    const normalized: StudentRecord = {
+      ...student,
+      id: sanitizeFirestoreId(student.id, 'stu'),
+    };
+    setStudents((prev) => [normalized, ...prev]);
+    runCloudSync((user) => syncStudentToCloud(normalized, user));
     setNotice(
-      `Registered ${student.fullName} (LRN ${student.lrn}) under Section ${student.section}.`
+      `Registered ${normalized.fullName} (LRN ${normalized.lrn}) under Section ${normalized.section}.`
     );
   };
 
   const handleDeleteStudent = (studentId: string) => {
     setStudents((prev) => prev.filter((s) => s.id !== studentId));
+    runCloudSync(() => deleteStudentFromCloud(studentId));
     setNotice('Student removed from registry.');
   };
 
   const handleSaveSchedule = (schedule: ExamScheduleConfig) => {
+    const normalized: ExamScheduleConfig = {
+      ...schedule,
+      id: sanitizeFirestoreId(schedule.id, 'sch'),
+    };
     setSchedules((prev) => {
       const idx = prev.findIndex(
-        (s) => s.sectionAssessmentId === schedule.sectionAssessmentId
+        (s) => s.sectionAssessmentId === normalized.sectionAssessmentId
       );
       if (idx >= 0) {
         const copy = [...prev];
-        copy[idx] = schedule;
+        copy[idx] = normalized;
         return copy;
       }
-      return [schedule, ...prev];
+      return [normalized, ...prev];
     });
+    runCloudSync((user) => syncScheduleToCloud(normalized, user));
     setNotice(
-      `Saved Exam Schedule for ${schedule.subjectHeader} — ${schedule.section} (${schedule.term}).`
+      `Saved Exam Schedule for ${normalized.subjectHeader} — ${normalized.section} (${normalized.term}).`
     );
   };
 
   const handleUpsertActivityLog = (log: ExamActivityLog) => {
+    const normalized: ExamActivityLog = {
+      ...log,
+      id: sanitizeFirestoreId(log.id, 'log'),
+    };
     setActivityLogs((prev) => {
-      const idx = prev.findIndex((l) => l.id === log.id);
+      const idx = prev.findIndex((l) => l.id === normalized.id);
       if (idx >= 0) {
         const copy = [...prev];
-        copy[idx] = log;
+        copy[idx] = normalized;
         return copy;
       }
-      return [log, ...prev];
+      return [normalized, ...prev];
     });
+    runCloudSync((user) => syncActivityLogToCloud(normalized, user));
   };
 
   const handleUnlockExam = (logId: string, unlockedBy: string) => {
     const nowIso = new Date().toISOString();
-    setActivityLogs((prev) =>
-      prev.map((log) => {
-        if (log.id !== logId) return log;
-        const updatedLocks = log.lockEvents.map((ev, i) =>
-          i === log.lockEvents.length - 1
-            ? { ...ev, unlockedBy, unlockedAt: nowIso }
-            : ev
-        );
-        return {
-          ...log,
-          isLocked: false,
-          status: 'in_progress',
-          lockEvents: updatedLocks,
-        };
-      })
+    const target = latestWorkspaceRef.current.activityLogs.find((l) => l.id === logId);
+    if (!target) return;
+
+    const updatedLocks = target.lockEvents.map((ev, i) =>
+      i === target.lockEvents.length - 1
+        ? { ...ev, unlockedBy, unlockedAt: nowIso }
+        : ev
     );
+    const unlockedLog: ExamActivityLog = {
+      ...target,
+      isLocked: false,
+      status: 'in_progress',
+      lockEvents: updatedLocks,
+    };
+
+    setActivityLogs((prev) =>
+      prev.map((log) => (log.id === logId ? unlockedLog : log))
+    );
+    runCloudSync((user) => syncActivityLogToCloud(unlockedLog, user));
     setNotice(`Examination unlocked by ${unlockedBy}. Student can now resume immediately.`);
   };
 
   const handleRequestRetake = (request: RetakeRequest) => {
-    setRetakeRequests((prev) => [request, ...prev]);
+    const normalized: RetakeRequest = {
+      ...request,
+      id: sanitizeFirestoreId(request.id, 'retake'),
+    };
+    setRetakeRequests((prev) => [normalized, ...prev]);
+    runCloudSync((user) => syncRetakeRequestToCloud(normalized, user));
     setNotice(
-      `Retake request submitted for ${request.subjectHeader} (${request.term}). Subject Teacher notified.`
+      `Retake request submitted for ${normalized.subjectHeader} (${normalized.term}). Subject Teacher notified.`
     );
   };
 
@@ -447,19 +688,23 @@ export default function App() {
     decision: 'approved' | 'declined',
     retakeDateTime?: string
   ) => {
-    setRetakeRequests((prev) =>
-      prev.map((req) =>
-        req.id === requestId
-          ? {
-              ...req,
-              status: decision,
-              scheduledRetakeDateTime:
-                decision === 'approved' ? retakeDateTime : undefined,
-              reviewedBy: activeAccount.name,
-            }
-          : req
-      )
+    const target = latestWorkspaceRef.current.retakeRequests.find(
+      (req) => req.id === requestId
     );
+    if (!target) return;
+
+    const updatedReq: RetakeRequest = {
+      ...target,
+      status: decision,
+      scheduledRetakeDateTime:
+        decision === 'approved' ? retakeDateTime : undefined,
+      reviewedBy: activeAccount.name,
+    };
+
+    setRetakeRequests((prev) =>
+      prev.map((req) => (req.id === requestId ? updatedReq : req))
+    );
+    runCloudSync((user) => syncRetakeRequestToCloud(updatedReq, user));
     setNotice(
       decision === 'approved'
         ? 'Retake request approved and scheduled. Student can now start their retake exam.'
@@ -481,110 +726,119 @@ export default function App() {
   }) => {
     handleUpsertActivityLog(payload.finalLog);
 
-    setAssessments((prev) =>
-      prev.map((rec) => {
-        if (rec.id !== payload.sectionAssessmentId) return rec;
-
-        const submission: StudentExamSubmission = {
-          id: `sub-${payload.student.lrn}-${Date.now()}`,
-          studentLrn: payload.student.lrn,
-          studentName: payload.student.fullName,
-          sex: payload.student.sex,
-          score: payload.score,
-          totalItems: payload.totalItems,
-          answers: payload.answers,
-          itemCorrect: payload.itemCorrect,
-          submittedAt: payload.finalLog.submitTime,
-          attemptNumber: payload.finalLog.retakeAttemptNumber,
-        };
-
-        const existingSubs = rec.studentSubmissions ?? [];
-        const hasIndividualMode =
-          rec.examStatus === 'pending' || existingSubs.length > 0;
-
-        if (hasIndividualMode) {
-          // Replace prior attempt for the same LRN if retaking, else append
-          const filtered = existingSubs.filter(
-            (s) => s.studentLrn !== payload.student.lrn
-          );
-          const nextSubmissions = [...filtered, submission];
-          const computed = computeSectionStatsFromStudents(
-            nextSubmissions,
-            payload.totalItems
-          );
-          return {
-            ...rec,
-            examStatus: 'completed',
-            totalItems: computed.totalItems,
-            actualTakers: computed.actualTakers,
-            minScore: computed.minScore,
-            maxScore: computed.maxScore,
-            average: computed.average,
-            median: computed.median,
-            stdDeviation: computed.stdDeviation,
-            mps: computed.mps,
-            proficiency: computed.proficiency,
-            studentSubmissions: nextSubmissions,
-            itemResults: computed.itemResults,
-            rawUploaded: undefined,
-            updatedAt: new Date().toISOString(),
-          };
-        }
-
-        // Fallback when appending a student to an aggregate-only uploaded Excel section
-        const nextTakers = rec.actualTakers + 1;
-        const pct = payload.percentage;
-        const genderKey = payload.student.sex === 'Female' ? 'female' : 'male';
-        const nextProf = {
-          highlyProficient: { ...rec.proficiency.highlyProficient },
-          proficient: { ...rec.proficiency.proficient },
-          nearlyProficient: { ...rec.proficiency.nearlyProficient },
-          lowProficient: { ...rec.proficiency.lowProficient },
-          notProficient: { ...rec.proficiency.notProficient },
-        };
-        if (pct >= 90) nextProf.highlyProficient[genderKey] += 1;
-        else if (pct >= 75) nextProf.proficient[genderKey] += 1;
-        else if (pct >= 50) nextProf.nearlyProficient[genderKey] += 1;
-        else if (pct >= 25) nextProf.lowProficient[genderKey] += 1;
-        else nextProf.notProficient[genderKey] += 1;
-
-        const nextAvg = round2(
-          (rec.average * rec.actualTakers + payload.score) / nextTakers
-        );
-        const nextMps = round2(
-          payload.totalItems > 0 ? (nextAvg / payload.totalItems) * 100 : rec.mps
-        );
-
-        const nextItemResults = { ...(rec.itemResults || {}) };
-        Object.entries(payload.itemCorrect).forEach(([itemStr, isCorrect]) => {
-          const num = Number(itemStr);
-          const cur = nextItemResults[num] ?? { correct: 0, total: 0 };
-          nextItemResults[num] = {
-            correct: cur.correct + (isCorrect ? 1 : 0),
-            total: cur.total + 1,
-          };
-        });
-
-        return {
-          ...rec,
-          examStatus: 'completed',
-          actualTakers: nextTakers,
-          minScore: Math.min(rec.minScore, payload.score),
-          maxScore: Math.max(rec.maxScore, payload.score),
-          average: nextAvg,
-          mps: nextMps,
-          proficiency: nextProf,
-          itemResults: nextItemResults,
-          rawUploaded: undefined,
-          updatedAt: new Date().toISOString(),
-        };
-      })
+    const rec = latestWorkspaceRef.current.assessments.find(
+      (r) => r.id === payload.sectionAssessmentId
     );
+    if (!rec) return;
+
+    const submission: StudentExamSubmission = {
+      id: `sub-${payload.student.lrn}-${Date.now()}`,
+      studentLrn: payload.student.lrn,
+      studentName: payload.student.fullName,
+      sex: payload.student.sex,
+      score: payload.score,
+      totalItems: payload.totalItems,
+      answers: payload.answers,
+      itemCorrect: payload.itemCorrect,
+      submittedAt: payload.finalLog.submitTime,
+      attemptNumber: payload.finalLog.retakeAttemptNumber,
+    };
+
+    const existingSubs = rec.studentSubmissions ?? [];
+    const hasIndividualMode =
+      rec.examStatus === 'pending' || existingSubs.length > 0;
+
+    let updatedAssessment: SectionAssessment;
+
+    if (hasIndividualMode) {
+      const filtered = existingSubs.filter(
+        (s) => s.studentLrn !== payload.student.lrn
+      );
+      const nextSubmissions = [...filtered, submission];
+      const computed = computeSectionStatsFromStudents(
+        nextSubmissions,
+        payload.totalItems
+      );
+      updatedAssessment = {
+        ...rec,
+        examStatus: 'completed',
+        totalItems: computed.totalItems,
+        actualTakers: computed.actualTakers,
+        minScore: computed.minScore,
+        maxScore: computed.maxScore,
+        average: computed.average,
+        median: computed.median,
+        stdDeviation: computed.stdDeviation,
+        mps: computed.mps,
+        proficiency: computed.proficiency,
+        studentSubmissions: nextSubmissions,
+        itemResults: computed.itemResults,
+        rawUploaded: undefined,
+        updatedAt: new Date().toISOString(),
+      };
+    } else {
+      const nextTakers = rec.actualTakers + 1;
+      const pct = payload.percentage;
+      const genderKey = payload.student.sex === 'Female' ? 'female' : 'male';
+      const nextProf = {
+        highlyProficient: { ...rec.proficiency.highlyProficient },
+        proficient: { ...rec.proficiency.proficient },
+        nearlyProficient: { ...rec.proficiency.nearlyProficient },
+        lowProficient: { ...rec.proficiency.lowProficient },
+        notProficient: { ...rec.proficiency.notProficient },
+      };
+      if (pct >= 90) nextProf.highlyProficient[genderKey] += 1;
+      else if (pct >= 75) nextProf.proficient[genderKey] += 1;
+      else if (pct >= 50) nextProf.nearlyProficient[genderKey] += 1;
+      else if (pct >= 25) nextProf.lowProficient[genderKey] += 1;
+      else nextProf.notProficient[genderKey] += 1;
+
+      const nextAvg = round2(
+        (rec.average * rec.actualTakers + payload.score) / nextTakers
+      );
+      const nextMps = round2(
+        payload.totalItems > 0 ? (nextAvg / payload.totalItems) * 100 : rec.mps
+      );
+
+      const nextItemResults = { ...(rec.itemResults || {}) };
+      Object.entries(payload.itemCorrect).forEach(([itemStr, isCorrect]) => {
+        const num = Number(itemStr);
+        const cur = nextItemResults[num] ?? { correct: 0, total: 0 };
+        nextItemResults[num] = {
+          correct: cur.correct + (isCorrect ? 1 : 0),
+          total: cur.total + 1,
+        };
+      });
+
+      updatedAssessment = {
+        ...rec,
+        examStatus: 'completed',
+        actualTakers: nextTakers,
+        minScore: Math.min(rec.minScore, payload.score),
+        maxScore: Math.max(rec.maxScore, payload.score),
+        average: nextAvg,
+        mps: nextMps,
+        proficiency: nextProf,
+        itemResults: nextItemResults,
+        rawUploaded: undefined,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    setAssessments((prev) =>
+      prev.map((r) => (r.id === updatedAssessment.id ? updatedAssessment : r))
+    );
+    runCloudSync((user) => syncAssessmentToCloud(updatedAssessment, user));
   };
 
   const handleAddTeacherAccount = (acc: UserAccount) => {
-    setAccounts((prev) => [...prev, acc]);
-    setNotice(`Created Teacher / Adviser account for ${acc.name}.`);
+    const normalized: UserAccount = {
+      ...acc,
+      id: sanitizeFirestoreId(acc.id, 'acc'),
+    };
+    setAccounts((prev) => [...prev, normalized]);
+    runCloudSync((user) => syncAccountToCloud(normalized, user));
+    setNotice(`Created Teacher / Adviser account for ${normalized.name}.`);
   };
 
   const handleDeleteTeacherAccount = (accountId: string) => {
@@ -592,6 +846,7 @@ export default function App() {
     if (activeAccountId === accountId) {
       setActiveAccountId(SEED_ACCOUNTS[0].id);
     }
+    runCloudSync(() => deleteAccountFromCloud(accountId));
     setNotice('Teacher account removed.');
   };
 
@@ -604,7 +859,8 @@ export default function App() {
     setSchedules(payload.schedules);
     setActivityLogs(payload.activityLogs);
     setRetakeRequests(payload.retakeRequests);
-    setNotice('Full system backup restored successfully.');
+    runCloudSync((user) => pushFullWorkspaceToCloud(payload, user, true));
+    setNotice('Full system backup restored and synced to Cloud.');
   };
 
   const handleResetDemo = () => {
@@ -618,6 +874,22 @@ export default function App() {
     setActivityLogs(SEED_ACTIVITY_LOGS);
     setRetakeRequests(SEED_RETAKE_REQUESTS);
     setSelectedTerm('Term 1');
+    runCloudSync((user) =>
+      pushFullWorkspaceToCloud(
+        {
+          schoolYear: SCHOOL_YEAR,
+          accounts: SEED_ACCOUNTS,
+          students: SEED_STUDENTS,
+          assessments: SEED_ASSESSMENTS,
+          examPackages: SEED_EXAM_PACKAGES,
+          schedules: SEED_SCHEDULES,
+          activityLogs: SEED_ACTIVITY_LOGS,
+          retakeRequests: SEED_RETAKE_REQUESTS,
+        },
+        user,
+        true
+      )
+    );
     setNotice(
       'Restored Barobo NHS SY 2026–2027 sample dataset (Super Admin, Teachers, Students, Schedules, Logs, TOS & Questionnaires).'
     );
@@ -735,6 +1007,33 @@ export default function App() {
       return 'Teacher Account / Activity Logs & Retake Requests';
     return `Teacher Account / Item Analysis / ${selectedSubjectHeader}`;
   }, [isStudentMode, isSuperAdmin, activeTab, selectedSubjectHeader]);
+
+  // ==================== INTERACTIVE GRENADE LOGIN GATE ====================
+  if (!isPortalUnlocked) {
+    return (
+      <GrenadeLoginScreen
+        schoolYear={schoolYear}
+        accounts={accounts}
+        students={students}
+        firebaseUser={firebaseUser}
+        cloudStatus={cloudStatus}
+        authLoading={authLoading}
+        authError={authError}
+        onGoogleSignIn={handleGoogleSignIn}
+        onGoogleSignOut={handleGoogleSignOut}
+        onEnterAsStaff={(accountId) => {
+          setDirectStudentLogin(null);
+          handleAccountSwitch(accountId);
+          setIsPortalUnlocked(true);
+        }}
+        onEnterAsStudent={(student) => {
+          setDirectStudentLogin(student);
+          setActiveAccountId(STUDENT_PORTAL_ACCOUNT_ID);
+          setIsPortalUnlocked(true);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen flex bg-[#F9F8F7] text-stone-900">
@@ -1213,6 +1512,18 @@ export default function App() {
             <RotateCcw className="w-3.5 h-3.5 shrink-0" />
             <span className="whitespace-nowrap">Reset Sample Data</span>
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              setDirectStudentLogin(null);
+              setIsPortalUnlocked(false);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-[#661224] hover:bg-[#FDF5F7] rounded-md transition-colors cursor-pointer"
+          >
+            <Lock className="w-3.5 h-3.5 shrink-0" />
+            <span className="whitespace-nowrap">Lock / Grenade Login</span>
+          </button>
         </div>
       </aside>
 
@@ -1244,6 +1555,50 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            {/* Live Auto Cloud Sync Control */}
+            {firebaseUser ? (
+              <div
+                title={
+                  lastSyncedAt
+                    ? `Auto Cloud Synced (${firebaseUser.email}) · Last synced ${new Date(lastSyncedAt).toLocaleTimeString()}`
+                    : `Auto Cloud Sync active (${firebaseUser.email})`
+                }
+                className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border whitespace-nowrap shrink-0 ${
+                  cloudStatus === 'error'
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : cloudStatus === 'syncing' || cloudStatus === 'connecting'
+                    ? 'bg-[#FEFAEE] border-[#DFC47F] text-[#7A5107]'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                }`}
+              >
+                {cloudStatus === 'syncing' || cloudStatus === 'connecting' ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {cloudStatus === 'error'
+                    ? 'Sync Issue'
+                    : cloudStatus === 'syncing' || cloudStatus === 'connecting'
+                    ? 'Syncing...'
+                    : 'Cloud Synced'}
+                </span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={authLoading}
+                onClick={() => void handleGoogleSignIn()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-[#7A5107] bg-[#FEFAEE] border border-[#DFC47F] rounded-md hover:bg-[#FBF1D6] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden md:inline">
+                  {authLoading ? 'Connecting...' : 'Enable Cloud Sync'}
+                </span>
+                <span className="md:hidden">Sync</span>
+              </button>
+            )}
+
             {!isStudentMode && (
               <>
                 <select
@@ -1333,6 +1688,7 @@ export default function App() {
               onUpsertActivityLog={handleUpsertActivityLog}
               onSubmitStudentExam={handleStudentSubmitExam}
               onRequestRetake={handleRequestRetake}
+              initialStudent={directStudentLogin}
             />
           )}
 
@@ -1617,7 +1973,7 @@ export default function App() {
           {isSuperAdmin && activeTab === 'super_admin_system' && (
             <SuperAdminSystemView
               schoolYear={schoolYear}
-              onChangeSchoolYear={setSchoolYear}
+              onChangeSchoolYear={handleChangeSchoolYear}
               selectedTerm={selectedTerm}
               onChangeTerm={setSelectedTerm}
               accounts={accounts}

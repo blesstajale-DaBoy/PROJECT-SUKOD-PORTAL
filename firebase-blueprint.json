@@ -1,0 +1,298 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator lookup entry keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Non-PII Firebase Auth user profile record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "portalRole": { "type": "string", "enum": ["super_admin", "teacher", "student"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "portalRole", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII subcollection document for an authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "PortalConfig": {
+      "title": "PortalConfig",
+      "description": "Global school year and portal metadata synced across preview and live publish.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schoolYear": { "type": "string", "maxLength": 40 },
+        "updatedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "schoolYear", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "PortalAccount": {
+      "title": "PortalAccount",
+      "description": "School faculty or administrator portal role profile.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["super_admin", "teacher", "student"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "department": { "type": "string", "enum": ["JHS", "SHS"] },
+        "adviserSection": { "type": "string", "maxLength": 80 },
+        "adviserGradeLevel": { "type": "string", "maxLength": 40 },
+        "adviserStrand": { "type": "string", "maxLength": 60 },
+        "assignedSubjects": { "type": "array" },
+        "profile": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "role", "title", "assignedSubjects", "createdAt", "updatedAt"]
+    },
+    "StudentRecord": {
+      "title": "StudentRecord",
+      "description": "Registered learner record with LRN and section assignment.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lrn": { "type": "string", "maxLength": 24, "pattern": "^[0-9]{12}$" },
+        "fullName": { "type": "string", "maxLength": 140 },
+        "sex": { "type": "string", "enum": ["Male", "Female"] },
+        "department": { "type": "string", "enum": ["JHS", "SHS"] },
+        "gradeLevel": { "type": "string", "maxLength": 32 },
+        "strand": { "type": "string", "maxLength": 60 },
+        "section": { "type": "string", "maxLength": 80 },
+        "adviserId": { "type": "string", "maxLength": 128 },
+        "password": { "type": "string", "maxLength": 120 },
+        "registeredAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "lrn", "fullName", "sex", "department", "gradeLevel", "section", "adviserId", "password", "registeredAt", "createdAt", "updatedAt"]
+    },
+    "SectionAssessment": {
+      "title": "SectionAssessment",
+      "description": "Section examination statistics, Male/Female proficiency brackets, and per-item results.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subject": { "type": "string", "maxLength": 100 },
+        "department": { "type": "string", "enum": ["JHS", "SHS"] },
+        "gradeLevel": { "type": "string", "maxLength": 32 },
+        "shsCategory": { "type": "string", "maxLength": 80 },
+        "subjectHeader": { "type": "string", "maxLength": 120 },
+        "term": { "type": "string", "enum": ["Term 1", "Term 2", "Term 3"] },
+        "schoolYear": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "maxLength": 80 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "teacherProfile": { "type": "object" },
+        "examStatus": { "type": "string", "enum": ["pending", "completed"] },
+        "totalItems": { "type": "number" },
+        "actualTakers": { "type": "number" },
+        "minScore": { "type": "number" },
+        "maxScore": { "type": "number" },
+        "average": { "type": "number" },
+        "median": { "type": "number" },
+        "stdDeviation": { "type": "number" },
+        "mps": { "type": "number" },
+        "proficiency": { "type": "object" },
+        "studentSubmissions": { "type": "array" },
+        "itemResults": { "type": "object" },
+        "sourceFileName": { "type": "string", "maxLength": 200 },
+        "rawUploaded": { "type": "object" },
+        "updatedAtStr": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "subject", "department", "gradeLevel", "subjectHeader", "term", "schoolYear", "section", "teacherId", "teacherProfile", "examStatus", "totalItems", "actualTakers", "minScore", "maxScore", "average", "median", "stdDeviation", "mps", "proficiency", "updatedAtStr", "createdAt", "updatedAt"]
+    },
+    "SubjectExamPackage": {
+      "title": "SubjectExamPackage",
+      "description": "Table of Specifications (TOS) and Test Questionnaire with preserved original item sequence.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectHeader": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "department": { "type": "string", "enum": ["JHS", "SHS"] },
+        "gradeLevel": { "type": "string", "maxLength": 32 },
+        "shsCategory": { "type": "string", "maxLength": 80 },
+        "term": { "type": "string", "enum": ["Term 1", "Term 2", "Term 3"] },
+        "tosEntries": { "type": "array" },
+        "tosSourceName": { "type": "string", "maxLength": 200 },
+        "questions": { "type": "array" },
+        "questionnaireSourceName": { "type": "string", "maxLength": 200 },
+        "updatedAtStr": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "subjectHeader", "subject", "department", "gradeLevel", "term", "tosEntries", "questions", "updatedAtStr", "createdAt", "updatedAt"]
+    },
+    "ExamScheduleConfig": {
+      "title": "ExamScheduleConfig",
+      "description": "Exam timing, passing score, randomization, and retake policy configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sectionAssessmentId": { "type": "string", "maxLength": 128 },
+        "subjectHeader": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "section": { "type": "string", "maxLength": 80 },
+        "department": { "type": "string", "enum": ["JHS", "SHS"] },
+        "gradeLevel": { "type": "string", "maxLength": 32 },
+        "shsCategory": { "type": "string", "maxLength": 80 },
+        "term": { "type": "string", "enum": ["Term 1", "Term 2", "Term 3"] },
+        "startDateTime": { "type": "string", "maxLength": 40 },
+        "endDateTime": { "type": "string", "maxLength": 40 },
+        "totalTimeLimitMinutes": { "type": "number" },
+        "perQuestionTimeLimitMinutes": { "type": "number" },
+        "passingScorePct": { "type": "number" },
+        "allowRetake": { "type": "boolean" },
+        "retakeDateTime": { "type": "string", "maxLength": 40 },
+        "randomizeQuestions": { "type": "boolean" },
+        "assignedStudentLrns": { "type": "array" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "sectionAssessmentId", "subjectHeader", "subject", "section", "department", "gradeLevel", "term", "startDateTime", "endDateTime", "totalTimeLimitMinutes", "perQuestionTimeLimitMinutes", "passingScorePct", "allowRetake", "randomizeQuestions", "assignedStudentLrns", "isActive", "createdAt", "updatedAt"]
+    },
+    "ExamActivityLog": {
+      "title": "ExamActivityLog",
+      "description": "Anti-cheating telemetry, lock events, and exam submission audit log.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentLrn": { "type": "string", "maxLength": 24 },
+        "studentName": { "type": "string", "maxLength": 140 },
+        "studentSex": { "type": "string", "enum": ["Male", "Female"] },
+        "section": { "type": "string", "maxLength": 80 },
+        "subjectHeader": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "term": { "type": "string", "enum": ["Term 1", "Term 2", "Term 3"] },
+        "sectionAssessmentId": { "type": "string", "maxLength": 128 },
+        "loginTime": { "type": "string", "maxLength": 64 },
+        "startTime": { "type": "string", "maxLength": 64 },
+        "submitTime": { "type": "string", "maxLength": 64 },
+        "durationSeconds": { "type": "number" },
+        "tabSwitchCount": { "type": "number" },
+        "warningIssuedAt": { "type": "string", "maxLength": 64 },
+        "lockEvents": { "type": "array" },
+        "isLocked": { "type": "boolean" },
+        "timePerQuestionSec": { "type": "object" },
+        "savedAnswers": { "type": "object" },
+        "savedDisplayOrder": { "type": "array" },
+        "retakeAttemptNumber": { "type": "number" },
+        "score": { "type": "number" },
+        "totalItems": { "type": "number" },
+        "percentage": { "type": "number" },
+        "passed": { "type": "boolean" },
+        "ipAddress": { "type": "string", "maxLength": 64 },
+        "deviceInfo": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["in_progress", "locked", "submitted"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "studentLrn", "studentName", "studentSex", "section", "subjectHeader", "subject", "term", "sectionAssessmentId", "loginTime", "startTime", "durationSeconds", "tabSwitchCount", "lockEvents", "isLocked", "timePerQuestionSec", "retakeAttemptNumber", "ipAddress", "deviceInfo", "status", "createdAt", "updatedAt"]
+    },
+    "RetakeRequest": {
+      "title": "RetakeRequest",
+      "description": "Learner exam retake request and teacher approval state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentLrn": { "type": "string", "maxLength": 24 },
+        "studentName": { "type": "string", "maxLength": 140 },
+        "section": { "type": "string", "maxLength": 80 },
+        "subjectHeader": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "term": { "type": "string", "enum": ["Term 1", "Term 2", "Term 3"] },
+        "sectionAssessmentId": { "type": "string", "maxLength": 128 },
+        "previousScore": { "type": "number" },
+        "previousTotal": { "type": "number" },
+        "previousPct": { "type": "number" },
+        "requestedAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["pending", "approved", "declined"] },
+        "scheduledRetakeDateTime": { "type": "string", "maxLength": 40 },
+        "reviewedBy": { "type": "string", "maxLength": 120 },
+        "teacherNote": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "studentLrn", "studentName", "section", "subjectHeader", "subject", "term", "sectionAssessmentId", "previousScore", "previousTotal", "previousPct", "requestedAt", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted administrator lookup table."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public non-PII user profiles keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Private PII subcollection isolated per user."
+    },
+    "/portal_config/{configId}": {
+      "schema": { "$ref": "#/entities/PortalConfig" },
+      "description": "School year and portal metadata synced across preview and live publish."
+    },
+    "/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/PortalAccount" },
+      "description": "Faculty and administrator portal role records."
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentRecord" },
+      "description": "Registered learner directory for LRN exam portal."
+    },
+    "/assessments/{assessmentId}": {
+      "schema": { "$ref": "#/entities/SectionAssessment" },
+      "description": "Section examination metrics and Male/Female proficiency distributions."
+    },
+    "/exam_packages/{packageId}": {
+      "schema": { "$ref": "#/entities/SubjectExamPackage" },
+      "description": "TOS entries and Test Questionnaires."
+    },
+    "/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/ExamScheduleConfig" },
+      "description": "Scheduled online examination windows and policies."
+    },
+    "/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ExamActivityLog" },
+      "description": "Anti-cheating telemetry and exam attempt audit logs."
+    },
+    "/retake_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/RetakeRequest" },
+      "description": "Learner exam retake requests and decisions."
+    }
+  }
+}

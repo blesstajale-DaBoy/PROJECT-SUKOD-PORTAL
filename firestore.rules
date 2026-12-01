@@ -1,0 +1,615 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== GLOBAL HARDENED PRIMITIVES ====================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'blesstajale@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwnerUid(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isValidOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(data, key) {
+      return !(key in data) || (data[key] is number);
+    }
+
+    function isValidOptionalBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function isValidOptionalMap(data, key) {
+      return !(key in data) || (data[key] is map);
+    }
+
+    function isValidOptionalList(data, key, maxSize) {
+      return !(key in data) || (data[key] is list && data[key].size() <= maxSize);
+    }
+
+    function isValidStringList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize && (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    function isValidMapList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize && (listVal.size() == 0 || listVal[0] is map);
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+
+    function isValidAdminRecord(data, docId) {
+      return data.keys().hasAll(['uid', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.uid == docId &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserPublicProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'portalRole', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'portalRole', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.portalRole is string && data.portalRole in ['super_admin', 'teacher', 'student'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPortalConfig(data, docId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'schoolYear', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerUid', 'schoolYear', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.ownerUid) &&
+        data.schoolYear is string && data.schoolYear.size() >= 4 && data.schoolYear.size() <= 40 &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPortalAccount(data, docId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'name', 'role', 'title', 'assignedSubjects', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'name', 'role', 'title', 'department',
+          'adviserSection', 'adviserGradeLevel', 'adviserStrand',
+          'assignedSubjects', 'profile', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.ownerUid) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.role is string && data.role in ['super_admin', 'teacher', 'student'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        (!('department' in data) || (data.department is string && data.department in ['JHS', 'SHS'])) &&
+        isValidOptionalString(data, 'adviserSection', 80) &&
+        isValidOptionalString(data, 'adviserGradeLevel', 40) &&
+        isValidOptionalString(data, 'adviserStrand', 60) &&
+        isValidStringList(data.assignedSubjects, 40) &&
+        isValidOptionalMap(data, 'profile') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudentRecord(data, docId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'lrn', 'fullName', 'sex', 'department',
+          'gradeLevel', 'section', 'adviserId', 'password', 'registeredAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'lrn', 'fullName', 'sex', 'department',
+          'gradeLevel', 'strand', 'section', 'adviserId', 'password', 'registeredAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.ownerUid) &&
+        data.lrn is string && data.lrn.size() >= 6 && data.lrn.size() <= 24 &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 140 &&
+        data.sex is string && data.sex in ['Male', 'Female'] &&
+        data.department is string && data.department in ['JHS', 'SHS'] &&
+        data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 32 &&
+        isValidOptionalString(data, 'strand', 60) &&
+        data.section is string && data.section.size() >= 1 && data.section.size() <= 80 &&
+        data.adviserId is string && data.adviserId.size() >= 1 && data.adviserId.size() <= 128 &&
+        data.password is string && data.password.size() >= 1 && data.password.size() <= 120 &&
+        data.registeredAt is string && data.registeredAt.size() >= 1 && data.registeredAt.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSectionAssessment(data, docId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'subject', 'department', 'gradeLevel', 'subjectHeader',
+          'term', 'schoolYear', 'section', 'teacherId', 'teacherProfile', 'examStatus',
+          'totalItems', 'actualTakers', 'minScore', 'maxScore', 'average', 'median',
+          'stdDeviation', 'mps', 'proficiency', 'updatedAtStr', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'subject', 'department', 'gradeLevel', 'shsCategory', 'subjectHeader',
+          'term', 'schoolYear', 'section', 'teacherId', 'teacherProfile', 'examStatus',
+          'totalItems', 'actualTakers', 'minScore', 'maxScore', 'average', 'median',
+          'stdDeviation', 'mps', 'proficiency', 'studentSubmissions', 'itemResults',
+          'sourceFileName', 'rawUploaded', 'updatedAtStr', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.ownerUid) &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.department is string && data.department in ['JHS', 'SHS'] &&
+        data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 32 &&
+        isValidOptionalString(data, 'shsCategory', 80) &&
+        data.subjectHeader is string && data.subjectHeader.size() >= 1 && data.subjectHeader.size() <= 120 &&
+        data.term is string && data.term in ['Term 1', 'Term 2', 'Term 3'] &&
+        data.schoolYear is string && data.schoolYear.size() >= 4 && data.schoolYear.size() <= 40 &&
+        data.section is string && data.section.size() >= 1 && data.section.size() <= 80 &&
+        data.teacherId is string && data.teacherId.size() >= 1 && data.teacherId.size() <= 128 &&
+        data.teacherProfile is map &&
+        data.examStatus is string && data.examStatus in ['pending', 'completed'] &&
+        data.totalItems is number && data.totalItems >= 0 &&
+        data.actualTakers is number && data.actualTakers >= 0 &&
+        data.minScore is number &&
+        data.maxScore is number &&
+        data.average is number &&
+        data.median is number &&
+        data.stdDeviation is number &&
+        data.mps is number &&
+        data.proficiency is map &&
+        isValidOptionalList(data, 'studentSubmissions', 250) &&
+        isValidOptionalMap(data, 'itemResults') &&
+        isValidOptionalString(data, 'sourceFileName', 200) &&
+        isValidOptionalMap(data, 'rawUploaded') &&
+        data.updatedAtStr is string && data.updatedAtStr.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidExamPackage(data, docId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'subjectHeader', 'subject', 'department', 'gradeLevel',
+          'term', 'tosEntries', 'questions', 'updatedAtStr', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'subjectHeader', 'subject', 'department', 'gradeLevel',
+          'shsCategory', 'term', 'tosEntries', 'tosSourceName', 'questions',
+          'questionnaireSourceName', 'updatedAtStr', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.ownerUid) &&
+        data.subjectHeader is string && data.subjectHeader.size() >= 1 && data.subjectHeader.size() <= 120 &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.department is string && data.department in ['JHS', 'SHS'] &&
+        data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 32 &&
+        isValidOptionalString(data, 'shsCategory', 80) &&
+        data.term is string && data.term in ['Term 1', 'Term 2', 'Term 3'] &&
+        isValidMapList(data.tosEntries, 150) &&
+        isValidOptionalString(data, 'tosSourceName', 200) &&
+        isValidMapList(data.questions, 200) &&
+        isValidOptionalString(data, 'questionnaireSourceName', 200) &&
+        data.updatedAtStr is string && data.updatedAtStr.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScheduleConfig(data, docId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'sectionAssessmentId', 'subjectHeader', 'subject', 'section',
+          'department', 'gradeLevel', 'term', 'startDateTime', 'endDateTime',
+          'totalTimeLimitMinutes', 'perQuestionTimeLimitMinutes', 'passingScorePct',
+          'allowRetake', 'randomizeQuestions', 'assignedStudentLrns', 'isActive',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'sectionAssessmentId', 'subjectHeader', 'subject', 'section',
+          'department', 'gradeLevel', 'shsCategory', 'term', 'startDateTime', 'endDateTime',
+          'totalTimeLimitMinutes', 'perQuestionTimeLimitMinutes', 'passingScorePct',
+          'allowRetake', 'retakeDateTime', 'randomizeQuestions', 'assignedStudentLrns', 'isActive',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.ownerUid) &&
+        data.sectionAssessmentId is string && data.sectionAssessmentId.size() >= 1 && data.sectionAssessmentId.size() <= 128 &&
+        data.subjectHeader is string && data.subjectHeader.size() >= 1 && data.subjectHeader.size() <= 120 &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.section is string && data.section.size() >= 1 && data.section.size() <= 80 &&
+        data.department is string && data.department in ['JHS', 'SHS'] &&
+        data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 32 &&
+        isValidOptionalString(data, 'shsCategory', 80) &&
+        data.term is string && data.term in ['Term 1', 'Term 2', 'Term 3'] &&
+        data.startDateTime is string && data.startDateTime.size() <= 40 &&
+        data.endDateTime is string && data.endDateTime.size() <= 40 &&
+        data.totalTimeLimitMinutes is number && data.totalTimeLimitMinutes >= 1 && data.totalTimeLimitMinutes <= 480 &&
+        data.perQuestionTimeLimitMinutes is number && data.perQuestionTimeLimitMinutes >= 0 && data.perQuestionTimeLimitMinutes <= 60 &&
+        data.passingScorePct is number && data.passingScorePct >= 0 && data.passingScorePct <= 100 &&
+        data.allowRetake is bool &&
+        isValidOptionalString(data, 'retakeDateTime', 40) &&
+        data.randomizeQuestions is bool &&
+        isValidStringList(data.assignedStudentLrns, 250) &&
+        data.isActive is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data, docId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'studentLrn', 'studentName', 'studentSex', 'section',
+          'subjectHeader', 'subject', 'term', 'sectionAssessmentId', 'loginTime',
+          'startTime', 'durationSeconds', 'tabSwitchCount', 'lockEvents', 'isLocked',
+          'timePerQuestionSec', 'retakeAttemptNumber', 'ipAddress', 'deviceInfo',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'studentLrn', 'studentName', 'studentSex', 'section',
+          'subjectHeader', 'subject', 'term', 'sectionAssessmentId', 'loginTime',
+          'startTime', 'submitTime', 'durationSeconds', 'tabSwitchCount', 'warningIssuedAt',
+          'lockEvents', 'isLocked', 'timePerQuestionSec', 'savedAnswers', 'savedDisplayOrder',
+          'retakeAttemptNumber', 'score', 'totalItems', 'percentage', 'passed',
+          'ipAddress', 'deviceInfo', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.ownerUid) &&
+        data.studentLrn is string && data.studentLrn.size() <= 24 &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 140 &&
+        data.studentSex is string && data.studentSex in ['Male', 'Female'] &&
+        data.section is string && data.section.size() >= 1 && data.section.size() <= 80 &&
+        data.subjectHeader is string && data.subjectHeader.size() >= 1 && data.subjectHeader.size() <= 120 &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.term is string && data.term in ['Term 1', 'Term 2', 'Term 3'] &&
+        data.sectionAssessmentId is string && data.sectionAssessmentId.size() <= 128 &&
+        data.loginTime is string && data.loginTime.size() <= 64 &&
+        data.startTime is string && data.startTime.size() <= 64 &&
+        isValidOptionalString(data, 'submitTime', 64) &&
+        data.durationSeconds is number && data.durationSeconds >= 0 &&
+        data.tabSwitchCount is number && data.tabSwitchCount >= 0 &&
+        isValidOptionalString(data, 'warningIssuedAt', 64) &&
+        isValidMapList(data.lockEvents, 50) &&
+        data.isLocked is bool &&
+        data.timePerQuestionSec is map &&
+        isValidOptionalMap(data, 'savedAnswers') &&
+        isValidOptionalList(data, 'savedDisplayOrder', 200) &&
+        data.retakeAttemptNumber is number && data.retakeAttemptNumber >= 1 &&
+        isValidOptionalNumber(data, 'score') &&
+        isValidOptionalNumber(data, 'totalItems') &&
+        isValidOptionalNumber(data, 'percentage') &&
+        isValidOptionalBool(data, 'passed') &&
+        data.ipAddress is string && data.ipAddress.size() <= 64 &&
+        data.deviceInfo is string && data.deviceInfo.size() <= 240 &&
+        data.status is string && data.status in ['in_progress', 'locked', 'submitted'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRetakeRequest(data, docId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'studentLrn', 'studentName', 'section', 'subjectHeader',
+          'subject', 'term', 'sectionAssessmentId', 'previousScore', 'previousTotal',
+          'previousPct', 'requestedAt', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'studentLrn', 'studentName', 'section', 'subjectHeader',
+          'subject', 'term', 'sectionAssessmentId', 'previousScore', 'previousTotal',
+          'previousPct', 'requestedAt', 'status', 'scheduledRetakeDateTime',
+          'reviewedBy', 'teacherNote', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == docId &&
+        isValidId(data.ownerUid) &&
+        data.studentLrn is string && data.studentLrn.size() <= 24 &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 140 &&
+        data.section is string && data.section.size() >= 1 && data.section.size() <= 80 &&
+        data.subjectHeader is string && data.subjectHeader.size() >= 1 && data.subjectHeader.size() <= 120 &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.term is string && data.term in ['Term 1', 'Term 2', 'Term 3'] &&
+        data.sectionAssessmentId is string && data.sectionAssessmentId.size() <= 128 &&
+        data.previousScore is number &&
+        data.previousTotal is number &&
+        data.previousPct is number &&
+        data.requestedAt is string && data.requestedAt.size() <= 64 &&
+        data.status is string && data.status in ['pending', 'approved', 'declined'] &&
+        isValidOptionalString(data, 'scheduledRetakeDateTime', 40) &&
+        isValidOptionalString(data, 'reviewedBy', 120) &&
+        isValidOptionalString(data, 'teacherNote', 300) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ==================== COLLECTIONS ====================
+
+    // 1. Admins registry (only bootstrapped admin can manage)
+    match /admins/{adminId} {
+      allow get: if isVerifiedUser() && isValidId(adminId) && (isBootstrappedAdmin() || request.auth.uid == adminId);
+      allow list: if isBootstrappedAdmin();
+      allow create: if isBootstrappedAdmin() && isValidId(adminId) && isValidAdminRecord(incoming(), adminId) && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isBootstrappedAdmin() && isValidId(adminId);
+    }
+
+    // 2. User profiles + Split PII private subcollection
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (isOwnerUid(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.uid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(userId) && isOwnerUid(userId) &&
+        isValidUserPublicProfile(incoming(), userId) &&
+        (incoming().portalRole != 'super_admin' || isAdmin()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(userId) &&
+        isValidUserPublicProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (isOwnerUid(userId) &&
+            incoming().portalRole == existing().portalRole &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+
+      match /private/{docId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(docId) && (isOwnerUid(userId) || isAdmin());
+        allow list: if false;
+        allow create: if isVerifiedUser() && isValidId(userId) && isValidId(docId) && isOwnerUid(userId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          existsAfter(/databases/$(database)/documents/users/$(userId));
+        allow update: if isVerifiedUser() && isValidId(userId) && isValidId(docId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (isAdmin() || (isOwnerUid(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])));
+        allow delete: if isAdmin() && isValidId(userId) && isValidId(docId);
+      }
+    }
+
+    // 3. Portal Configuration (School Year)
+    match /portal_config/{configId} {
+      allow get: if isVerifiedUser() && isValidId(configId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(configId) &&
+        isValidPortalConfig(incoming(), configId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(configId) &&
+        isValidPortalConfig(incoming(), configId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['schoolYear', 'updatedBy', 'updatedAt']))
+        );
+      allow delete: if isVerifiedUser() && isValidId(configId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // 4. Portal Accounts (Faculty / Advisers)
+    match /accounts/{accountId} {
+      allow get: if isVerifiedUser() && isValidId(accountId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(accountId) &&
+        isValidPortalAccount(incoming(), accountId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(accountId) &&
+        isValidPortalAccount(incoming(), accountId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'role', 'title', 'department', 'adviserSection',
+              'adviserGradeLevel', 'adviserStrand', 'assignedSubjects', 'profile', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerifiedUser() && isValidId(accountId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // 5. Student Registry
+    match /students/{studentId} {
+      allow get: if isVerifiedUser() && isValidId(studentId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(studentId) &&
+        isValidStudentRecord(incoming(), studentId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(studentId) &&
+        isValidStudentRecord(incoming(), studentId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lrn', 'fullName', 'sex', 'department', 'gradeLevel', 'strand',
+              'section', 'adviserId', 'password', 'registeredAt', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerifiedUser() && isValidId(studentId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // 6. Section Assessments
+    match /assessments/{assessmentId} {
+      allow get: if isVerifiedUser() && isValidId(assessmentId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(assessmentId) &&
+        isValidSectionAssessment(incoming(), assessmentId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(assessmentId) &&
+        isValidSectionAssessment(incoming(), assessmentId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'subject', 'department', 'gradeLevel', 'shsCategory', 'subjectHeader',
+              'term', 'schoolYear', 'section', 'teacherId', 'teacherProfile', 'examStatus',
+              'totalItems', 'actualTakers', 'minScore', 'maxScore', 'average', 'median',
+              'stdDeviation', 'mps', 'proficiency', 'studentSubmissions', 'itemResults',
+              'sourceFileName', 'rawUploaded', 'updatedAtStr', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerifiedUser() && isValidId(assessmentId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // 7. TOS & Test Questionnaire Packages
+    match /exam_packages/{packageId} {
+      allow get: if isVerifiedUser() && isValidId(packageId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(packageId) &&
+        isValidExamPackage(incoming(), packageId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(packageId) &&
+        isValidExamPackage(incoming(), packageId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'subjectHeader', 'subject', 'department', 'gradeLevel', 'shsCategory',
+              'term', 'tosEntries', 'tosSourceName', 'questions',
+              'questionnaireSourceName', 'updatedAtStr', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerifiedUser() && isValidId(packageId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // 8. Exam Schedules
+    match /schedules/{scheduleId} {
+      allow get: if isVerifiedUser() && isValidId(scheduleId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(scheduleId) &&
+        isValidScheduleConfig(incoming(), scheduleId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(scheduleId) &&
+        isValidScheduleConfig(incoming(), scheduleId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'sectionAssessmentId', 'subjectHeader', 'subject', 'section',
+              'department', 'gradeLevel', 'shsCategory', 'term', 'startDateTime', 'endDateTime',
+              'totalTimeLimitMinutes', 'perQuestionTimeLimitMinutes', 'passingScorePct',
+              'allowRetake', 'retakeDateTime', 'randomizeQuestions', 'assignedStudentLrns',
+              'isActive', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerifiedUser() && isValidId(scheduleId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // 9. Exam Activity Logs (with Terminal State Locking once submitted)
+    match /activity_logs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(logId) &&
+        isValidActivityLog(incoming(), logId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(logId) &&
+        isValidActivityLog(incoming(), logId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid &&
+            existing().status != 'submitted' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'submitTime', 'durationSeconds', 'tabSwitchCount', 'warningIssuedAt',
+              'lockEvents', 'isLocked', 'timePerQuestionSec', 'savedAnswers',
+              'savedDisplayOrder', 'score', 'totalItems', 'percentage', 'passed',
+              'status', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerifiedUser() && isValidId(logId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // 10. Retake Requests (with Terminal State Locking once approved/declined)
+    match /retake_requests/{requestId} {
+      allow get: if isVerifiedUser() && isValidId(requestId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(requestId) &&
+        isValidRetakeRequest(incoming(), requestId) &&
+        incoming().ownerUid == request.auth.uid &&
+        (incoming().status == 'pending' || isAdmin()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(requestId) &&
+        isValidRetakeRequest(incoming(), requestId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'scheduledRetakeDateTime', 'reviewedBy', 'teacherNote', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerifiedUser() && isValidId(requestId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+  }
+}

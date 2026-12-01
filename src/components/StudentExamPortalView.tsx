@@ -46,6 +46,7 @@ interface StudentExamPortalViewProps {
     finalLog: ExamActivityLog;
   }) => void;
   onRequestRetake: (request: RetakeRequest) => void;
+  initialStudent?: StudentRecord | null;
 }
 
 interface ActiveExamRunState {
@@ -122,13 +123,25 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
   onUpsertActivityLog,
   onSubmitStudentExam,
   onRequestRetake,
+  initialStudent,
 }) => {
   // Student Login State
-  const [lrnInput, setLrnInput] = useState('');
+  const [lrnInput, setLrnInput] = useState(initialStudent?.lrn || '');
   const [passwordInput, setPasswordInput] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [loggedInStudent, setLoggedInStudent] = useState<StudentRecord | null>(null);
-  const [loginTimestamp, setLoginTimestamp] = useState<string>('');
+  const [loggedInStudent, setLoggedInStudent] = useState<StudentRecord | null>(
+    initialStudent ?? null
+  );
+  const [loginTimestamp, setLoginTimestamp] = useState<string>(() =>
+    initialStudent ? new Date().toISOString() : ''
+  );
+
+  useEffect(() => {
+    if (initialStudent) {
+      setLoggedInStudent(initialStudent);
+      setLoginTimestamp((prev) => prev || new Date().toISOString());
+    }
+  }, [initialStudent?.id]);
 
   // Live Exam & Result State
   const [activeRun, setActiveRun] = useState<ActiveExamRunState | null>(null);
