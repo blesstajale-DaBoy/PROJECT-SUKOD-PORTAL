@@ -17,6 +17,7 @@ import {
 import {
   computeSchoolSummary,
   computeSectionMetrics,
+  formatCleanNum,
   formatNum,
   formatPct,
   inferDepartmentFromGrade,
@@ -370,39 +371,52 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
             <table className="w-full border-collapse text-xs">
               <thead>
                 <tr className="bg-[#661224] text-white">
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2 py-2 text-center w-9">#</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2.5 py-2 text-left">DEPT</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2.5 py-2 text-left">SUBJECT</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2.5 py-2 text-left">GRADE / CATEGORY</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2.5 py-2 text-left">SECTION</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2 py-2 text-right">ACTUAL TAKERS</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2 py-2 text-right bg-[#865B0A]">MPS</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2 py-2 text-right bg-[#865B0A]">P-SCORE</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2 py-2 text-right">SKEWNESS</th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2 py-2 text-center w-9">#</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2.5 py-2 text-left">DEPT</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2.5 py-2 text-left">SUBJECT</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2.5 py-2 text-left">GRADE / CATEGORY</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2.5 py-2 text-left">SECTION</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2 py-2 text-right">ACTUAL TAKERS</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2 py-2 text-right bg-[#865B0A]">MPS</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2 py-2 text-right bg-[#865B0A]">P-SCORE</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2 py-2 text-right">SKEWNESS</th>
+                  <th colSpan={20} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-bold bg-[#7B162C]">
+                    PROFICIENCY LEVELS
+                  </th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2 py-2 text-center min-w-[76px]">
+                    TOTAL N OF TAKERS
+                  </th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2 py-2 text-center min-w-[84px] bg-[#865B0A]">
+                    PERCENTAGE (%)
+                  </th>
+                  <th rowSpan={3} className="no-print border border-[#8E2A3F] px-2.5 py-2 text-center">ACTION</th>
+                </tr>
+                <tr className="bg-[#7B162C] text-white text-[11px]">
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
                     HIGHLY PROFICIENT (100%–90%)
                   </th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
                     PROFICIENT (89%–75%)
                   </th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
                     NEARLY PROFICIENT (74%–50%)
                   </th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
                     LOW PROFICIENT (49%–25%)
                   </th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
                     NOT PROFICIENT (24%–0%)
                   </th>
-                  <th rowSpan={2} className="no-print border border-[#8E2A3F] px-2.5 py-2 text-center">ACTION</th>
                 </tr>
                 <tr className="bg-[#911D37] text-white text-[10px]">
                   {[0, 1, 2, 3, 4].map((bandIdx) => (
                     <React.Fragment key={bandIdx}>
-                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold">MALE</th>
-                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold">FEMALE</th>
-                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold">TOTAL N</th>
-                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold bg-[#93640C] text-[#FEFAEE]">%</th>
+                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold min-w-[44px]">MALE</th>
+                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold min-w-[52px]">FEMALE</th>
+                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold min-w-[56px]">TOTAL N</th>
+                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold min-w-[78px] bg-[#93640C] text-[#FEFAEE] whitespace-nowrap">
+                        PERCENTAGE (%)
+                      </th>
                     </React.Fragment>
                   ))}
                 </tr>
@@ -440,7 +454,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
                         {rec.section}
                       </td>
                       <td className="border border-stone-200 px-2 py-2 text-right font-mono tabular-nums font-medium">
-                        {isPending ? '—' : rec.actualTakers}
+                        {isPending ? '—' : rec.actualTakers || m?.totalNOfTakers || 0}
                       </td>
                       <td className="border border-stone-200 px-2 py-2 text-right font-mono tabular-nums font-semibold bg-[#FEFAEE] text-[#93640C]">
                         {m ? formatPct(m.mps) : '—'}
@@ -467,6 +481,12 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
                           </td>
                         </React.Fragment>
                       ))}
+                      <td className="border border-stone-200 px-2 py-2 text-right font-mono tabular-nums font-semibold text-stone-900">
+                        {m ? formatCleanNum(m.totalNOfTakers) : '—'}
+                      </td>
+                      <td className="border border-stone-200 px-2 py-2 text-right font-mono tabular-nums font-semibold bg-[#FEFAEE] text-[#93640C]">
+                        {m ? formatPct(m.percentageOfTotalTakers) : '—'}
+                      </td>
                       <td className="no-print border border-stone-200 px-2.5 py-2 text-center whitespace-nowrap">
                         <button
                           type="button"
@@ -495,10 +515,10 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
                     {summary.completedSections}/{summary.totalSections} Conducted
                   </td>
                   <td className="border border-[#8E2A3F] px-2.5 py-3 text-left font-mono tabular-nums whitespace-nowrap">
-                    Total: {summary.totalTakers}
+                    M: {summary.totalMale} · F: {summary.totalFemale}
                   </td>
                   <td className="border border-[#8E2A3F] px-2 py-3 text-right font-mono tabular-nums whitespace-nowrap">
-                    Avg {formatNum(summary.avgTakers, 1)}
+                    {summary.totalTakers}
                   </td>
                   <td className="border border-[#8E2A3F] px-2 py-3 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
                     {formatPct(summary.avgMps)}
@@ -533,6 +553,12 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
                       </td>
                     </React.Fragment>
                   ))}
+                  <td className="border border-[#8E2A3F] px-2 py-3 text-right font-mono tabular-nums">
+                    {summary.totalProficiencyN}
+                  </td>
+                  <td className="border border-[#8E2A3F] px-2 py-3 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
+                    {formatPct(summary.totalProficiencyPct)}
+                  </td>
                   <td className="no-print border border-[#8E2A3F] px-2.5 py-3 text-center text-rose-200 font-normal">
                     Consolidated
                   </td>
@@ -540,31 +566,54 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
               </tbody>
             </table>
           ) : (
-            /* Subject-Level Consolidated Grouping with Male/Female breakdown */
+            /* Subject-Level Consolidated Grouping with Explicit Male/Female/Total N/Percentage (%) Breakdown */
             <table className="w-full border-collapse text-xs">
               <thead>
                 <tr className="bg-[#661224] text-white">
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-3 py-2 text-left">DEPT</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-3 py-2 text-left">SUBJECT SHEET</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2.5 py-2 text-center">SECTIONS</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2.5 py-2 text-right">TOTAL TAKERS</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2.5 py-2 text-right bg-[#865B0A]">AVG MPS</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2.5 py-2 text-right bg-[#865B0A]">AVG P-SCORE</th>
-                  <th rowSpan={2} className="border border-[#8E2A3F] px-2.5 py-2 text-right">SKEWNESS</th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">HIGHLY PROF.</th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">PROFICIENT</th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">NEARLY PROF.</th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">LOW PROF.</th>
-                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center bg-[#7B162C]">NOT PROF.</th>
-                  <th rowSpan={2} className="no-print border border-[#8E2A3F] px-2.5 py-2 text-center">FULL SHEET</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-3 py-2 text-left">DEPT</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-3 py-2 text-left">SUBJECT SHEET</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2.5 py-2 text-center">SECTIONS</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2.5 py-2 text-right">TOTAL TAKERS</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2.5 py-2 text-right bg-[#865B0A]">AVG MPS</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2.5 py-2 text-right bg-[#865B0A]">AVG P-SCORE</th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2.5 py-2 text-right">SKEWNESS</th>
+                  <th colSpan={20} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-bold bg-[#7B162C]">
+                    PROFICIENCY LEVELS
+                  </th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2 py-2 text-center min-w-[76px]">
+                    TOTAL N OF TAKERS
+                  </th>
+                  <th rowSpan={3} className="border border-[#8E2A3F] px-2 py-2 text-center min-w-[84px] bg-[#865B0A]">
+                    PERCENTAGE (%)
+                  </th>
+                  <th rowSpan={3} className="no-print border border-[#8E2A3F] px-2.5 py-2 text-center">FULL SHEET</th>
+                </tr>
+                <tr className="bg-[#7B162C] text-white text-[11px]">
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
+                    HIGHLY PROFICIENT (100%–90%)
+                  </th>
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
+                    PROFICIENT (89%–75%)
+                  </th>
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
+                    NEARLY PROFICIENT (74%–50%)
+                  </th>
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
+                    LOW PROFICIENT (49%–25%)
+                  </th>
+                  <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
+                    NOT PROFICIENT (24%–0%)
+                  </th>
                 </tr>
                 <tr className="bg-[#911D37] text-white text-[10px]">
                   {[0, 1, 2, 3, 4].map((bandIdx) => (
                     <React.Fragment key={bandIdx}>
-                      <th className="border border-[#A43850] px-1.5 py-1 text-center">M</th>
-                      <th className="border border-[#A43850] px-1.5 py-1 text-center">F</th>
-                      <th className="border border-[#A43850] px-1.5 py-1 text-center">N</th>
-                      <th className="border border-[#A43850] px-1.5 py-1 text-center bg-[#93640C] text-[#FEFAEE]">%</th>
+                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold min-w-[44px]">MALE</th>
+                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold min-w-[52px]">FEMALE</th>
+                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold min-w-[56px]">TOTAL N</th>
+                      <th className="border border-[#A43850] px-1.5 py-1 text-center font-semibold min-w-[78px] bg-[#93640C] text-[#FEFAEE] whitespace-nowrap">
+                        PERCENTAGE (%)
+                      </th>
                     </React.Fragment>
                   ))}
                 </tr>
@@ -611,20 +660,26 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
                         ] as const
                       ).map((band, bIdx) => (
                         <React.Fragment key={bIdx}>
-                          <td className="border border-stone-200 px-1.5 py-2 text-right font-mono tabular-nums">
+                          <td className="border border-stone-200 px-1.5 py-2 text-right font-mono tabular-nums text-stone-700">
                             {band.male}
                           </td>
-                          <td className="border border-stone-200 px-1.5 py-2 text-right font-mono tabular-nums">
+                          <td className="border border-stone-200 px-1.5 py-2 text-right font-mono tabular-nums text-stone-700">
                             {band.female}
                           </td>
-                          <td className="border border-stone-200 px-1.5 py-2 text-right font-mono tabular-nums font-semibold">
+                          <td className="border border-stone-200 px-1.5 py-2 text-right font-mono tabular-nums font-semibold text-stone-900">
                             {band.totalN}
                           </td>
-                          <td className="border border-stone-200 px-1.5 py-2 text-right font-mono tabular-nums bg-[#FEFAEE] text-[#93640C]">
+                          <td className="border border-stone-200 px-1.5 py-2 text-right font-mono tabular-nums bg-[#FEFAEE] text-[#93640C] font-medium">
                             {formatPct(band.pct)}
                           </td>
                         </React.Fragment>
                       ))}
+                      <td className="border border-stone-200 px-2 py-2 text-right font-mono tabular-nums font-semibold text-stone-900">
+                        {g.summary.totalProficiencyN}
+                      </td>
+                      <td className="border border-stone-200 px-2 py-2 text-right font-mono tabular-nums font-semibold bg-[#FEFAEE] text-[#93640C]">
+                        {formatPct(g.summary.totalProficiencyPct)}
+                      </td>
                       <td className="no-print border border-stone-200 px-2.5 py-2 text-center whitespace-nowrap">
                         <button
                           type="button"
@@ -640,9 +695,82 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
                     </tr>
                   );
                 })}
+
+                {/* School-Wide Consolidated Summary Row for By Subject View */}
+                <tr className="bg-[#661224] text-white font-semibold">
+                  <td colSpan={2} className="border border-[#8E2A3F] px-3 py-3 text-left whitespace-nowrap">
+                    SCHOOL-WIDE SUMMARY ({subjectGroups.length} Subject{subjectGroups.length === 1 ? '' : 's'})
+                  </td>
+                  <td className="border border-[#8E2A3F] px-2.5 py-3 text-center font-mono tabular-nums whitespace-nowrap">
+                    {summary.completedSections}/{summary.totalSections}
+                  </td>
+                  <td className="border border-[#8E2A3F] px-2.5 py-3 text-right font-mono tabular-nums whitespace-nowrap">
+                    {summary.totalTakers}
+                  </td>
+                  <td className="border border-[#8E2A3F] px-2.5 py-3 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
+                    {formatPct(summary.avgMps)}
+                  </td>
+                  <td className="border border-[#8E2A3F] px-2.5 py-3 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
+                    {formatPct(summary.avgPScore)}
+                  </td>
+                  <td className="border border-[#8E2A3F] px-2.5 py-3 text-right font-mono tabular-nums">
+                    {formatNum(summary.avgSkewness, 2)}
+                  </td>
+                  {(
+                    [
+                      bt.highlyProficient,
+                      bt.proficient,
+                      bt.nearlyProficient,
+                      bt.lowProficient,
+                      bt.notProficient,
+                    ] as const
+                  ).map((band, i) => (
+                    <React.Fragment key={i}>
+                      <td className="border border-[#8E2A3F] px-1.5 py-3 text-right font-mono tabular-nums">
+                        {band.male}
+                      </td>
+                      <td className="border border-[#8E2A3F] px-1.5 py-3 text-right font-mono tabular-nums">
+                        {band.female}
+                      </td>
+                      <td className="border border-[#8E2A3F] px-1.5 py-3 text-right font-mono tabular-nums">
+                        {band.totalN}
+                      </td>
+                      <td className="border border-[#8E2A3F] px-1.5 py-3 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
+                        {formatPct(band.pct)}
+                      </td>
+                    </React.Fragment>
+                  ))}
+                  <td className="border border-[#8E2A3F] px-2 py-3 text-right font-mono tabular-nums">
+                    {summary.totalProficiencyN}
+                  </td>
+                  <td className="border border-[#8E2A3F] px-2 py-3 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
+                    {formatPct(summary.totalProficiencyPct)}
+                  </td>
+                  <td className="no-print border border-[#8E2A3F] px-2.5 py-3 text-center text-rose-200 font-normal">
+                    Consolidated
+                  </td>
+                </tr>
               </tbody>
             </table>
           )}
+        </div>
+
+        {/* Formula Legend Bar */}
+        <div className="px-4 sm:px-5 py-2.5 bg-[#FAF8F8] border-t border-stone-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span>
+              <strong className="text-stone-700">TOTAL N</strong> = MALE + FEMALE
+            </span>
+            <span>
+              <strong className="text-stone-700">PERCENTAGE (%)</strong> = (TOTAL N ÷ Sum of all Male &amp; Female) × 100
+            </span>
+            <span>
+              <strong className="text-stone-700">P-SCORE</strong> = Sum of all 5 Proficiency %
+            </span>
+          </div>
+          <span className="no-print text-stone-400">
+            All Proficiency Levels auto-calculate from Male &amp; Female counts
+          </span>
         </div>
       </div>
     </div>

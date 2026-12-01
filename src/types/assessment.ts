@@ -274,6 +274,10 @@ export interface SchoolConsolidatedSummary {
   completedSections: number;
   pendingSections: number;
   totalTakers: number;
+  totalMale: number;
+  totalFemale: number;
+  totalProficiencyN: number;
+  totalProficiencyPct: number;
   avgTakers: number;
   avgMps: number;
   avgPScore: number;

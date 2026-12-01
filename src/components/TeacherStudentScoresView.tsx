@@ -16,7 +16,11 @@ import {
   TermOption,
   UserAccount,
 } from '../types/assessment';
-import { formatPct, round2 } from '../utils/calculations';
+import {
+  formatPct,
+  PROFICIENCY_BAND_META,
+  round2,
+} from '../utils/calculations';
 
 interface TeacherStudentScoresViewProps {
   activeAccount: UserAccount;
@@ -328,6 +332,50 @@ export const TeacherStudentScoresView: React.FC<TeacherStudentScoresViewProps> =
     }
 
     const uniqueStudents = Array.from(latestByStudent.values());
+
+    // Live Proficiency Levels distribution strictly derived from Male & Female student counts
+    const bandCounts: Record<
+      'highlyProficient' | 'proficient' | 'nearlyProficient' | 'lowProficient' | 'notProficient',
+      { male: number; female: number }
+    > = {
+      highlyProficient: { male: 0, female: 0 },
+      proficient: { male: 0, female: 0 },
+      nearlyProficient: { male: 0, female: 0 },
+      lowProficient: { male: 0, female: 0 },
+      notProficient: { male: 0, female: 0 },
+    };
+
+    for (const stu of uniqueStudents) {
+      const sexKey = stu.sex === 'Female' ? 'female' : 'male';
+      if (stu.percentage >= 90) bandCounts.highlyProficient[sexKey] += 1;
+      else if (stu.percentage >= 75) bandCounts.proficient[sexKey] += 1;
+      else if (stu.percentage >= 50) bandCounts.nearlyProficient[sexKey] += 1;
+      else if (stu.percentage >= 25) bandCounts.lowProficient[sexKey] += 1;
+      else bandCounts.notProficient[sexKey] += 1;
+    }
+
+    const totalMale = Object.values(bandCounts).reduce((s, c) => s + c.male, 0);
+    const totalFemale = Object.values(bandCounts).reduce((s, c) => s + c.female, 0);
+    const totalProficiencyN = totalMale + totalFemale;
+
+    const proficiencyBands = PROFICIENCY_BAND_META.map((meta) => {
+      const { male, female } = bandCounts[meta.key];
+      const totalN = male + female;
+      const percentage =
+        totalProficiencyN > 0 ? (totalN / totalProficiencyN) * 100 : 0;
+      return {
+        key: meta.key,
+        label: meta.label,
+        rangeLabel: meta.rangeLabel,
+        male,
+        female,
+        totalN,
+        percentage,
+      };
+    });
+
+    const totalProficiencyPct = totalProficiencyN > 0 ? 100 : 0;
+
     if (uniqueStudents.length === 0) {
       return {
         completedStudents: 0,
@@ -337,6 +385,11 @@ export const TeacherStudentScoresView: React.FC<TeacherStudentScoresViewProps> =
         avgRawScore: 0,
         avgTotalItems: 0,
         passRatePct: 0,
+        totalMale: 0,
+        totalFemale: 0,
+        totalProficiencyN: 0,
+        totalProficiencyPct: 0,
+        proficiencyBands,
       };
     }
 
@@ -353,6 +406,11 @@ export const TeacherStudentScoresView: React.FC<TeacherStudentScoresViewProps> =
       avgRawScore: round2(sumScore / uniqueStudents.length),
       avgTotalItems: round2(sumItems / uniqueStudents.length),
       passRatePct: round2((passed / uniqueStudents.length) * 100),
+      totalMale,
+      totalFemale,
+      totalProficiencyN,
+      totalProficiencyPct,
+      proficiencyBands,
     };
   }, [sectionScopedRows]);
 
@@ -515,6 +573,109 @@ export const TeacherStudentScoresView: React.FC<TeacherStudentScoresViewProps> =
           </div>
         </div>
       </div>
+
+      {/* Live Auto-Calculated Proficiency Levels Matrix (Male / Female) for Full View */}
+      {!compact && (
+        <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
+          <div className="px-4 sm:px-5 py-3 bg-[#FAF8F8] border-b border-stone-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-bold text-stone-900">
+                Proficiency Levels Breakdown (Male / Female)
+              </h2>
+              <p className="text-[11px] text-stone-500 mt-0.5">
+                Auto-calculated from completed student scores for{' '}
+                <span className="font-semibold text-[#661224]">{selectedSubjectHeader}</span> ·{' '}
+                {activeSectionLabel}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-stone-500">
+              TOTAL N = MALE + FEMALE
+            </span>
+          </div>
+
+          <div className="overflow-x-auto sheet-scroll">
+            <table className="w-full border-collapse text-xs">
+              <thead>
+                <tr className="bg-[#661224] text-white">
+                  <th
+                    colSpan={20}
+                    className="border border-[#8E2A3F] px-2 py-1.5 text-center font-bold bg-[#7B162C]"
+                  >
+                    PROFICIENCY LEVELS
+                  </th>
+                  <th
+                    rowSpan={3}
+                    className="border border-[#8E2A3F] px-2.5 py-2 text-center min-w-[78px]"
+                  >
+                    TOTAL N OF TAKERS
+                  </th>
+                  <th
+                    rowSpan={3}
+                    className="border border-[#8E2A3F] px-2.5 py-2 text-center min-w-[84px] bg-[#865B0A]"
+                  >
+                    PERCENTAGE (%)
+                  </th>
+                </tr>
+                <tr className="bg-[#7B162C] text-white text-[11px]">
+                  {sectionSummary.proficiencyBands.map((band) => (
+                    <th
+                      key={band.key}
+                      colSpan={4}
+                      className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold whitespace-nowrap"
+                    >
+                      {band.label} ({band.rangeLabel})
+                    </th>
+                  ))}
+                </tr>
+                <tr className="bg-[#911D37] text-white text-[10px]">
+                  {sectionSummary.proficiencyBands.map((band) => (
+                    <React.Fragment key={band.key}>
+                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[46px]">
+                        MALE
+                      </th>
+                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[54px]">
+                        FEMALE
+                      </th>
+                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[58px]">
+                        TOTAL N
+                      </th>
+                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[80px] bg-[#93640C] text-[#FEFAEE] whitespace-nowrap">
+                        PERCENTAGE (%)
+                      </th>
+                    </React.Fragment>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                <tr className="bg-white">
+                  {sectionSummary.proficiencyBands.map((band) => (
+                    <React.Fragment key={band.key}>
+                      <td className="border border-stone-200 px-2 py-2.5 text-right font-mono tabular-nums text-stone-700">
+                        {band.male}
+                      </td>
+                      <td className="border border-stone-200 px-2 py-2.5 text-right font-mono tabular-nums text-stone-700">
+                        {band.female}
+                      </td>
+                      <td className="border border-stone-200 px-2 py-2.5 text-right font-mono tabular-nums font-semibold text-stone-900">
+                        {band.totalN}
+                      </td>
+                      <td className="border border-stone-200 px-2 py-2.5 text-right font-mono tabular-nums font-medium bg-[#FEFAEE] text-[#93640C]">
+                        {formatPct(band.percentage)}
+                      </td>
+                    </React.Fragment>
+                  ))}
+                  <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums font-bold text-[#661224]">
+                    {sectionSummary.totalProficiencyN}
+                  </td>
+                  <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums font-bold bg-[#FEFAEE] text-[#93640C]">
+                    {formatPct(sectionSummary.totalProficiencyPct)}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Compact or Full Student Scores Card */}
       <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">

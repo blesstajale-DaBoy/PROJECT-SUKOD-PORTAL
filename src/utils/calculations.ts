@@ -82,8 +82,8 @@ export function getMasteryLabel(status: MasteryStatus): string {
 /**
  * Computes all official Barobo NHS SUKOD Portal indicators:
  * - Total N (per level) = Male + Female
- * - Percentage (%) = (Total N / Actual Takers) * 100
- * - Total N of Takers = Sum of Total N across all 5 proficiency levels
+ * - Total N of Takers = Sum of (Male + Female) across all 5 proficiency levels
+ * - Percentage (%) = (Total N / Sum of all Male & Female students) * 100
  * - Percentage of Total Takers = (Total N of Takers / Actual Takers) * 100
  * - P-SCORE = Sum of percentages of all 5 proficiency levels
  * - SKEWNESS = MPS - P-SCORE
@@ -110,31 +110,46 @@ export function computeSectionMetrics(
     notProficient: raw?.notPPct,
   };
 
-  const bands: ComputedProficiencyBand[] = PROFICIENCY_BAND_META.map((meta) => {
+  // First pass: calculate Male, Female, and Total N (Male + Female) for every proficiency bracket
+  const rawBandCounts = PROFICIENCY_BAND_META.map((meta) => {
     const counts = record.proficiency[meta.key] ?? { male: 0, female: 0 };
     const male = Math.max(0, Number(counts.male) || 0);
     const female = Math.max(0, Number(counts.female) || 0);
     const totalN = male + female;
-    const computedPct = actualTakers > 0 ? (totalN / actualTakers) * 100 : 0;
-    const percentage =
-      useRawUploaded && rawPctMap[meta.key] !== undefined
-        ? Number(rawPctMap[meta.key])
-        : computedPct;
-
     return {
-      key: meta.key,
-      label: meta.label,
-      rangeLabel: meta.rangeLabel,
+      meta,
       male,
       female,
       totalN,
-      percentage,
     };
   });
 
-  const totalMale = bands.reduce((sum, b) => sum + b.male, 0);
-  const totalFemale = bands.reduce((sum, b) => sum + b.female, 0);
-  const computedTotalN = bands.reduce((sum, b) => sum + b.totalN, 0);
+  const totalMale = rawBandCounts.reduce((sum, b) => sum + b.male, 0);
+  const totalFemale = rawBandCounts.reduce((sum, b) => sum + b.female, 0);
+  const computedTotalN = totalMale + totalFemale;
+
+  // Base denominator for Percentage (%) uses the sum of Male & Female students across all brackets
+  const pctDenominator = computedTotalN > 0 ? computedTotalN : actualTakers;
+
+  const bands: ComputedProficiencyBand[] = rawBandCounts.map(
+    ({ meta, male, female, totalN }) => {
+      const computedPct = pctDenominator > 0 ? (totalN / pctDenominator) * 100 : 0;
+      const percentage =
+        useRawUploaded && rawPctMap[meta.key] !== undefined
+          ? Number(rawPctMap[meta.key])
+          : computedPct;
+
+      return {
+        key: meta.key,
+        label: meta.label,
+        rangeLabel: meta.rangeLabel,
+        male,
+        female,
+        totalN,
+        percentage,
+      };
+    }
+  );
 
   const totalNOfTakers =
     useRawUploaded && raw?.totalN !== undefined ? raw.totalN : computedTotalN;
@@ -144,6 +159,8 @@ export function computeSectionMetrics(
       ? raw.totalNPct
       : actualTakers > 0
       ? (computedTotalN / actualTakers) * 100
+      : computedTotalN > 0
+      ? 100
       : 0;
 
   const computedPScore = bands.reduce((sum, b) => sum + b.percentage, 0);
@@ -276,17 +293,25 @@ export function computeSectionStatsFromStudents(
 
 /**
  * Computes School-Wide Consolidated Summary including Male, Female, Total N, and % for all 5 bands.
+ * Ensures Total N = Male + Female and Percentage (%) calculates directly from the sum of Male and Female students.
  */
 export function computeSchoolSummary(
   records: SectionAssessment[],
   useRawUploaded = false
 ): SchoolConsolidatedSummary {
-  const completed = records.filter(
-    (r) => r.examStatus === 'completed' && r.actualTakers > 0
-  );
+  const completed = records.filter((r) => {
+    if (r.examStatus !== 'completed') return false;
+    const profSum = Object.values(r.proficiency || {}).reduce(
+      (s, c) => s + Math.max(0, Number(c?.male) || 0) + Math.max(0, Number(c?.female) || 0),
+      0
+    );
+    return r.actualTakers > 0 || profSum > 0;
+  });
   const pendingSections = records.length - completed.length;
 
   let totalTakers = 0;
+  let totalMale = 0;
+  let totalFemale = 0;
   let mpsSum = 0;
   let pScoreSum = 0;
   let skewnessSum = 0;
@@ -301,7 +326,11 @@ export function computeSchoolSummary(
 
   for (const r of completed) {
     const computed = computeSectionMetrics(r, useRawUploaded);
-    totalTakers += r.actualTakers;
+    const effectiveSectionTakers =
+      r.actualTakers > 0 ? r.actualTakers : computed.totalNOfTakers;
+    totalTakers += effectiveSectionTakers;
+    totalMale += computed.totalMale;
+    totalFemale += computed.totalFemale;
     mpsSum += computed.mps;
     pScoreSum += computed.pScore;
     skewnessSum += computed.skewness;
@@ -309,21 +338,37 @@ export function computeSchoolSummary(
     for (const band of computed.bands) {
       bandTotals[band.key].male += band.male;
       bandTotals[band.key].female += band.female;
-      bandTotals[band.key].totalN += band.totalN;
+      bandTotals[band.key].totalN =
+        bandTotals[band.key].male + bandTotals[band.key].female;
     }
   }
 
   const count = completed.length;
+  const totalProficiencyN = totalMale + totalFemale;
+  const pctDenominator = totalProficiencyN > 0 ? totalProficiencyN : totalTakers;
+
   (Object.keys(bandTotals) as Array<keyof typeof bandTotals>).forEach((k) => {
+    bandTotals[k].totalN = bandTotals[k].male + bandTotals[k].female;
     bandTotals[k].pct =
-      totalTakers > 0 ? (bandTotals[k].totalN / totalTakers) * 100 : 0;
+      pctDenominator > 0 ? (bandTotals[k].totalN / pctDenominator) * 100 : 0;
   });
+
+  const totalProficiencyPct =
+    totalTakers > 0
+      ? (totalProficiencyN / totalTakers) * 100
+      : totalProficiencyN > 0
+      ? 100
+      : 0;
 
   return {
     totalSections: records.length,
     completedSections: count,
     pendingSections,
     totalTakers,
+    totalMale,
+    totalFemale,
+    totalProficiencyN,
+    totalProficiencyPct,
     avgTakers: count > 0 ? totalTakers / count : 0,
     avgMps: count > 0 ? mpsSum / count : 0,
     avgPScore: count > 0 ? pScoreSum / count : 0,

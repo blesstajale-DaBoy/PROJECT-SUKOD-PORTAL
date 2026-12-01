@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { SectionAssessment } from '../types/assessment';
 import {
+  computeSchoolSummary,
   computeSectionMetrics,
   formatCleanNum,
   formatNum,
@@ -51,6 +52,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
   const anyHasRawOverrides = completedRecords.some(
     (r) => computeSectionMetrics(r, false).hasRawOverrides
   );
+  const subjectSummary = computeSchoolSummary(records, useRawUploaded);
   const sampleRec = records[0];
   const ipcrfSyHeader = sampleRec?.teacherProfile.ipcrfSchoolYear || 'SY 2025-2026';
 
@@ -357,21 +359,21 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                   </th>
                 </tr>
 
-                {/* Row 3: MALE / FEMALE / TOTAL N / % for each of the 5 bands */}
+                {/* Row 3: MALE / FEMALE / TOTAL N / PERCENTAGE (%) for each of the 5 bands */}
                 <tr className="bg-[#911D37] text-white text-[10px]">
                   {[0, 1, 2, 3, 4].map((bandIdx) => (
                     <React.Fragment key={bandIdx}>
-                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[44px]">
+                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[46px]">
                         MALE
                       </th>
-                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[52px]">
+                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[54px]">
                         FEMALE
                       </th>
-                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[56px]">
+                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[58px]">
                         TOTAL N
                       </th>
-                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[60px] bg-[#93640C] text-[#FEFAEE]">
-                        %
+                      <th className="border border-[#A43850] px-2 py-1 text-center font-semibold min-w-[82px] bg-[#93640C] text-[#FEFAEE] whitespace-nowrap">
+                        PERCENTAGE (%)
                       </th>
                     </React.Fragment>
                   ))}
@@ -461,7 +463,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
 
                       {/* Exam Statistics */}
                       <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums font-semibold text-stone-900">
-                        {rec.actualTakers}
+                        {rec.actualTakers || m.totalNOfTakers}
                       </td>
                       <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-700">
                         {formatCleanNum(rec.minScore)}
@@ -553,6 +555,82 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                     </tr>
                   );
                 })}
+
+                {/* Subject-Level Auto-Calculated Proficiency Summary Row */}
+                {completedRecords.length > 0 && (
+                  <tr className="bg-[#661224] text-white font-semibold">
+                    <td className="sticky left-0 z-10 bg-[#661224] border border-[#8E2A3F] px-3 py-2.5 whitespace-nowrap">
+                      SUBJECT TOTAL
+                    </td>
+                    <td
+                      colSpan={7}
+                      className="border border-[#8E2A3F] px-3 py-2.5 text-left font-normal text-rose-100 whitespace-nowrap"
+                    >
+                      {subjectSummary.completedSections} of {subjectSummary.totalSections} section
+                      {subjectSummary.totalSections === 1 ? '' : 's'} completed · Male:{' '}
+                      <span className="font-mono font-semibold text-white">
+                        {subjectSummary.totalMale}
+                      </span>{' '}
+                      · Female:{' '}
+                      <span className="font-mono font-semibold text-white">
+                        {subjectSummary.totalFemale}
+                      </span>
+                    </td>
+                    <td className="border border-[#8E2A3F] px-2.5 py-2.5 text-right font-mono tabular-nums">
+                      {subjectSummary.totalTakers}
+                    </td>
+                    <td
+                      colSpan={5}
+                      className="border border-[#8E2A3F] px-2.5 py-2.5 text-center text-[11px] font-normal text-rose-100"
+                    >
+                      Avg MPS →
+                    </td>
+                    <td className="border border-[#8E2A3F] px-2.5 py-2.5 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
+                      {formatPct(subjectSummary.avgMps)}
+                    </td>
+                    {(
+                      [
+                        subjectSummary.bandTotals.highlyProficient,
+                        subjectSummary.bandTotals.proficient,
+                        subjectSummary.bandTotals.nearlyProficient,
+                        subjectSummary.bandTotals.lowProficient,
+                        subjectSummary.bandTotals.notProficient,
+                      ] as const
+                    ).map((band, bIdx) => (
+                      <React.Fragment key={bIdx}>
+                        <td className="border border-[#8E2A3F] px-2 py-2.5 text-right font-mono tabular-nums">
+                          {band.male}
+                        </td>
+                        <td className="border border-[#8E2A3F] px-2 py-2.5 text-right font-mono tabular-nums">
+                          {band.female}
+                        </td>
+                        <td className="border border-[#8E2A3F] px-2 py-2.5 text-right font-mono tabular-nums">
+                          {band.totalN}
+                        </td>
+                        <td className="border border-[#8E2A3F] px-2 py-2.5 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
+                          {formatPct(band.pct)}
+                        </td>
+                      </React.Fragment>
+                    ))}
+                    <td className="border border-[#8E2A3F] px-2.5 py-2.5 text-right font-mono tabular-nums">
+                      {subjectSummary.totalProficiencyN}
+                    </td>
+                    <td className="border border-[#8E2A3F] px-2.5 py-2.5 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
+                      {formatPct(subjectSummary.totalProficiencyPct)}
+                    </td>
+                    <td className="border border-[#8E2A3F] px-2.5 py-2.5 text-right font-mono tabular-nums bg-[#865B0A] text-[#FEFAEE]">
+                      {formatPct(subjectSummary.avgPScore)}
+                    </td>
+                    <td className="border border-[#8E2A3F] px-2.5 py-2.5 text-right font-mono tabular-nums">
+                      {formatNum(subjectSummary.avgSkewness, 2)}
+                    </td>
+                    {canEdit && (
+                      <td className="no-print border border-[#8E2A3F] px-2 py-2.5 text-center text-[11px] font-normal text-rose-200">
+                        Auto-Sum
+                      </td>
+                    )}
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -561,10 +639,10 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
           <div className="px-5 py-3 bg-[#FAF8F8] border-t border-stone-200 flex flex-wrap items-center justify-between gap-3 text-[11px] text-stone-500">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               <span>
-                <strong className="text-stone-700">Total N</strong> = Male + Female
+                <strong className="text-stone-700">TOTAL N</strong> = MALE + FEMALE
               </span>
               <span>
-                <strong className="text-stone-700">%</strong> = (Total N ÷ Actual Takers) × 100
+                <strong className="text-stone-700">PERCENTAGE (%)</strong> = (TOTAL N ÷ Sum of all Male &amp; Female) × 100
               </span>
               <span>
                 <strong className="text-stone-700">P-SCORE</strong> = Sum of all 5 Proficiency %
@@ -797,7 +875,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                             {formatCleanNum(m.totalNOfTakers)}
                           </td>
                           <td className="border border-stone-200 px-3 py-2.5 text-[11px] font-mono text-stone-500">
-                            {m.bands.map((b) => b.totalN).join(' + ')} = {formatCleanNum(m.totalNOfTakers)}
+                            Male ({m.totalMale}) + Female ({m.totalFemale}) = {formatCleanNum(m.totalNOfTakers)}
                           </td>
                         </tr>
                         <tr className="bg-[#FDF5F7]">
@@ -808,7 +886,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                             {formatPct(m.percentageOfTotalTakers)}
                           </td>
                           <td className="border border-stone-200 px-3 py-2.5 text-[11px] font-mono text-stone-500">
-                            ({formatCleanNum(m.totalNOfTakers)} ÷ {rec.actualTakers}) × 100
+                            ({formatCleanNum(m.totalNOfTakers)} ÷ {rec.actualTakers || m.totalNOfTakers}) × 100
                           </td>
                         </tr>
                         <tr className="bg-white">
