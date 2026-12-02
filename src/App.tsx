@@ -668,8 +668,7 @@ export default function App() {
     const normalized: SectionAssessment = {
       ...updated,
       id: sanitizeFirestoreId(updated.id, 'sec'),
-      examStatus: updated.examStatus ?? (isSuperAdmin ? 'pending' : 'completed'),
-      rawUploaded: undefined,
+      examStatus: updated.examStatus ?? 'pending',
     };
     setAssessments((prev) => {
       const idx = prev.findIndex((r) => r.id === normalized.id);
@@ -685,9 +684,7 @@ export default function App() {
     setSelectedSubjectHeader(normalized.subjectHeader);
     setActiveTab('results');
     setNotice(
-      normalized.examStatus === 'completed'
-        ? `Saved ${normalized.subjectHeader} (${normalized.section}) and revealed automatically in Assessment Results & Admin Consolidated Assessment Results.`
-        : `Saved section assessment row ${normalized.subjectHeader} (${normalized.section}).`
+      `Saved section assessment row ${normalized.subjectHeader} (${normalized.section}).`
     );
   };
 
@@ -2393,7 +2390,6 @@ export default function App() {
         <EditSectionModal
           record={editModalState.record}
           isNew={editModalState.isNew}
-          isAdminAccount={isSuperAdmin}
           defaultSubjectHeader={selectedSubjectHeader}
           defaultTeacherId={activeAccount.id}
           defaultTeacherName={activeAccount.role === 'teacher' ? activeAccount.name : ''}
