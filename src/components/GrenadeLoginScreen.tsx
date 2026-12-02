@@ -23,6 +23,11 @@ import {
   UserAccount,
 } from '../types/assessment';
 import { ChangePasswordModal } from './ChangePasswordModal';
+import {
+  hashPortalPassword,
+  isHashedPassword,
+  verifyPortalPassword,
+} from '../utils/passwordAuth';
 
 export interface LoginSectionOption {
   section: string;
@@ -472,16 +477,11 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
     setStaffSubmitting(true);
     try {
-      const res = await fetch('/api/auth/verify-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          password: staffPassword,
-          passwordHash: matched.passwordHash,
-        }),
+      const data = await verifyPortalPassword({
+        password: staffPassword,
+        passwordHash: matched.passwordHash,
       });
-      const data = (await res.json()) as { valid?: boolean; error?: string };
-      if (!res.ok || !data.valid) {
+      if (!data.valid) {
         setStaffError(
           data.error ||
             'Incorrect password. For initial demo accounts, the default password is "bnhs2026" until changed.'
@@ -544,20 +544,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
     setAddAccountSubmitting(true);
     try {
-      const res = await fetch('/api/auth/hash-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: newPassword }),
-      });
-      const data = (await res.json()) as {
-        passwordHash?: string;
-        passwordUpdatedAt?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.passwordHash) {
-        setAddAccountError(data.error || 'Could not secure password. Please try again.');
-        return;
-      }
+      const data = await hashPortalPassword(newPassword);
 
       const newAcc: UserAccount = {
         id: `${targetRole === 'super_admin' ? 'admin' : 'teacher'}-${Date.now()}`,
@@ -587,8 +574,12 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
       };
 
       onCreateAccountAndLogin(newAcc);
-    } catch {
-      setAddAccountError('Unable to create account right now. Please try again.');
+    } catch (err) {
+      setAddAccountError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to create account right now. Please try again.'
+      );
     } finally {
       setAddAccountSubmitting(false);
     }
@@ -633,20 +624,16 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
     setStudentSubmitting(true);
     try {
-      const isHashed = match.password.startsWith('scrypt$');
-      const res = await fetch('/api/auth/verify-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          password: passwordInput.trim(),
-          passwordHash: isHashed ? match.password : undefined,
-          fallbackPlain: isHashed ? undefined : match.password,
-        }),
+      const isHashed = isHashedPassword(match.password);
+      const data = await verifyPortalPassword({
+        password: passwordInput.trim(),
+        passwordHash: isHashed ? match.password : undefined,
+        fallbackPlain: isHashed ? undefined : match.password,
       });
-      const data = (await res.json()) as { valid?: boolean };
-      if (!res.ok || !data.valid) {
+      if (!data.valid) {
         setStudentError(
-          'Invalid 12-digit LRN or Password. Please verify with your Class Adviser.'
+          data.error ||
+            'Invalid 12-digit LRN or Password. Please verify with your Class Adviser.'
         );
         return;
       }
@@ -700,19 +687,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
     setRegStuSubmitting(true);
     try {
-      const res = await fetch('/api/auth/hash-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: regStuPassword }),
-      });
-      const data = (await res.json()) as {
-        passwordHash?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.passwordHash) {
-        setRegStuError(data.error || 'Could not secure password. Please try again.');
-        return;
-      }
+      const data = await hashPortalPassword(regStuPassword);
 
       // Match adviser automatically by section or department
       const matchedAdviser =
@@ -1883,7 +1858,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                                 onClick={() => {
                                   setLrnInput(st.lrn);
                                   setPasswordInput(
-                                    st.password.startsWith('scrypt$') ? '' : st.password
+                                    isHashedPassword(st.password) ? '' : st.password
                                   );
                                   setStudentError(null);
                                 }}
@@ -2188,13 +2163,13 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
           existingPasswordHash={
             changePwTarget.kind === 'staff'
               ? changePwTarget.account.passwordHash
-              : changePwTarget.student.password.startsWith('scrypt$')
+              : isHashedPassword(changePwTarget.student.password)
               ? changePwTarget.student.password
               : undefined
           }
           existingPlainPassword={
             changePwTarget.kind === 'student' &&
-            !changePwTarget.student.password.startsWith('scrypt$')
+            !isHashedPassword(changePwTarget.student.password)
               ? changePwTarget.student.password
               : undefined
           }

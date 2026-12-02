@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { changePortalPassword } from '../utils/passwordAuth';
 
 export interface ChangePasswordResult {
   newPasswordHash: string;
@@ -94,30 +95,17 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
 
     setSubmitting(true);
     try {
-      const response = await fetch('/api/auth/change-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          accountName,
-          email: trimmedEmail,
-          roleLabel,
-          currentPassword,
-          existingPasswordHash,
-          existingPlainPassword,
-          newPassword,
-        }),
+      const data = await changePortalPassword({
+        accountName,
+        email: trimmedEmail,
+        roleLabel,
+        currentPassword,
+        existingPasswordHash,
+        existingPlainPassword,
+        newPassword,
       });
 
-      const data = (await response.json()) as {
-        ok?: boolean;
-        error?: string;
-        passwordHash?: string;
-        passwordUpdatedAt?: string;
-        emailStatus?: 'sent' | 'smtp_not_configured' | 'failed';
-        emailMessage?: string;
-      };
-
-      if (!response.ok || !data.ok || !data.passwordHash) {
+      if (!data.ok || !data.passwordHash) {
         setError(data.error || 'Could not update password. Please check your current password.');
         return;
       }
@@ -141,7 +129,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
         email: trimmedEmail,
       });
     } catch {
-      setError('Unable to reach the authentication server. Please try again.');
+      setError('Unable to update password right now. Please try again.');
     } finally {
       setSubmitting(false);
     }

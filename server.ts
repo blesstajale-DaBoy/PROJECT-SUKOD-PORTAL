@@ -13,11 +13,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const DEFAULT_INITIAL_PASSWORD = 'bnhs2026';
+const PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_KEY_BYTES = 32;
 
-function hashPasswordScrypt(password: string): string {
+function hashPasswordSecure(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `scrypt$${salt}$${derived}`;
+  const derived = crypto
+    .pbkdf2Sync(password, salt, PBKDF2_ITERATIONS, PBKDF2_KEY_BYTES, 'sha256')
+    .toString('hex');
+  return `pbkdf2$${salt}$${derived}`;
 }
 
 function safeEqualStrings(a: string, b: string): boolean {
@@ -27,11 +31,30 @@ function safeEqualStrings(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function verifyPasswordScrypt(
+function verifyPasswordHash(
   password: string,
   storedHash?: string,
   fallbackPlain?: string
 ): boolean {
+  if (typeof storedHash === 'string' && storedHash.startsWith('pbkdf2$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, expectedHex] = parts;
+    try {
+      const derived = crypto.pbkdf2Sync(
+        password,
+        salt,
+        PBKDF2_ITERATIONS,
+        PBKDF2_KEY_BYTES,
+        'sha256'
+      );
+      const expected = Buffer.from(expectedHex, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
   if (typeof storedHash === 'string' && storedHash.startsWith('scrypt$')) {
     const parts = storedHash.split('$');
     if (parts.length !== 3) return false;
@@ -423,7 +446,7 @@ async function createServer() {
     res.json({ ip, userAgent });
   });
 
-  // 0b. Server-side salted scrypt password hashing for new accounts
+  // 0b. Server-side salted PBKDF2-SHA256 password hashing for new accounts
   app.post('/api/auth/hash-password', (req: Request, res: Response) => {
     const { password } = req.body as { password?: unknown };
     if (typeof password !== 'string' || password.trim().length < 6 || password.length > 128) {
@@ -431,7 +454,7 @@ async function createServer() {
       return;
     }
     res.json({
-      passwordHash: hashPasswordScrypt(password),
+      passwordHash: hashPasswordSecure(password),
       passwordUpdatedAt: new Date().toISOString(),
     });
   });
@@ -447,7 +470,7 @@ async function createServer() {
       res.status(400).json({ valid: false, error: 'Please enter your password.' });
       return;
     }
-    const valid = verifyPasswordScrypt(
+    const valid = verifyPasswordHash(
       password,
       typeof passwordHash === 'string' ? passwordHash : undefined,
       typeof fallbackPlain === 'string' ? fallbackPlain : undefined
@@ -492,7 +515,7 @@ async function createServer() {
       return;
     }
 
-    const currentValid = verifyPasswordScrypt(
+    const currentValid = verifyPasswordHash(
       currentPassword,
       typeof existingPasswordHash === 'string' ? existingPasswordHash : undefined,
       typeof existingPlainPassword === 'string' ? existingPlainPassword : undefined
@@ -502,7 +525,7 @@ async function createServer() {
       return;
     }
 
-    const passwordHash = hashPasswordScrypt(newPassword);
+    const passwordHash = hashPasswordSecure(newPassword);
     const changedAt = new Date().toISOString();
     const cleanEmail = email.trim();
     const cleanName =

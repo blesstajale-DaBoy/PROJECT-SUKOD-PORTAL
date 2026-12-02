@@ -24,6 +24,7 @@ import {
   StudentRecord,
   SubjectExamPackage,
 } from '../types/assessment';
+import { isHashedPassword, verifyPortalPassword } from '../utils/passwordAuth';
 
 interface StudentExamPortalViewProps {
   schoolYear: string;
@@ -188,20 +189,16 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
 
     setLoginSubmitting(true);
     try {
-      const isHashed = match.password.startsWith('scrypt$');
-      const res = await fetch('/api/auth/verify-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          password: passwordInput.trim(),
-          passwordHash: isHashed ? match.password : undefined,
-          fallbackPlain: isHashed ? undefined : match.password,
-        }),
+      const isHashed = isHashedPassword(match.password);
+      const data = await verifyPortalPassword({
+        password: passwordInput.trim(),
+        passwordHash: isHashed ? match.password : undefined,
+        fallbackPlain: isHashed ? undefined : match.password,
       });
-      const data = (await res.json()) as { valid?: boolean };
-      if (!res.ok || !data.valid) {
+      if (!data.valid) {
         setLoginError(
-          'Invalid LRN or Password. Please check your 12-digit Learner Reference Number and password from your Class Adviser.'
+          data.error ||
+            'Invalid LRN or Password. Please check your 12-digit Learner Reference Number and password from your Class Adviser.'
         );
         return;
       }
@@ -744,7 +741,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
                     <span className="font-medium text-stone-700">{st.section}</span>
                     <span>·</span>
                     <span className="font-mono">
-                      PW: {st.password.startsWith('scrypt$') ? '•••••• (Updated)' : st.password}
+                      PW: {isHashedPassword(st.password) ? '•••••• (Updated)' : st.password}
                     </span>
                   </div>
                 </div>
@@ -752,7 +749,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
                   type="button"
                   onClick={() => {
                     setLrnInput(st.lrn);
-                    setPasswordInput(st.password.startsWith('scrypt$') ? '' : st.password);
+                    setPasswordInput(isHashedPassword(st.password) ? '' : st.password);
                     setLoginError(null);
                   }}
                   className="px-3 py-2 text-xs font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded-md hover:bg-[#F8E8EC] whitespace-nowrap shrink-0 cursor-pointer"
@@ -793,7 +790,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
                       {st.section}
                     </td>
                     <td className="px-3 py-2.5 font-mono text-stone-500">
-                      {st.password.startsWith('scrypt$') ? '•••••• (Updated)' : st.password}
+                      {isHashedPassword(st.password) ? '•••••• (Updated)' : st.password}
                     </td>
                     <td className="px-3 py-2.5 text-right">
                       <button
@@ -801,7 +798,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
                         onClick={() => {
                           setLrnInput(st.lrn);
                           setPasswordInput(
-                            st.password.startsWith('scrypt$') ? '' : st.password
+                            isHashedPassword(st.password) ? '' : st.password
                           );
                           setLoginError(null);
                         }}

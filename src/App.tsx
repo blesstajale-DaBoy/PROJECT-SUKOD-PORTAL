@@ -90,6 +90,7 @@ import {
   inferDepartmentFromGrade,
   round2,
 } from './utils/calculations';
+import { isHashedPassword } from './utils/passwordAuth';
 
 const STORAGE_KEYS = {
   schoolYear: 'sukod_portal_sy_v3',
@@ -2428,7 +2429,7 @@ export default function App() {
         }
         existingPasswordHash={
           isStudentMode && directStudentLogin
-            ? directStudentLogin.password.startsWith('scrypt$')
+            ? isHashedPassword(directStudentLogin.password)
               ? directStudentLogin.password
               : undefined
             : activeAccount.passwordHash
@@ -2436,7 +2437,7 @@ export default function App() {
         existingPlainPassword={
           isStudentMode &&
           directStudentLogin &&
-          !directStudentLogin.password.startsWith('scrypt$')
+          !isHashedPassword(directStudentLogin.password)
             ? directStudentLogin.password
             : undefined
         }
