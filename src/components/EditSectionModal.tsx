@@ -23,6 +23,7 @@ import {
 interface EditSectionModalProps {
   record: SectionAssessment | null;
   isNew?: boolean;
+  isAdminAccount?: boolean;
   defaultSubjectHeader?: string;
   defaultTeacherId?: string;
   defaultTeacherName?: string;
@@ -43,6 +44,7 @@ const EMPTY_PROFICIENCY: ProficiencyDistribution = {
 export const EditSectionModal: React.FC<EditSectionModalProps> = ({
   record,
   isNew = false,
+  isAdminAccount = false,
   defaultSubjectHeader = 'ENGLISH - 7',
   defaultTeacherId = 'teacher-english',
   defaultTeacherName = '',
@@ -267,20 +269,22 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
         ipcrfSchoolYear: ipcrfSchoolYear.trim() || 'SY 2025-2026',
         ipcrfRating: ipcrfRating.trim(),
       },
-      // Automatically reveal encoded section row in Assessment Results & Admin Consolidated Results
-      examStatus: 'completed',
-      totalItems: parsedTotalItems,
-      actualTakers: parsedTakers,
-      minScore: parsedMin,
-      maxScore: parsedMax,
-      average: parsedAvg,
-      median: parsedMedian,
-      stdDeviation: parsedStd,
-      mps: parsedMps,
-      proficiency,
+      // Admin modal only manages section & teacher profile; Teacher modal encodes & auto-reveals exam results
+      examStatus: isAdminAccount ? (record?.examStatus ?? 'pending') : 'completed',
+      totalItems: isAdminAccount ? (record?.totalItems ?? 50) : parsedTotalItems,
+      actualTakers: isAdminAccount ? (record?.actualTakers ?? 0) : parsedTakers,
+      minScore: isAdminAccount ? (record?.minScore ?? 0) : parsedMin,
+      maxScore: isAdminAccount ? (record?.maxScore ?? 0) : parsedMax,
+      average: isAdminAccount ? (record?.average ?? 0) : parsedAvg,
+      median: isAdminAccount ? (record?.median ?? 0) : parsedMedian,
+      stdDeviation: isAdminAccount ? (record?.stdDeviation ?? 0) : parsedStd,
+      mps: isAdminAccount ? (record?.mps ?? 0) : parsedMps,
+      proficiency: isAdminAccount
+        ? (record?.proficiency ?? EMPTY_PROFICIENCY)
+        : proficiency,
       studentSubmissions: record?.studentSubmissions,
       itemResults: record?.itemResults,
-      rawUploaded: undefined,
+      rawUploaded: isAdminAccount ? record?.rawUploaded : undefined,
       sourceFileName: record?.sourceFileName,
       updatedAt: new Date().toISOString(),
     };
@@ -302,7 +306,9 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
               {isNew ? 'Add New Section Assessment Row' : `Edit Section Assessment Row — ${record?.section}`}
             </h2>
             <p className="text-[11px] sm:text-xs text-rose-100 mt-0.5">
-              Encode section details, teacher profile, and exam results. Saving automatically reveals this row in your Assessment Results table and the Admin Consolidated Assessment Results.
+              {isAdminAccount
+                ? 'Configure department, subject, grade level, section, and teacher profile for this assessment row.'
+                : 'Encode section details, teacher profile, and exam results. Saving automatically reveals this row in your Assessment Results table and the Admin Consolidated Assessment Results.'}
             </p>
           </div>
           <button
@@ -534,229 +540,231 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
             </div>
           </div>
 
-          {/* 3. Assessment Results Data & Proficiency Levels (Male / Female) */}
-          <div className="space-y-4 pt-2 border-t border-stone-200">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-bold text-[#661224] tracking-wide">
-                3. Examination Results &amp; Proficiency Levels (Auto-Reveals Upon Save)
-              </h3>
-              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2 py-0.5">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Auto-Reveals in Assessment Results &amp; Admin Consolidated Table
-              </span>
-            </div>
-
-            {/* Score Summary Inputs */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Total Items
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={totalItems}
-                  onChange={(e) => handleTotalItemsChange(e.target.value)}
-                  placeholder="50"
-                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Actual Takers
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step={1}
-                  value={actualTakers}
-                  onChange={(e) => setActualTakers(e.target.value)}
-                  placeholder={liveTotals.totalN > 0 ? String(liveTotals.totalN) : 'e.g. 42'}
-                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Min Score
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={minScore}
-                  onChange={(e) => setMinScore(e.target.value)}
-                  placeholder="e.g. 18"
-                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Max Score
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={maxScore}
-                  onChange={(e) => setMaxScore(e.target.value)}
-                  placeholder="e.g. 48"
-                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Average Score
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={average}
-                  onChange={(e) => handleAverageChange(e.target.value)}
-                  placeholder="e.g. 36.5"
-                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Median
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={median}
-                  onChange={(e) => setMedian(e.target.value)}
-                  placeholder="e.g. 37"
-                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Std. Deviation
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={stdDeviation}
-                  onChange={(e) => setStdDeviation(e.target.value)}
-                  placeholder="e.g. 6.42"
-                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  MPS (%)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step="any"
-                  value={mps}
-                  onChange={(e) => {
-                    setMpsManuallyEdited(true);
-                    setMps(e.target.value);
-                  }}
-                  placeholder="Auto from Avg"
-                  className="w-full px-2.5 py-2 text-xs font-mono font-semibold text-[#661224] bg-[#FEFAEE] border border-[#DFC47F] rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-            </div>
-
-            {/* Proficiency Levels Male / Female Breakdown */}
-            <div className="border border-stone-200 rounded-md overflow-hidden">
-              <div className="px-3.5 py-2 bg-[#FAF8F8] border-b border-stone-200 flex items-center justify-between text-[11px]">
-                <span className="font-bold text-stone-800">
-                  Proficiency Levels (Male &amp; Female Learners)
-                </span>
-                <span className="text-stone-500 font-mono">
-                  Total N &amp; % calculate automatically
+          {/* 3. Assessment Results Data & Proficiency Levels (Teacher Account Only — Hidden in Admin Account) */}
+          {!isAdminAccount && (
+            <div className="space-y-4 pt-2 border-t border-stone-200">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-bold text-[#661224] tracking-wide">
+                  3. Examination Results &amp; Proficiency Levels (Auto-Reveals Upon Save)
+                </h3>
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2 py-0.5">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Auto-Reveals in Assessment Results &amp; Admin Consolidated Table
                 </span>
               </div>
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-[#FAF6F7] border-b border-stone-200 text-[11px] font-semibold text-[#661224]">
-                      <th className="px-3 py-2 text-left">Proficiency Bracket</th>
-                      <th className="px-2 py-2 text-center w-24">Male</th>
-                      <th className="px-2 py-2 text-center w-24">Female</th>
-                      <th className="px-2 py-2 text-center w-24">TOTAL N</th>
-                      <th className="px-3 py-2 text-right w-28">PERCENTAGE (%)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-stone-200">
-                    {liveTotals.bands.map((band) => (
-                      <tr key={band.key} className="hover:bg-[#FDFBFA]">
-                        <td className="px-3 py-2 font-medium text-stone-800">
-                          {band.label}{' '}
-                          <span className="text-[11px] text-stone-500 font-normal">
-                            ({band.rangeLabel})
-                          </span>
+
+              {/* Score Summary Inputs */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Total Items
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={totalItems}
+                    onChange={(e) => handleTotalItemsChange(e.target.value)}
+                    placeholder="50"
+                    className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Actual Takers
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={actualTakers}
+                    onChange={(e) => setActualTakers(e.target.value)}
+                    placeholder={liveTotals.totalN > 0 ? String(liveTotals.totalN) : 'e.g. 42'}
+                    className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Min Score
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={minScore}
+                    onChange={(e) => setMinScore(e.target.value)}
+                    placeholder="e.g. 18"
+                    className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Max Score
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={maxScore}
+                    onChange={(e) => setMaxScore(e.target.value)}
+                    placeholder="e.g. 48"
+                    className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Average Score
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={average}
+                    onChange={(e) => handleAverageChange(e.target.value)}
+                    placeholder="e.g. 36.5"
+                    className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Median
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={median}
+                    onChange={(e) => setMedian(e.target.value)}
+                    placeholder="e.g. 37"
+                    className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Std. Deviation
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={stdDeviation}
+                    onChange={(e) => setStdDeviation(e.target.value)}
+                    placeholder="e.g. 6.42"
+                    className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    MPS (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="any"
+                    value={mps}
+                    onChange={(e) => {
+                      setMpsManuallyEdited(true);
+                      setMps(e.target.value);
+                    }}
+                    placeholder="Auto from Avg"
+                    className="w-full px-2.5 py-2 text-xs font-mono font-semibold text-[#661224] bg-[#FEFAEE] border border-[#DFC47F] rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+              </div>
+
+              {/* Proficiency Levels Male / Female Breakdown */}
+              <div className="border border-stone-200 rounded-md overflow-hidden">
+                <div className="px-3.5 py-2 bg-[#FAF8F8] border-b border-stone-200 flex items-center justify-between text-[11px]">
+                  <span className="font-bold text-stone-800">
+                    Proficiency Levels (Male &amp; Female Learners)
+                  </span>
+                  <span className="text-stone-500 font-mono">
+                    Total N &amp; % calculate automatically
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-[#FAF6F7] border-b border-stone-200 text-[11px] font-semibold text-[#661224]">
+                        <th className="px-3 py-2 text-left">Proficiency Bracket</th>
+                        <th className="px-2 py-2 text-center w-24">Male</th>
+                        <th className="px-2 py-2 text-center w-24">Female</th>
+                        <th className="px-2 py-2 text-center w-24">TOTAL N</th>
+                        <th className="px-3 py-2 text-right w-28">PERCENTAGE (%)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-200">
+                      {liveTotals.bands.map((band) => (
+                        <tr key={band.key} className="hover:bg-[#FDFBFA]">
+                          <td className="px-3 py-2 font-medium text-stone-800">
+                            {band.label}{' '}
+                            <span className="text-[11px] text-stone-500 font-normal">
+                              ({band.rangeLabel})
+                            </span>
+                          </td>
+                          <td className="px-2 py-1.5 text-center">
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              aria-label={`${band.label} Male`}
+                              value={band.male === 0 ? '' : band.male}
+                              onChange={(e) =>
+                                handleProficiencyChange(band.key, 'male', e.target.value)
+                              }
+                              placeholder="0"
+                              className="w-16 px-2 py-1 text-xs font-mono text-center border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                            />
+                          </td>
+                          <td className="px-2 py-1.5 text-center">
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              aria-label={`${band.label} Female`}
+                              value={band.female === 0 ? '' : band.female}
+                              onChange={(e) =>
+                                handleProficiencyChange(band.key, 'female', e.target.value)
+                              }
+                              placeholder="0"
+                              className="w-16 px-2 py-1 text-xs font-mono text-center border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                            />
+                          </td>
+                          <td className="px-2 py-2 text-center font-mono font-bold text-stone-900">
+                            {band.totalN}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono text-stone-700">
+                            {band.pct.toFixed(2)}%
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="bg-[#FEFAEE] border-t border-[#DFC47F] font-semibold text-xs text-[#6B4605]">
+                        <td className="px-3 py-2">
+                          Total Learners · P-SCORE: {liveTotals.pScore.toFixed(2)}% · Skewness:{' '}
+                          {liveTotals.skewness.toFixed(2)}
                         </td>
-                        <td className="px-2 py-1.5 text-center">
-                          <input
-                            type="number"
-                            min={0}
-                            step={1}
-                            aria-label={`${band.label} Male`}
-                            value={band.male === 0 ? '' : band.male}
-                            onChange={(e) =>
-                              handleProficiencyChange(band.key, 'male', e.target.value)
-                            }
-                            placeholder="0"
-                            className="w-16 px-2 py-1 text-xs font-mono text-center border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
-                          />
+                        <td className="px-2 py-2 text-center font-mono">
+                          {liveTotals.totalMale}
                         </td>
-                        <td className="px-2 py-1.5 text-center">
-                          <input
-                            type="number"
-                            min={0}
-                            step={1}
-                            aria-label={`${band.label} Female`}
-                            value={band.female === 0 ? '' : band.female}
-                            onChange={(e) =>
-                              handleProficiencyChange(band.key, 'female', e.target.value)
-                            }
-                            placeholder="0"
-                            className="w-16 px-2 py-1 text-xs font-mono text-center border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
-                          />
+                        <td className="px-2 py-2 text-center font-mono">
+                          {liveTotals.totalFemale}
                         </td>
-                        <td className="px-2 py-2 text-center font-mono font-bold text-stone-900">
-                          {band.totalN}
+                        <td className="px-2 py-2 text-center font-mono font-bold text-[#661224]">
+                          {liveTotals.totalN}
                         </td>
-                        <td className="px-3 py-2 text-right font-mono text-stone-700">
-                          {band.pct.toFixed(2)}%
+                        <td className="px-3 py-2 text-right font-mono font-bold text-[#661224]">
+                          {liveTotals.pScore.toFixed(2)}%
                         </td>
                       </tr>
-                    ))}
-                  </tbody>
-                  <tfoot>
-                    <tr className="bg-[#FEFAEE] border-t border-[#DFC47F] font-semibold text-xs text-[#6B4605]">
-                      <td className="px-3 py-2">
-                        Total Learners · P-SCORE: {liveTotals.pScore.toFixed(2)}% · Skewness:{' '}
-                        {liveTotals.skewness.toFixed(2)}
-                      </td>
-                      <td className="px-2 py-2 text-center font-mono">
-                        {liveTotals.totalMale}
-                      </td>
-                      <td className="px-2 py-2 text-center font-mono">
-                        {liveTotals.totalFemale}
-                      </td>
-                      <td className="px-2 py-2 text-center font-mono font-bold text-[#661224]">
-                        {liveTotals.totalN}
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono font-bold text-[#661224]">
-                        {liveTotals.pScore.toFixed(2)}%
-                      </td>
-                    </tr>
-                  </tfoot>
-                </table>
+                    </tfoot>
+                  </table>
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* Footer */}
@@ -777,7 +785,7 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
               className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
-              Save &amp; Reveal Section Row
+              {isAdminAccount ? 'Save Section Row' : 'Save & Reveal Section Row'}
             </button>
           </div>
         </div>

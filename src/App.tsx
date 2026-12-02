@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   Award,
   BarChart3,
@@ -7,8 +7,6 @@ import {
   Building2,
   CheckCircle2,
   ClipboardCheck,
-  Cloud,
-  CloudOff,
   Download,
   FileSpreadsheet,
   GraduationCap,
@@ -17,7 +15,6 @@ import {
   LogOut,
   Menu,
   Plus,
-  RefreshCw,
   RotateCcw,
   Settings,
   ShieldAlert,
@@ -66,9 +63,8 @@ import { StudentExamPortalView } from './components/StudentExamPortalView';
 import { TeacherStudentScoresView } from './components/TeacherStudentScoresView';
 import { GrenadeLoginScreen } from './components/GrenadeLoginScreen';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
-import { auth, googleProvider } from './firebase';
+import { auth } from './firebase';
 import {
-  CloudSyncStatus,
   deleteAccountFromCloud,
   deleteAssessmentFromCloud,
   deleteStudentFromCloud,
@@ -245,15 +241,11 @@ export default function App() {
     isNew: boolean;
   }>({ open: false, record: null, isNew: false });
 
-  // Interactive Grenade Login Gate & Auto Cloud Sync State
+  // Interactive Grenade Login Gate & Background Cloud Sync State
   const [isPortalUnlocked, setIsPortalUnlocked] = useState<boolean>(false);
   const [authenticatedAccountId, setAuthenticatedAccountId] = useState<string | null>(null);
   const [directStudentLogin, setDirectStudentLogin] = useState<StudentRecord | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [authLoading, setAuthLoading] = useState<boolean>(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>('disconnected');
-  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   // Latest local state ref for initial empty cloud seed
   const latestWorkspaceRef = useRef<FullWorkspacePayload>({
@@ -280,30 +272,24 @@ export default function App() {
   // Notification banner
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Firebase Auth listener
+  // Firebase Auth listener (silent background sync when a verified session exists)
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
-      if (!user) {
-        setCloudStatus('disconnected');
-        setLastSyncedAt(null);
-      }
     });
     return () => unsubscribe();
   }, []);
 
   const cloudAdminMigrationDoneRef = useRef<boolean>(false);
 
-  // Bidirectional Real-Time Auto Cloud Sync (Preview <-> Live Publish)
+  // Bidirectional Real-Time Cloud Sync when an authenticated session is present
   useEffect(() => {
     if (!firebaseUser || !firebaseUser.emailVerified) {
-      setCloudStatus('disconnected');
       return;
     }
 
     let cancelled = false;
     let unsubCloud: (() => void) | null = null;
-    setCloudStatus('connecting');
 
     void (async () => {
       try {
@@ -347,21 +333,14 @@ export default function App() {
             );
           },
           onSyncMeta: (meta) => {
-            setCloudStatus(meta.status);
-            if (meta.lastSyncedAt) setLastSyncedAt(meta.lastSyncedAt);
             if (meta.error) {
-              setAuthError(meta.error);
-            } else {
-              setAuthError(null);
+              console.error('Cloud sync notice:', meta.error);
             }
           },
         });
       } catch (err) {
         if (!cancelled) {
-          setCloudStatus('error');
-          setAuthError(
-            err instanceof Error ? err.message : 'Unable to initialize cloud sync.'
-          );
+          console.error('Unable to initialize cloud sync:', err);
         }
       }
     })();
@@ -375,50 +354,12 @@ export default function App() {
   const runCloudSync = useCallback(
     (task: (user: User) => Promise<void>) => {
       if (!firebaseUser || !firebaseUser.emailVerified) return;
-      setCloudStatus('syncing');
-      void task(firebaseUser)
-        .then(() => {
-          setCloudStatus('synced');
-          setLastSyncedAt(new Date().toISOString());
-        })
-        .catch((err) => {
-          setCloudStatus('error');
-          console.error('Auto Cloud Sync write failed:', err);
-        });
+      void task(firebaseUser).catch((err) => {
+        console.error('Auto Cloud Sync write failed:', err);
+      });
     },
     [firebaseUser]
   );
-
-  const handleGoogleSignIn = useCallback(async (): Promise<User | null> => {
-    setAuthLoading(true);
-    setAuthError(null);
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      setFirebaseUser(cred.user);
-      setNotice(
-        `Auto Cloud Sync enabled as ${cred.user.displayName || cred.user.email}. Changes now sync live across Preview and Live Publish.`
-      );
-      return cred.user;
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Google sign-in was cancelled or blocked.';
-      setAuthError(msg);
-      return null;
-    } finally {
-      setAuthLoading(false);
-    }
-  }, []);
-
-  const handleGoogleSignOut = useCallback(async () => {
-    try {
-      await signOut(auth);
-      setFirebaseUser(null);
-      setCloudStatus('disconnected');
-      setLastSyncedAt(null);
-    } catch (err) {
-      console.error('Sign out failed:', err);
-    }
-  }, []);
 
   // Persist state in localStorage
   useEffect(() => {
@@ -726,7 +667,7 @@ export default function App() {
     const normalized: SectionAssessment = {
       ...updated,
       id: sanitizeFirestoreId(updated.id, 'sec'),
-      examStatus: 'completed',
+      examStatus: updated.examStatus ?? (isSuperAdmin ? 'pending' : 'completed'),
       rawUploaded: undefined,
     };
     setAssessments((prev) => {
@@ -743,7 +684,9 @@ export default function App() {
     setSelectedSubjectHeader(normalized.subjectHeader);
     setActiveTab('results');
     setNotice(
-      `Saved ${normalized.subjectHeader} (${normalized.section}) and revealed automatically in Assessment Results & Admin Consolidated Assessment Results.`
+      normalized.examStatus === 'completed'
+        ? `Saved ${normalized.subjectHeader} (${normalized.section}) and revealed automatically in Assessment Results & Admin Consolidated Assessment Results.`
+        : `Saved section assessment row ${normalized.subjectHeader} (${normalized.section}).`
     );
   };
 
@@ -1217,12 +1160,6 @@ export default function App() {
         students={students}
         availableSubjects={allAvailableSubjects}
         availableSections={availableSectionsForLogin}
-        firebaseUser={firebaseUser}
-        cloudStatus={cloudStatus}
-        authLoading={authLoading}
-        authError={authError}
-        onGoogleSignIn={handleGoogleSignIn}
-        onGoogleSignOut={handleGoogleSignOut}
         onEnterAsStaff={(accountId) => {
           const matched = accounts.find((a) => a.id === accountId);
           setDirectStudentLogin(null);
@@ -1804,49 +1741,6 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-            {/* Live Auto Cloud Sync Control */}
-            {firebaseUser ? (
-              <div
-                title={
-                  lastSyncedAt
-                    ? `Auto Cloud Synced (${firebaseUser.email}) · Last synced ${new Date(lastSyncedAt).toLocaleTimeString()}`
-                    : `Auto Cloud Sync active (${firebaseUser.email})`
-                }
-                className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border whitespace-nowrap shrink-0 ${
-                  cloudStatus === 'error'
-                    ? 'bg-red-50 border-red-200 text-red-700'
-                    : cloudStatus === 'syncing' || cloudStatus === 'connecting'
-                    ? 'bg-[#FEFAEE] border-[#DFC47F] text-[#7A5107]'
-                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                }`}
-              >
-                {cloudStatus === 'syncing' || cloudStatus === 'connecting' ? (
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                ) : (
-                  <Cloud className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span>
-                  {cloudStatus === 'error'
-                    ? 'Sync Issue'
-                    : cloudStatus === 'syncing' || cloudStatus === 'connecting'
-                    ? 'Syncing...'
-                    : 'Cloud Synced'}
-                </span>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={authLoading}
-                onClick={() => void handleGoogleSignIn()}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-[#7A5107] bg-[#FEFAEE] border border-[#DFC47F] rounded-md hover:bg-[#FBF1D6] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <CloudOff className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden md:inline">
-                  {authLoading ? 'Connecting...' : 'Enable Cloud Sync'}
-                </span>
-                <span className="md:hidden">Sync</span>
-              </button>
-            )}
 
             {!isStudentMode && (
               <>
@@ -2498,6 +2392,7 @@ export default function App() {
         <EditSectionModal
           record={editModalState.record}
           isNew={editModalState.isNew}
+          isAdminAccount={isSuperAdmin}
           defaultSubjectHeader={selectedSubjectHeader}
           defaultTeacherId={activeAccount.id}
           defaultTeacherName={activeAccount.role === 'teacher' ? activeAccount.name : ''}
