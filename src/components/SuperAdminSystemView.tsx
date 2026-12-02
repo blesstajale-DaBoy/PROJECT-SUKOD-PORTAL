@@ -63,6 +63,7 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
   backupData,
   onRestoreBackup,
 }) => {
+  const [accountRole, setAccountRole] = useState<'teacher' | 'super_admin'>('teacher');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [position, setPosition] = useState('Teacher I');
@@ -81,12 +82,45 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
 
   const restoreInputRef = useRef<HTMLInputElement>(null);
 
+  const adminAccounts = accounts.filter((a) => a.role === 'super_admin');
   const teacherAccounts = accounts.filter((a) => a.role === 'teacher');
 
   const handleCreateTeacher = (e: React.FormEvent) => {
     e.preventDefault();
     setStatusMessage(null);
     const trimmedName = name.trim().toUpperCase();
+
+    if (accountRole === 'super_admin') {
+      if (!trimmedName) {
+        setStatusMessage({
+          type: 'error',
+          text: 'Enter the full name for the new Admin account.',
+        });
+        return;
+      }
+
+      const newAdmin: UserAccount = {
+        id: `admin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: trimmedName,
+        role: 'super_admin',
+        title: position.trim()
+          ? `Admin · ${position.trim()}`
+          : 'Admin · School Administrator',
+        assignedSubjects: ['ALL'],
+        email: email.trim() || undefined,
+      };
+
+      onAddTeacherAccount(newAdmin);
+      setName('');
+      setEmail('');
+      setPosition('Teacher I');
+      setStatusMessage({
+        type: 'success',
+        text: `Created additional Admin account for ${trimmedName}.`,
+      });
+      return;
+    }
+
     const assignedSubjects = subjectsInput
       .split(',')
       .map((s) => s.trim().toUpperCase())
@@ -131,7 +165,7 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
     setAdviserSection('');
     setStatusMessage({
       type: 'success',
-      text: `Created Teacher account for ${trimmedName}. They can now be selected from the Active Portal Account switcher.`,
+      text: `Created Teacher account for ${trimmedName}. They can now sign in with their email address.`,
     });
   };
 
@@ -368,11 +402,31 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
           <div className="px-5 py-3.5 bg-[#FAF8F8] border-b border-stone-200 flex items-center gap-2">
             <UserPlus className="w-4 h-4 text-[#661224]" />
             <h2 className="text-sm font-bold text-stone-900">
-              Create Teacher / Class Adviser Account
+              Create Admin or Teacher Account
             </h2>
           </div>
 
           <div className="p-5 space-y-3.5">
+            <div>
+              <label className="block text-xs font-medium text-stone-700 mb-1">
+                Account Role *
+              </label>
+              <select
+                value={accountRole}
+                onChange={(e) => {
+                  const nextRole = e.target.value as 'teacher' | 'super_admin';
+                  setAccountRole(nextRole);
+                  setPosition(
+                    nextRole === 'super_admin' ? 'Assistant Principal / Admin' : 'Teacher I'
+                  );
+                }}
+                className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+              >
+                <option value="teacher">Teacher / Class Adviser</option>
+                <option value="super_admin">Additional Admin / Super Admin</option>
+              </select>
+            </div>
+
             <div>
               <label className="block text-xs font-medium text-stone-700 mb-1">
                 Full Name *
@@ -382,7 +436,11 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. JUAN A. DELA CRUZ"
+                placeholder={
+                  accountRole === 'super_admin'
+                    ? 'e.g. RICO JAN C. GOMEZ'
+                    : 'e.g. JUAN A. DELA CRUZ'
+                }
                 className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
               />
             </div>
@@ -390,146 +448,193 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-stone-700 mb-1">
-                  Email (Optional)
+                  Email Address
                 </label>
                 <input
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="teacher@barobonhs.edu.ph"
+                  placeholder="account@barobonhs.edu.ph"
                   className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
                 />
               </div>
               <div>
                 <label className="block text-xs font-medium text-stone-700 mb-1">
-                  Position
+                  Position / Designation
                 </label>
                 <input
                   type="text"
                   value={position}
                   onChange={(e) => setPosition(e.target.value)}
-                  placeholder="Teacher III / Master Teacher I"
+                  placeholder={
+                    accountRole === 'super_admin'
+                      ? 'School Principal / Head Teacher'
+                      : 'Teacher III / Master Teacher I'
+                  }
                   className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-stone-700 mb-1">
-                  Department
-                </label>
-                <select
-                  value={department}
-                  onChange={(e) => {
-                    const dep = e.target.value as Department;
-                    setDepartment(dep);
-                    setAdviserGradeLevel(dep === 'SHS' ? 'Grade 11' : 'Grade 7');
-                  }}
-                  className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                >
-                  <option value="JHS">JHS (Junior High School)</option>
-                  <option value="SHS">SHS (Senior High School)</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-stone-700 mb-1">
-                  Assigned Subjects (comma-separated) *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={subjectsInput}
-                  onChange={(e) => setSubjectsInput(e.target.value)}
-                  placeholder="ENGLISH - 7, ENGLISH - 8"
-                  className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-            </div>
-
-            <div className="pt-2 border-t border-stone-200 space-y-3">
-              <label className="flex items-center gap-2 text-xs font-semibold text-stone-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={isAdviser}
-                  onChange={(e) => setIsAdviser(e.target.checked)}
-                  className="rounded border-stone-300 text-[#661224] focus:ring-[#661224]"
-                />
-                Assign Class Adviser Role (can register learners under advisory section)
-              </label>
-
-              {isAdviser && (
+            {accountRole === 'teacher' && (
+              <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Advisory Grade Level
+                      Department
                     </label>
                     <select
-                      value={adviserGradeLevel}
-                      onChange={(e) => setAdviserGradeLevel(e.target.value)}
+                      value={department}
+                      onChange={(e) => {
+                        const dep = e.target.value as Department;
+                        setDepartment(dep);
+                        setAdviserGradeLevel(dep === 'SHS' ? 'Grade 11' : 'Grade 7');
+                      }}
                       className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
                     >
-                      {gradeOptions.map((gl) => (
-                        <option key={gl} value={gl}>
-                          {gl}
-                        </option>
-                      ))}
+                      <option value="JHS">JHS (Junior High School)</option>
+                      <option value="SHS">SHS (Senior High School)</option>
                     </select>
                   </div>
-                  {department === 'SHS' && (
-                    <div>
-                      <label className="block text-xs font-medium text-stone-700 mb-1">
-                        SHS Strand
-                      </label>
-                      <select
-                        value={adviserStrand}
-                        onChange={(e) => setAdviserStrand(e.target.value)}
-                        className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                      >
-                        {SHS_STRAND_OPTIONS.map((st) => (
-                          <option key={st} value={st}>
-                            {st}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                  <div className={department === 'SHS' ? 'sm:col-span-2' : ''}>
+                  <div>
                     <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Advisory Section
+                      Assigned Subjects (comma-separated) *
                     </label>
                     <input
                       type="text"
-                      value={adviserSection}
-                      onChange={(e) => setAdviserSection(e.target.value)}
-                      placeholder={department === 'SHS' ? 'e.g. 11 STEM-A' : 'e.g. 7 NARRA'}
+                      required
+                      value={subjectsInput}
+                      onChange={(e) => setSubjectsInput(e.target.value)}
+                      placeholder="ENGLISH - 7, ENGLISH - 8"
                       className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
                     />
                   </div>
                 </div>
-              )}
-            </div>
+
+                <div className="pt-2 border-t border-stone-200 space-y-3">
+                  <label className="flex items-center gap-2 text-xs font-semibold text-stone-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isAdviser}
+                      onChange={(e) => setIsAdviser(e.target.checked)}
+                      className="rounded border-stone-300 text-[#661224] focus:ring-[#661224]"
+                    />
+                    Assign Class Adviser Role (can register learners under advisory section)
+                  </label>
+
+                  {isAdviser && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Advisory Grade Level
+                        </label>
+                        <select
+                          value={adviserGradeLevel}
+                          onChange={(e) => setAdviserGradeLevel(e.target.value)}
+                          className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                        >
+                          {gradeOptions.map((gl) => (
+                            <option key={gl} value={gl}>
+                              {gl}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {department === 'SHS' && (
+                        <div>
+                          <label className="block text-xs font-medium text-stone-700 mb-1">
+                            SHS Strand
+                          </label>
+                          <select
+                            value={adviserStrand}
+                            onChange={(e) => setAdviserStrand(e.target.value)}
+                            className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                          >
+                            {SHS_STRAND_OPTIONS.map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      <div className={department === 'SHS' ? 'sm:col-span-2' : ''}>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Advisory Section
+                        </label>
+                        <input
+                          type="text"
+                          value={adviserSection}
+                          onChange={(e) => setAdviserSection(e.target.value)}
+                          placeholder={department === 'SHS' ? 'e.g. 11 STEM-A' : 'e.g. 7 NARRA'}
+                          className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
 
             <button
               type="submit"
               className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              Create Teacher Account
+              {accountRole === 'super_admin' ? 'Create Admin Account' : 'Create Teacher Account'}
             </button>
           </div>
         </form>
 
-        {/* Existing Teacher Accounts List */}
-        <div className="lg:col-span-7 bg-white border border-stone-200 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 bg-[#FAF8F8] border-b border-stone-200 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Users className="w-4 h-4 text-[#661224]" />
-              <h2 className="text-sm font-bold text-stone-900">
-                Registered Teacher &amp; Adviser Accounts ({teacherAccounts.length})
-              </h2>
+        {/* Existing Admin & Teacher Accounts List */}
+        <div className="lg:col-span-7 space-y-5">
+          {/* Super Admin Accounts Card */}
+          <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-3 bg-[#FEFAEE] border-b border-[#DFC47F] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#93640C]" />
+                <h2 className="text-sm font-bold text-[#6B4605]">
+                  Super Admin &amp; Admin Accounts ({adminAccounts.length})
+                </h2>
+              </div>
+            </div>
+            <div className="divide-y divide-stone-200">
+              {adminAccounts.map((acc) => (
+                <div
+                  key={acc.id}
+                  className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[#FDFBFA]"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-stone-900">{acc.name}</div>
+                    <div className="text-[11px] text-stone-500">{acc.title}</div>
+                    {acc.email && (
+                      <div className="text-[10px] text-stone-500 font-mono">{acc.email}</div>
+                    )}
+                  </div>
+                  {adminAccounts.length > 1 && acc.id !== 'admin-principal' && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteTeacherAccount(acc.id)}
+                      title="Remove admin account"
+                      className="p-1.5 text-stone-400 hover:text-red-700 hover:bg-red-50 rounded shrink-0 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
           </div>
+
+          <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-3.5 bg-[#FAF8F8] border-b border-stone-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Users className="w-4 h-4 text-[#661224]" />
+                <h2 className="text-sm font-bold text-stone-900">
+                  Registered Teacher &amp; Adviser Accounts ({teacherAccounts.length})
+                </h2>
+              </div>
+            </div>
 
           {/* Mobile Stacked Teacher Cards */}
           <div className="md:hidden divide-y divide-stone-200">
@@ -635,6 +740,7 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
                 )}
               </tbody>
             </table>
+          </div>
           </div>
         </div>
       </div>

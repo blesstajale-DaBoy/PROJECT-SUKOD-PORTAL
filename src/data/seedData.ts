@@ -120,10 +120,18 @@ export const SEED_ACCOUNTS: UserAccount[] = [
   },
   {
     id: 'admin-principal',
-    name: 'Dr. Carmela L. Dizon',
+    name: 'RICO JAN C. GOMEZ',
     role: 'super_admin',
     title: 'Super Admin · School Principal',
     email: 'principal@barobonhs.edu.ph',
+    assignedSubjects: ['ALL'],
+  },
+  {
+    id: 'admin-coordinator',
+    name: 'BLESS T. TAJALE',
+    role: 'super_admin',
+    title: 'Admin · Assessment & Academic Monitoring Coordinator',
+    email: 'blesstajale@gmail.com',
     assignedSubjects: ['ALL'],
   },
 ];

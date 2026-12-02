@@ -147,13 +147,56 @@ function loadStoredString(key: string, fallback: string): string {
   }
 }
 
+function normalizePortalAccounts(list: UserAccount[]): {
+  accounts: UserAccount[];
+  changedAccounts: UserAccount[];
+} {
+  const base = list.length > 0 ? list : SEED_ACCOUNTS;
+  const changedAccounts: UserAccount[] = [];
+  let hasChanged = false;
+
+  const updated = base.map((acc) => {
+    if (
+      acc.id === 'admin-principal' &&
+      acc.name.trim().toLowerCase().includes('carmela')
+    ) {
+      hasChanged = true;
+      const renamed: UserAccount = {
+        ...acc,
+        name: 'RICO JAN C. GOMEZ',
+        title: 'Super Admin · School Principal',
+      };
+      changedAccounts.push(renamed);
+      return renamed;
+    }
+    return acc;
+  });
+
+  const seedAdditionalAdmin = SEED_ACCOUNTS.find(
+    (a) => a.id === 'admin-coordinator'
+  );
+  const superAdminCount = updated.filter((a) => a.role === 'super_admin').length;
+  const hasCoordinator = updated.some((a) => a.id === 'admin-coordinator');
+
+  if (seedAdditionalAdmin && !hasCoordinator && superAdminCount < 2) {
+    hasChanged = true;
+    updated.push(seedAdditionalAdmin);
+    changedAccounts.push(seedAdditionalAdmin);
+  }
+
+  return {
+    accounts: hasChanged ? updated : base,
+    changedAccounts,
+  };
+}
+
 export default function App() {
   const [schoolYear, setSchoolYear] = useState<string>(() =>
     loadStoredString(STORAGE_KEYS.schoolYear, SCHOOL_YEAR)
   );
   const [accounts, setAccounts] = useState<UserAccount[]>(() => {
     const loaded = loadStoredArray<UserAccount>(STORAGE_KEYS.accounts, SEED_ACCOUNTS);
-    return loaded.length > 0 ? loaded : SEED_ACCOUNTS;
+    return normalizePortalAccounts(loaded).accounts;
   });
   const [students, setStudents] = useState<StudentRecord[]>(() =>
     loadStoredArray<StudentRecord>(STORAGE_KEYS.students, SEED_STUDENTS)
@@ -249,6 +292,8 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
+  const cloudAdminMigrationDoneRef = useRef<boolean>(false);
+
   // Bidirectional Real-Time Auto Cloud Sync (Preview <-> Live Publish)
   useEffect(() => {
     if (!firebaseUser || !firebaseUser.emailVerified) {
@@ -269,7 +314,23 @@ export default function App() {
           onHydrate: (partial) => {
             if (partial.schoolYear) setSchoolYear(partial.schoolYear);
             if (partial.accounts && partial.accounts.length > 0) {
-              setAccounts(partial.accounts);
+              const normalized = normalizePortalAccounts(partial.accounts);
+              setAccounts(normalized.accounts);
+              if (
+                normalized.changedAccounts.length > 0 &&
+                !cloudAdminMigrationDoneRef.current
+              ) {
+                cloudAdminMigrationDoneRef.current = true;
+                void (async () => {
+                  for (const acc of normalized.changedAccounts) {
+                    try {
+                      await syncAccountToCloud(acc, firebaseUser);
+                    } catch {
+                      // Non-blocking migration sync
+                    }
+                  }
+                })();
+              }
             }
             if (partial.students) setStudents(partial.students);
             if (partial.assessments) setAssessments(partial.assessments);
@@ -417,6 +478,33 @@ export default function App() {
     return Array.from(set).sort();
   }, [accounts, assessments]);
 
+  const availableSectionsForLogin = useMemo(() => {
+    const map = new Map<
+      string,
+      { section: string; gradeLevel: string; department: 'JHS' | 'SHS' }
+    >();
+    const registerOption = (
+      section: string | undefined,
+      gradeLevel: string | undefined,
+      department: 'JHS' | 'SHS' | undefined
+    ) => {
+      const cleanSec = (section || '').trim().toUpperCase();
+      const cleanGrade = (gradeLevel || '').trim();
+      if (!cleanSec || !cleanGrade) return;
+      const dept = department || inferDepartmentFromGrade(cleanGrade);
+      const key = `${dept}__${cleanGrade.toLowerCase()}__${cleanSec}`;
+      if (!map.has(key)) {
+        map.set(key, { section: cleanSec, gradeLevel: cleanGrade, department: dept });
+      }
+    };
+    assessments.forEach((r) => registerOption(r.section, r.gradeLevel, r.department));
+    students.forEach((s) => registerOption(s.section, s.gradeLevel, s.department));
+    accounts.forEach((a) =>
+      registerOption(a.adviserSection, a.adviserGradeLevel, a.department)
+    );
+    return Array.from(map.values()).sort((a, b) => a.section.localeCompare(b.section));
+  }, [assessments, students, accounts]);
+
   // Records scoped to the selected term
   const termRecords = useMemo(
     () => assessments.filter((r) => r.term === selectedTerm),
@@ -505,6 +593,22 @@ export default function App() {
     setIsPortalUnlocked(true);
     setNotice(
       `Account created for ${normalized.name} and signed in automatically.`
+    );
+  };
+
+  const handleRegisterStudentFromLogin = (student: StudentRecord) => {
+    const normalized: StudentRecord = {
+      ...student,
+      id: sanitizeFirestoreId(student.id, 'stu'),
+    };
+    setStudents((prev) => [normalized, ...prev]);
+    runCloudSync((user) => syncStudentToCloud(normalized, user));
+    setDirectStudentLogin(normalized);
+    setAuthenticatedAccountId(STUDENT_PORTAL_ACCOUNT_ID);
+    setActiveAccountId(STUDENT_PORTAL_ACCOUNT_ID);
+    setIsPortalUnlocked(true);
+    setNotice(
+      `Registered ${normalized.fullName} (LRN ${normalized.lrn}) under ${normalized.gradeLevel} - ${normalized.section} and signed in automatically.`
     );
   };
 
@@ -622,6 +726,8 @@ export default function App() {
     const normalized: SectionAssessment = {
       ...updated,
       id: sanitizeFirestoreId(updated.id, 'sec'),
+      examStatus: 'completed',
+      rawUploaded: undefined,
     };
     setAssessments((prev) => {
       const idx = prev.findIndex((r) => r.id === normalized.id);
@@ -633,9 +739,11 @@ export default function App() {
       return [...prev, normalized];
     });
     runCloudSync((user) => syncAssessmentToCloud(normalized, user));
+    setSelectedTerm(normalized.term);
     setSelectedSubjectHeader(normalized.subjectHeader);
+    setActiveTab('results');
     setNotice(
-      `Saved ${normalized.subjectHeader} (${normalized.section}). Exam metrics will reveal automatically once learners complete the exam.`
+      `Saved ${normalized.subjectHeader} (${normalized.section}) and revealed automatically in Assessment Results & Admin Consolidated Assessment Results.`
     );
   };
 
@@ -1108,6 +1216,7 @@ export default function App() {
         accounts={accounts}
         students={students}
         availableSubjects={allAvailableSubjects}
+        availableSections={availableSectionsForLogin}
         firebaseUser={firebaseUser}
         cloudStatus={cloudStatus}
         authLoading={authLoading}
@@ -1136,6 +1245,7 @@ export default function App() {
           setNotice(`Signed in as ${student.fullName} (LRN ${student.lrn}).`);
         }}
         onCreateAccountAndLogin={handleCreateAccountFromLogin}
+        onRegisterStudentAndLogin={handleRegisterStudentFromLogin}
         onUpdateAccountPassword={handleUpdateAccountPassword}
         onUpdateStudentPassword={handleUpdateStudentPassword}
       />
@@ -1611,7 +1721,7 @@ export default function App() {
                 className="sm:hidden w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-stone-700 hover:bg-white hover:text-[#661224] rounded-md transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5 shrink-0" />
-                <span className="whitespace-nowrap">Add Section</span>
+                <span className="whitespace-nowrap">Add Section Assessment Row</span>
               </button>
               <button
                 type="button"
@@ -1758,8 +1868,8 @@ export default function App() {
                   }
                   className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  Add Section
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  Add Section Assessment Row
                 </button>
 
                 <button
@@ -2390,6 +2500,8 @@ export default function App() {
           isNew={editModalState.isNew}
           defaultSubjectHeader={selectedSubjectHeader}
           defaultTeacherId={activeAccount.id}
+          defaultTeacherName={activeAccount.role === 'teacher' ? activeAccount.name : ''}
+          defaultTeacherProfile={activeAccount.profile}
           defaultTerm={selectedTerm}
           onClose={() =>
             setEditModalState({ open: false, record: null, isNew: false })

@@ -1,34 +1,52 @@
 import React, { useMemo, useState } from 'react';
-import { Save, X } from 'lucide-react';
+import { CheckCircle2, Save, X } from 'lucide-react';
 import {
   CIVIL_STATUS_OPTIONS,
   Department,
   IPCRF_RATING_OPTIONS,
   JHS_GRADE_LEVELS,
+  ProficiencyDistribution,
   SectionAssessment,
   SHS_GRADE_LEVELS,
   SHS_SUBJECT_CATEGORIES,
   SHSSubjectCategory,
+  TeacherProfile,
   TermOption,
 } from '../types/assessment';
 import { SCHOOL_YEAR } from '../data/seedData';
-import { inferDepartmentFromGrade } from '../utils/calculations';
+import {
+  inferDepartmentFromGrade,
+  PROFICIENCY_BAND_META,
+  round2,
+} from '../utils/calculations';
 
 interface EditSectionModalProps {
   record: SectionAssessment | null;
   isNew?: boolean;
   defaultSubjectHeader?: string;
   defaultTeacherId?: string;
+  defaultTeacherName?: string;
+  defaultTeacherProfile?: TeacherProfile;
   defaultTerm?: TermOption;
   onClose: () => void;
   onSave: (record: SectionAssessment) => void;
 }
+
+const EMPTY_PROFICIENCY: ProficiencyDistribution = {
+  highlyProficient: { male: 0, female: 0 },
+  proficient: { male: 0, female: 0 },
+  nearlyProficient: { male: 0, female: 0 },
+  lowProficient: { male: 0, female: 0 },
+  notProficient: { male: 0, female: 0 },
+};
 
 export const EditSectionModal: React.FC<EditSectionModalProps> = ({
   record,
   isNew = false,
   defaultSubjectHeader = 'ENGLISH - 7',
   defaultTeacherId = 'teacher-english',
+  defaultTeacherName = '',
+  defaultTeacherProfile,
   defaultTerm = 'Term 1',
   onClose,
   onSave,
@@ -48,20 +66,82 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
   const [term, setTerm] = useState<TermOption>(record?.term || defaultTerm);
   const [section, setSection] = useState(record?.section || '');
 
-  // Teacher Profile
-  const [teacherName, setTeacherName] = useState(record?.teacherProfile.name || '');
-  const [age, setAge] = useState(record?.teacherProfile.age || '');
-  const [sex, setSex] = useState(record?.teacherProfile.sex || '');
-  const [civilStatus, setCivilStatus] = useState(record?.teacherProfile.civilStatus || 'Single');
-  const [educationalAttainment, setEducationalAttainment] = useState(
-    record?.teacherProfile.educationalAttainment || ''
+  // Teacher Profile (auto-prefills from logged-in teacher when adding new row)
+  const [teacherName, setTeacherName] = useState(
+    record?.teacherProfile.name || defaultTeacherProfile?.name || defaultTeacherName
   );
-  const [position, setPosition] = useState(record?.teacherProfile.position || '');
+  const [age, setAge] = useState(
+    record?.teacherProfile.age || defaultTeacherProfile?.age || ''
+  );
+  const [sex, setSex] = useState(
+    record?.teacherProfile.sex || defaultTeacherProfile?.sex || ''
+  );
+  const [civilStatus, setCivilStatus] = useState(
+    record?.teacherProfile.civilStatus || defaultTeacherProfile?.civilStatus || 'Single'
+  );
+  const [educationalAttainment, setEducationalAttainment] = useState(
+    record?.teacherProfile.educationalAttainment ||
+      defaultTeacherProfile?.educationalAttainment ||
+      ''
+  );
+  const [position, setPosition] = useState(
+    record?.teacherProfile.position || defaultTeacherProfile?.position || ''
+  );
   const [ipcrfSchoolYear, setIpcrfSchoolYear] = useState(
-    record?.teacherProfile.ipcrfSchoolYear || 'SY 2025-2026'
+    record?.teacherProfile.ipcrfSchoolYear ||
+      defaultTeacherProfile?.ipcrfSchoolYear ||
+      'SY 2025-2026'
   );
   const [ipcrfRating, setIpcrfRating] = useState(
-    record?.teacherProfile.ipcrfRating || 'Very Satisfactory'
+    record?.teacherProfile.ipcrfRating ||
+      defaultTeacherProfile?.ipcrfRating ||
+      'Very Satisfactory'
+  );
+
+  // Encoded Examination Results & Statistics
+  const [totalItems, setTotalItems] = useState<string>(
+    String(record?.totalItems ?? 50)
+  );
+  const [actualTakers, setActualTakers] = useState<string>(
+    record && record.actualTakers > 0 ? String(record.actualTakers) : ''
+  );
+  const [minScore, setMinScore] = useState<string>(
+    record && record.examStatus === 'completed' ? String(record.minScore) : ''
+  );
+  const [maxScore, setMaxScore] = useState<string>(
+    record && record.examStatus === 'completed' ? String(record.maxScore) : ''
+  );
+  const [average, setAverage] = useState<string>(
+    record && record.examStatus === 'completed' ? String(record.average) : ''
+  );
+  const [median, setMedian] = useState<string>(
+    record && record.examStatus === 'completed' ? String(record.median) : ''
+  );
+  const [stdDeviation, setStdDeviation] = useState<string>(
+    record && record.examStatus === 'completed' ? String(record.stdDeviation) : ''
+  );
+  const [mps, setMps] = useState<string>(
+    record && record.examStatus === 'completed' ? String(record.mps) : ''
+  );
+  const [mpsManuallyEdited, setMpsManuallyEdited] = useState<boolean>(false);
+
+  // Proficiency Levels (Male & Female per bracket)
+  const [proficiency, setProficiency] = useState<ProficiencyDistribution>(() =>
+    record?.proficiency
+      ? {
+          highlyProficient: { ...record.proficiency.highlyProficient },
+          proficient: { ...record.proficiency.proficient },
+          nearlyProficient: { ...record.proficiency.nearlyProficient },
+          lowProficient: { ...record.proficiency.lowProficient },
+          notProficient: { ...record.proficiency.notProficient },
+        }
+      : {
+          highlyProficient: { ...EMPTY_PROFICIENCY.highlyProficient },
+          proficient: { ...EMPTY_PROFICIENCY.proficient },
+          nearlyProficient: { ...EMPTY_PROFICIENCY.nearlyProficient },
+          lowProficient: { ...EMPTY_PROFICIENCY.lowProficient },
+          notProficient: { ...EMPTY_PROFICIENCY.notProficient },
+        }
   );
 
   const allowedGrades = useMemo(
@@ -81,12 +161,90 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
     }
   };
 
+  const handleAverageChange = (val: string) => {
+    setAverage(val);
+    if (!mpsManuallyEdited) {
+      const avgNum = parseFloat(val);
+      const itemsNum = parseFloat(totalItems);
+      if (Number.isFinite(avgNum) && Number.isFinite(itemsNum) && itemsNum > 0) {
+        setMps(String(round2((avgNum / itemsNum) * 100)));
+      }
+    }
+  };
+
+  const handleTotalItemsChange = (val: string) => {
+    setTotalItems(val);
+    if (!mpsManuallyEdited) {
+      const avgNum = parseFloat(average);
+      const itemsNum = parseFloat(val);
+      if (Number.isFinite(avgNum) && Number.isFinite(itemsNum) && itemsNum > 0) {
+        setMps(String(round2((avgNum / itemsNum) * 100)));
+      }
+    }
+  };
+
+  const handleProficiencyChange = (
+    key: keyof ProficiencyDistribution,
+    gender: 'male' | 'female',
+    rawVal: string
+  ) => {
+    const parsed = Math.max(0, Math.floor(Number(rawVal) || 0));
+    setProficiency((prev) => ({
+      ...prev,
+      [key]: {
+        ...prev[key],
+        [gender]: parsed,
+      },
+    }));
+  };
+
+  // Live computed totals for Proficiency preview
+  const liveTotals = useMemo(() => {
+    let totalMale = 0;
+    let totalFemale = 0;
+    const rows = PROFICIENCY_BAND_META.map((meta) => {
+      const male = Math.max(0, Number(proficiency[meta.key]?.male) || 0);
+      const female = Math.max(0, Number(proficiency[meta.key]?.female) || 0);
+      const totalN = male + female;
+      totalMale += male;
+      totalFemale += female;
+      return { ...meta, male, female, totalN };
+    });
+    const totalN = totalMale + totalFemale;
+    const denom = totalN > 0 ? totalN : Math.max(0, Number(actualTakers) || 0);
+    const bands = rows.map((r) => ({
+      ...r,
+      pct: denom > 0 ? (r.totalN / denom) * 100 : 0,
+    }));
+    const pScore = bands.reduce((sum, b) => sum + b.pct, 0);
+    const mpsNum = Number(mps) || 0;
+    const skewness = mpsNum - pScore;
+    return { bands, totalMale, totalFemale, totalN, pScore, skewness };
+  }, [proficiency, actualTakers, mps]);
+
   const gradeNum = gradeLevel.replace(/\D/g, '') || (department === 'SHS' ? '11' : '7');
   const subjectHeader = `${subject.trim().toUpperCase() || 'SUBJECT'} - ${gradeNum}`;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!section.trim()) return;
+
+    const parsedTotalItems = Math.max(1, Number(totalItems) || 50);
+    const parsedTakers =
+      Number(actualTakers) > 0
+        ? Math.floor(Number(actualTakers))
+        : liveTotals.totalN;
+    const parsedMin = Number(minScore) || 0;
+    const parsedMax = Number(maxScore) || 0;
+    const parsedAvg = round2(Number(average) || 0);
+    const parsedMedian = round2(Number(median) || 0);
+    const parsedStd = round2(Number(stdDeviation) || 0);
+    const parsedMps =
+      mps.trim() !== '' && Number.isFinite(Number(mps))
+        ? round2(Number(mps))
+        : parsedTotalItems > 0 && parsedAvg > 0
+        ? round2((parsedAvg / parsedTotalItems) * 100)
+        : 0;
 
     const savedRecord: SectionAssessment = {
       id: record?.id || `sec-${Date.now()}`,
@@ -109,26 +267,20 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
         ipcrfSchoolYear: ipcrfSchoolYear.trim() || 'SY 2025-2026',
         ipcrfRating: ipcrfRating.trim(),
       },
-      // Preserve computed exam results if editing; new sections await exam completion
-      examStatus: record ? record.examStatus : 'pending',
-      totalItems: record?.totalItems ?? 10,
-      actualTakers: record?.actualTakers ?? 0,
-      minScore: record?.minScore ?? 0,
-      maxScore: record?.maxScore ?? 0,
-      average: record?.average ?? 0,
-      median: record?.median ?? 0,
-      stdDeviation: record?.stdDeviation ?? 0,
-      mps: record?.mps ?? 0,
-      proficiency: record?.proficiency ?? {
-        highlyProficient: { male: 0, female: 0 },
-        proficient: { male: 0, female: 0 },
-        nearlyProficient: { male: 0, female: 0 },
-        lowProficient: { male: 0, female: 0 },
-        notProficient: { male: 0, female: 0 },
-      },
+      // Automatically reveal encoded section row in Assessment Results & Admin Consolidated Results
+      examStatus: 'completed',
+      totalItems: parsedTotalItems,
+      actualTakers: parsedTakers,
+      minScore: parsedMin,
+      maxScore: parsedMax,
+      average: parsedAvg,
+      median: parsedMedian,
+      stdDeviation: parsedStd,
+      mps: parsedMps,
+      proficiency,
       studentSubmissions: record?.studentSubmissions,
       itemResults: record?.itemResults,
-      rawUploaded: record?.rawUploaded,
+      rawUploaded: undefined,
       sourceFileName: record?.sourceFileName,
       updatedAt: new Date().toISOString(),
     };
@@ -141,16 +293,16 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-4">
       <form
         onSubmit={handleSubmit}
-        className="bg-white border border-stone-200 rounded-lg w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden"
+        className="bg-white border border-stone-200 rounded-lg w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden"
       >
         {/* Header */}
         <div className="flex items-start sm:items-center justify-between gap-2 px-4 sm:px-6 py-3.5 sm:py-4 bg-[#661224] text-white border-b-2 border-[#C99422]">
           <div className="min-w-0">
             <h2 className="text-sm sm:text-base font-bold">
-              {isNew ? 'Add New Section Assessment Row' : `Edit Section — ${record?.section}`}
+              {isNew ? 'Add New Section Assessment Row' : `Edit Section Assessment Row — ${record?.section}`}
             </h2>
             <p className="text-[11px] sm:text-xs text-rose-100 mt-0.5">
-              Set department, section details, and subject teacher profile. Exam metrics reveal automatically after exam completion.
+              Encode section details, teacher profile, and exam results. Saving automatically reveals this row in your Assessment Results table and the Admin Consolidated Assessment Results.
             </p>
           </div>
           <button
@@ -381,24 +533,253 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
               </div>
             </div>
           </div>
+
+          {/* 3. Assessment Results Data & Proficiency Levels (Male / Female) */}
+          <div className="space-y-4 pt-2 border-t border-stone-200">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold text-[#661224] tracking-wide">
+                3. Examination Results &amp; Proficiency Levels (Auto-Reveals Upon Save)
+              </h3>
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2 py-0.5">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Auto-Reveals in Assessment Results &amp; Admin Consolidated Table
+              </span>
+            </div>
+
+            {/* Score Summary Inputs */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">
+                  Total Items
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={totalItems}
+                  onChange={(e) => handleTotalItemsChange(e.target.value)}
+                  placeholder="50"
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">
+                  Actual Takers
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={actualTakers}
+                  onChange={(e) => setActualTakers(e.target.value)}
+                  placeholder={liveTotals.totalN > 0 ? String(liveTotals.totalN) : 'e.g. 42'}
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">
+                  Min Score
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={minScore}
+                  onChange={(e) => setMinScore(e.target.value)}
+                  placeholder="e.g. 18"
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">
+                  Max Score
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={maxScore}
+                  onChange={(e) => setMaxScore(e.target.value)}
+                  placeholder="e.g. 48"
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">
+                  Average Score
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={average}
+                  onChange={(e) => handleAverageChange(e.target.value)}
+                  placeholder="e.g. 36.5"
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">
+                  Median
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={median}
+                  onChange={(e) => setMedian(e.target.value)}
+                  placeholder="e.g. 37"
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">
+                  Std. Deviation
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={stdDeviation}
+                  onChange={(e) => setStdDeviation(e.target.value)}
+                  placeholder="e.g. 6.42"
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">
+                  MPS (%)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="any"
+                  value={mps}
+                  onChange={(e) => {
+                    setMpsManuallyEdited(true);
+                    setMps(e.target.value);
+                  }}
+                  placeholder="Auto from Avg"
+                  className="w-full px-2.5 py-2 text-xs font-mono font-semibold text-[#661224] bg-[#FEFAEE] border border-[#DFC47F] rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+            </div>
+
+            {/* Proficiency Levels Male / Female Breakdown */}
+            <div className="border border-stone-200 rounded-md overflow-hidden">
+              <div className="px-3.5 py-2 bg-[#FAF8F8] border-b border-stone-200 flex items-center justify-between text-[11px]">
+                <span className="font-bold text-stone-800">
+                  Proficiency Levels (Male &amp; Female Learners)
+                </span>
+                <span className="text-stone-500 font-mono">
+                  Total N &amp; % calculate automatically
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#FAF6F7] border-b border-stone-200 text-[11px] font-semibold text-[#661224]">
+                      <th className="px-3 py-2 text-left">Proficiency Bracket</th>
+                      <th className="px-2 py-2 text-center w-24">Male</th>
+                      <th className="px-2 py-2 text-center w-24">Female</th>
+                      <th className="px-2 py-2 text-center w-24">TOTAL N</th>
+                      <th className="px-3 py-2 text-right w-28">PERCENTAGE (%)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-200">
+                    {liveTotals.bands.map((band) => (
+                      <tr key={band.key} className="hover:bg-[#FDFBFA]">
+                        <td className="px-3 py-2 font-medium text-stone-800">
+                          {band.label}{' '}
+                          <span className="text-[11px] text-stone-500 font-normal">
+                            ({band.rangeLabel})
+                          </span>
+                        </td>
+                        <td className="px-2 py-1.5 text-center">
+                          <input
+                            type="number"
+                            min={0}
+                            step={1}
+                            aria-label={`${band.label} Male`}
+                            value={band.male === 0 ? '' : band.male}
+                            onChange={(e) =>
+                              handleProficiencyChange(band.key, 'male', e.target.value)
+                            }
+                            placeholder="0"
+                            className="w-16 px-2 py-1 text-xs font-mono text-center border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                          />
+                        </td>
+                        <td className="px-2 py-1.5 text-center">
+                          <input
+                            type="number"
+                            min={0}
+                            step={1}
+                            aria-label={`${band.label} Female`}
+                            value={band.female === 0 ? '' : band.female}
+                            onChange={(e) =>
+                              handleProficiencyChange(band.key, 'female', e.target.value)
+                            }
+                            placeholder="0"
+                            className="w-16 px-2 py-1 text-xs font-mono text-center border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                          />
+                        </td>
+                        <td className="px-2 py-2 text-center font-mono font-bold text-stone-900">
+                          {band.totalN}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-stone-700">
+                          {band.pct.toFixed(2)}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-[#FEFAEE] border-t border-[#DFC47F] font-semibold text-xs text-[#6B4605]">
+                      <td className="px-3 py-2">
+                        Total Learners · P-SCORE: {liveTotals.pScore.toFixed(2)}% · Skewness:{' '}
+                        {liveTotals.skewness.toFixed(2)}
+                      </td>
+                      <td className="px-2 py-2 text-center font-mono">
+                        {liveTotals.totalMale}
+                      </td>
+                      <td className="px-2 py-2 text-center font-mono">
+                        {liveTotals.totalFemale}
+                      </td>
+                      <td className="px-2 py-2 text-center font-mono font-bold text-[#661224]">
+                        {liveTotals.totalN}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono font-bold text-[#661224]">
+                        {liveTotals.pScore.toFixed(2)}%
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* Footer */}
-        <div className="px-4 sm:px-6 py-3.5 bg-[#FAF8F8] border-t border-stone-200 flex flex-wrap items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex-1 sm:flex-initial px-4 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors cursor-pointer"
-          >
-            <Save className="w-3.5 h-3.5" />
-            Save Section Row
-          </button>
+        <div className="px-4 sm:px-6 py-3.5 bg-[#FAF8F8] border-t border-stone-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-stone-500">
+            Sheet: <strong className="text-[#661224]">{subjectHeader}</strong> · {term}
+          </span>
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex-1 sm:flex-initial px-4 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              Save &amp; Reveal Section Row
+            </button>
+          </div>
         </div>
       </form>
     </div>

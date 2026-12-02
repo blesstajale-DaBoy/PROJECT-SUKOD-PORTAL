@@ -16,15 +16,29 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { Department, StudentRecord, UserAccount } from '../types/assessment';
+import {
+  Department,
+  JHS_GRADE_LEVELS,
+  SHS_GRADE_LEVELS,
+  SHS_STRAND_OPTIONS,
+  StudentRecord,
+  UserAccount,
+} from '../types/assessment';
 import { CloudSyncStatus } from '../services/cloudSyncService';
 import { ChangePasswordModal } from './ChangePasswordModal';
+
+export interface LoginSectionOption {
+  section: string;
+  gradeLevel: string;
+  department: Department;
+}
 
 interface GrenadeLoginScreenProps {
   schoolYear: string;
   accounts: UserAccount[];
   students: StudentRecord[];
   availableSubjects: string[];
+  availableSections: LoginSectionOption[];
   firebaseUser: User | null;
   cloudStatus: CloudSyncStatus;
   authLoading: boolean;
@@ -34,6 +48,7 @@ interface GrenadeLoginScreenProps {
   onEnterAsStaff: (accountId: string) => void;
   onEnterAsStudent: (student: StudentRecord) => void;
   onCreateAccountAndLogin: (account: UserAccount) => void;
+  onRegisterStudentAndLogin: (student: StudentRecord) => void;
   onUpdateAccountPassword: (
     accountId: string,
     payload: {
@@ -162,6 +177,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   accounts,
   students,
   availableSubjects,
+  availableSections,
   firebaseUser,
   cloudStatus,
   authLoading,
@@ -171,16 +187,20 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   onEnterAsStaff,
   onEnterAsStudent,
   onCreateAccountAndLogin,
+  onRegisterStudentAndLogin,
   onUpdateAccountPassword,
   onUpdateStudentPassword,
 }) => {
   const [phase, setPhase] = useState<GrenadePhase>('armed');
   const [pullPx, setPullPx] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
+  const [isTensionDragging, setIsTensionDragging] = useState(false);
+  const [isAutoPulling, setIsAutoPulling] = useState(false);
   const [muted, setMuted] = useState(false);
 
-  // Login Form Tabs: Sign In (Staff/Admin), Add Account, Student (LRN)
+  // Login Form Tabs: Sign In (Staff/Admin), Add Account, Student (LRN / Register)
   const [loginMode, setLoginMode] = useState<'signin' | 'add_account' | 'student'>('signin');
+  const [studentSubMode, setStudentSubMode] = useState<'login' | 'register'>('login');
 
   // Staff / Teacher / Super Admin Sign-In state
   const [staffEmail, setStaffEmail] = useState('');
@@ -210,6 +230,20 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   const [studentSubmitting, setStudentSubmitting] = useState(false);
   const [studentError, setStudentError] = useState<string | null>(null);
 
+  // Student Self-Registration state (under Section & Year Level)
+  const [regStuDept, setRegStuDept] = useState<Department>('JHS');
+  const [regStuGradeLevel, setRegStuGradeLevel] = useState<string>('Grade 7');
+  const [regStuStrand, setRegStuStrand] = useState<string>('HUMSS 1');
+  const [regStuSection, setRegStuSection] = useState<string>('');
+  const [regStuLrn, setRegStuLrn] = useState<string>('');
+  const [regStuFullName, setRegStuFullName] = useState<string>('');
+  const [regStuSex, setRegStuSex] = useState<'Male' | 'Female'>('Male');
+  const [regStuEmail, setRegStuEmail] = useState<string>('');
+  const [regStuPassword, setRegStuPassword] = useState<string>('');
+  const [regStuConfirmPassword, setRegStuConfirmPassword] = useState<string>('');
+  const [regStuSubmitting, setRegStuSubmitting] = useState<boolean>(false);
+  const [regStuError, setRegStuError] = useState<string | null>(null);
+
   // Change Password modal target from login screen
   const [changePwTarget, setChangePwTarget] = useState<
     | { kind: 'staff'; account: UserAccount }
@@ -219,6 +253,9 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
   const dragStartXRef = useRef<number>(0);
   const draggedDistanceRef = useRef<number>(0);
+  const tensionDragMovedRef = useRef<boolean>(false);
+  const tensionBarRef = useRef<HTMLDivElement | null>(null);
+  const autoPullFrameRef = useRef<number | null>(null);
   const detonationTimerRef = useRef<number | null>(null);
 
   const matchedGoogleAccount = useMemo(() => {
@@ -226,10 +263,23 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
     return findAccountByEmail(accounts, firebaseUser.email);
   }, [accounts, firebaseUser?.email]);
 
+  const sectionsForSelectedGrade = useMemo(() => {
+    const filtered = availableSections.filter(
+      (s) =>
+        s.department === regStuDept &&
+        s.gradeLevel.toLowerCase() === regStuGradeLevel.toLowerCase()
+    );
+    const unique = Array.from(new Set(filtered.map((s) => s.section))).sort();
+    return unique;
+  }, [availableSections, regStuDept, regStuGradeLevel]);
+
   useEffect(() => {
     return () => {
       if (detonationTimerRef.current) {
         window.clearTimeout(detonationTimerRef.current);
+      }
+      if (autoPullFrameRef.current) {
+        window.cancelAnimationFrame(autoPullFrameRef.current);
       }
     };
   }, []);
@@ -258,8 +308,14 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
   const triggerDetonation = () => {
     if (phase !== 'armed') return;
+    if (autoPullFrameRef.current) {
+      window.cancelAnimationFrame(autoPullFrameRef.current);
+      autoPullFrameRef.current = null;
+    }
+    setIsAutoPulling(false);
     setPullPx(PULL_THRESHOLD_PX + 18);
     setIsDragging(false);
+    setIsTensionDragging(false);
 
     playTacticalBlastAudio(muted);
     setPhase('detonating');
@@ -268,17 +324,55 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
     }, 880);
   };
 
+  // Smoothly animates Safety Pin Tension from current % up to 100%, then detonates
+  const animatePinPullAndDetonate = (startPxOverride?: number) => {
+    if (phase !== 'armed' || isAutoPulling) return;
+    if (autoPullFrameRef.current) {
+      window.cancelAnimationFrame(autoPullFrameRef.current);
+    }
+
+    const startPx = Math.max(0, Math.min(PULL_THRESHOLD_PX, startPxOverride ?? pullPx));
+    const remainingRatio = Math.max(0.25, 1 - startPx / PULL_THRESHOLD_PX);
+    const durationMs = Math.round(460 * remainingRatio);
+    const startTime = performance.now();
+    setIsAutoPulling(true);
+
+    const step = (now: number) => {
+      const elapsed = now - startTime;
+      const t = Math.min(1, elapsed / durationMs);
+      // Mechanical resistance curve: slow initial tension buildup, sharp final snap
+      const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      const nextPx = startPx + (PULL_THRESHOLD_PX - startPx) * eased;
+      setPullPx(nextPx);
+
+      if (t < 1) {
+        autoPullFrameRef.current = window.requestAnimationFrame(step);
+      } else {
+        autoPullFrameRef.current = null;
+        triggerDetonation();
+      }
+    };
+
+    autoPullFrameRef.current = window.requestAnimationFrame(step);
+  };
+
   const handleRearm = () => {
     if (detonationTimerRef.current) {
       window.clearTimeout(detonationTimerRef.current);
     }
+    if (autoPullFrameRef.current) {
+      window.cancelAnimationFrame(autoPullFrameRef.current);
+      autoPullFrameRef.current = null;
+    }
     setPullPx(0);
     setIsDragging(false);
+    setIsTensionDragging(false);
+    setIsAutoPulling(false);
     setPhase('armed');
   };
 
   const handlePinPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (phase !== 'armed') return;
+    if (phase !== 'armed' || isAutoPulling) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStartXRef.current = e.clientX;
     draggedDistanceRef.current = 0;
@@ -301,20 +395,62 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
     if (!isDragging || phase !== 'armed') return;
     setIsDragging(false);
 
-    // Quick click/tap on the gold safety pin ring also pulls the pin smoothly
+    // Quick click/tap on the gold safety pin ring animates Safety Pin Tension smoothly to 100%
     if (draggedDistanceRef.current < 14) {
-      triggerDetonation();
+      animatePinPullAndDetonate(pullPx);
     } else if (pullPx >= PULL_THRESHOLD_PX * 0.82) {
+      animatePinPullAndDetonate(pullPx);
+    } else {
+      setPullPx(0);
+    }
+  };
+
+  // Interactive Safety Pin Tension Slider Bar handlers
+  const updateTensionFromClientX = (clientX: number): number => {
+    const rect = tensionBarRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return 0;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const nextPx = ratio * PULL_THRESHOLD_PX;
+    setPullPx(nextPx);
+    return nextPx;
+  };
+
+  const handleTensionBarPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (phase !== 'armed' || isAutoPulling) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    tensionDragMovedRef.current = false;
+    setIsTensionDragging(true);
+    const nextPx = updateTensionFromClientX(e.clientX);
+    if (nextPx >= PULL_THRESHOLD_PX) {
       triggerDetonation();
+    }
+  };
+
+  const handleTensionBarPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isTensionDragging || phase !== 'armed') return;
+    tensionDragMovedRef.current = true;
+    const nextPx = updateTensionFromClientX(e.clientX);
+    if (nextPx >= PULL_THRESHOLD_PX) {
+      triggerDetonation();
+    }
+  };
+
+  const handleTensionBarPointerUp = () => {
+    if (!isTensionDragging || phase !== 'armed') return;
+    setIsTensionDragging(false);
+    // Tap or pull past 70% activates full 0->100% tension animation & detonation
+    if (!tensionDragMovedRef.current || pullPx >= PULL_THRESHOLD_PX * 0.7) {
+      animatePinPullAndDetonate(pullPx);
     } else {
       setPullPx(0);
     }
   };
 
   const pullProgress = Math.min(1, pullPx / PULL_THRESHOLD_PX);
+  const tensionPercent = Math.round(pullProgress * 100);
   const tensionShake =
-    isDragging && pullProgress > 0.15
-      ? (Math.sin(pullPx * 0.7) * 2.5 * pullProgress)
+    (isDragging || isTensionDragging || isAutoPulling) && pullProgress > 0.1
+      ? Math.sin(pullPx * 0.75) * 3 * pullProgress
       : 0;
 
   const handleStaffEmailSignIn = async (e: React.FormEvent) => {
@@ -532,6 +668,96 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
     }
   };
 
+  const handleStudentRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRegStuError(null);
+
+    const cleanLrn = regStuLrn.replace(/\D/g, '');
+    const cleanName = regStuFullName.trim();
+    const cleanSection = regStuSection.trim().toUpperCase();
+    const cleanEmail = regStuEmail.trim().toLowerCase();
+
+    if (cleanLrn.length < 6 || cleanLrn.length > 24) {
+      setRegStuError('Please enter a valid 12-digit DepEd LRN (minimum 6 digits).');
+      return;
+    }
+    if (students.some((s) => s.lrn === cleanLrn)) {
+      setRegStuError(
+        'A student account with this LRN is already registered. Switch to "Student Sign In" to access your account.'
+      );
+      return;
+    }
+    if (!cleanName) {
+      setRegStuError('Please enter your full name (e.g., Dela Cruz, Juan M.).');
+      return;
+    }
+    if (!cleanSection) {
+      setRegStuError('Please enter or select your Section under Section & Year Level.');
+      return;
+    }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setRegStuError('Please enter a valid email address or leave it blank.');
+      return;
+    }
+    if (regStuPassword.trim().length < 6) {
+      setRegStuError('Password must be at least 6 characters long.');
+      return;
+    }
+    if (regStuPassword !== regStuConfirmPassword) {
+      setRegStuError('Password and confirm password do not match.');
+      return;
+    }
+
+    setRegStuSubmitting(true);
+    try {
+      const res = await fetch('/api/auth/hash-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: regStuPassword }),
+      });
+      const data = (await res.json()) as {
+        passwordHash?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.passwordHash) {
+        setRegStuError(data.error || 'Could not secure password. Please try again.');
+        return;
+      }
+
+      // Match adviser automatically by section or department
+      const matchedAdviser =
+        accounts.find(
+          (a) =>
+            a.role === 'teacher' &&
+            (a.adviserSection || '').trim().toUpperCase() === cleanSection
+        ) ||
+        accounts.find((a) => a.role === 'teacher' && a.department === regStuDept) ||
+        accounts.find((a) => a.role === 'teacher') ||
+        accounts[0];
+
+      const newStudent: StudentRecord = {
+        id: `stu-${Date.now()}`,
+        lrn: cleanLrn,
+        fullName: cleanName.slice(0, 140),
+        sex: regStuSex,
+        department: regStuDept,
+        gradeLevel: regStuGradeLevel,
+        strand: regStuDept === 'SHS' ? regStuStrand : undefined,
+        section: cleanSection.slice(0, 80),
+        adviserId: matchedAdviser?.id || 'admin-principal',
+        email: cleanEmail || undefined,
+        password: data.passwordHash,
+        registeredAt: new Date().toISOString(),
+      };
+
+      onRegisterStudentAndLogin(newStudent);
+    } catch {
+      setRegStuError('Unable to complete student registration right now. Please try again.');
+    } finally {
+      setRegStuSubmitting(false);
+    }
+  };
+
   return (
     <div className="min-h-screen w-full relative overflow-hidden bg-[#14070B] text-stone-100 flex flex-col justify-between selection:bg-[#C99422]/30">
       {/* Subtle architectural radial lighting backdrop */}
@@ -616,15 +842,16 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
           {phase !== 'revealed' ? (
             <motion.section
               key="grenade-stage"
-              initial={{ opacity: 0, scale: 0.96 }}
+              initial={{ opacity: 0, scale: 0.96, x: 0, y: 0 }}
               animate={
                 phase === 'detonating'
                   ? {
                       x: [0, -10, 12, -8, 6, -3, 0],
                       y: [0, 7, -9, 6, -4, 0],
+                      scale: 1,
                       opacity: 1,
                     }
-                  : { opacity: 1, scale: 1 }
+                  : { x: 0, y: 0, opacity: 1, scale: 1 }
               }
               exit={{ opacity: 0, scale: 1.06 }}
               transition={{
@@ -721,15 +948,20 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
               {/* Interactive Grenade Assembly */}
               <div className="relative flex items-center justify-center py-4 select-none">
                 <motion.div
+                  initial={{ x: 0, rotate: 0, scale: 1, opacity: 1 }}
                   animate={
                     phase === 'detonating'
                       ? {
+                          x: 0,
+                          rotate: 0,
                           scale: [1, 1.14, 1.35, 0],
                           opacity: [1, 1, 0.9, 0],
                         }
                       : {
                           x: tensionShake,
                           rotate: tensionShake * 0.65,
+                          scale: 1,
+                          opacity: 1,
                         }
                   }
                   transition={
@@ -784,6 +1016,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
                     {/* Safety Lever / Spoon (springs away left on detonation) */}
                     <motion.g
+                      initial={{ x: 0, y: 0, rotate: 0, opacity: 1 }}
                       animate={
                         phase === 'detonating'
                           ? { x: -75, y: -40, rotate: -58, opacity: 0 }
@@ -965,16 +1198,17 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        triggerDetonation();
+                        animatePinPullAndDetonate(pullPx);
                       }
                     }}
+                    initial={{ x: 0, y: 0, rotate: 0, opacity: 1 }}
                     animate={
                       phase === 'detonating'
                         ? { x: 185, y: -38, rotate: 95, opacity: 0 }
                         : { x: pullPx, y: 0, rotate: pullProgress * 16, opacity: 1 }
                     }
                     transition={
-                      isDragging
+                      isDragging || isTensionDragging || isAutoPulling
                         ? { duration: 0 }
                         : { type: 'spring', stiffness: 320, damping: 24 }
                     }
@@ -992,29 +1226,141 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                 </motion.div>
               </div>
 
-              {/* Pin Pull Tension Meter & Accessible Action Button */}
+              {/* Active Interactive Safety Pin Tension Meter & Accessible Action Button */}
               <div className="w-full max-w-xs space-y-3.5 mt-1">
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px] font-mono text-stone-400">
-                    <span>Safety Pin Tension</span>
-                    <span className="text-[#E8B84B] font-semibold">
-                      {Math.round(pullProgress * 100)}%
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-mono">
+                    <span className="flex items-center gap-1.5 text-stone-300">
+                      <motion.span
+                        initial={{ opacity: 0.55, scale: 1 }}
+                        animate={{
+                          opacity: tensionPercent >= 75 ? [0.85, 1, 0.85] : [0.45, 1, 0.45],
+                          scale: tensionPercent >= 75 ? [1, 1.3, 1] : [1, 1.15, 1],
+                        }}
+                        transition={{
+                          duration: tensionPercent >= 75 ? 0.35 : 1.5,
+                          repeat: Infinity,
+                          ease: 'easeInOut',
+                        }}
+                        className={`inline-block w-2 h-2 rounded-full ${
+                          tensionPercent >= 80
+                            ? 'bg-[#FF6B4A] shadow-[0_0_8px_#FF6B4A]'
+                            : tensionPercent > 0
+                            ? 'bg-[#F6C84C] shadow-[0_0_8px_#F6C84C]'
+                            : 'bg-[#C99422]'
+                        }`}
+                      />
+                      <span>Safety Pin Tension</span>
                     </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] uppercase tracking-wider text-stone-400">
+                        {phase === 'detonating'
+                          ? 'DETONATING'
+                          : tensionPercent >= 80
+                          ? 'RELEASE!'
+                          : tensionPercent > 0
+                          ? 'PULLING...'
+                          : 'SLIDE OR TAP'}
+                      </span>
+                      <motion.span
+                        initial={{ scale: 1, opacity: 1 }}
+                        animate={{
+                          scale: tensionPercent > 0 ? 1 + pullProgress * 0.16 : 1,
+                          opacity: 1,
+                        }}
+                        transition={{ duration: 0.08 }}
+                        className={`font-bold tabular-nums ${
+                          tensionPercent >= 80
+                            ? 'text-[#FF8566]'
+                            : 'text-[#F6C84C]'
+                        }`}
+                      >
+                        {tensionPercent}%
+                      </motion.span>
+                    </div>
                   </div>
-                  <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+
+                  {/* Interactive Draggable / Tappable Tension Track */}
+                  <div
+                    ref={tensionBarRef}
+                    role="slider"
+                    tabIndex={0}
+                    aria-label="Safety Pin Tension slider"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={tensionPercent}
+                    onPointerDown={handleTensionBarPointerDown}
+                    onPointerMove={handleTensionBarPointerMove}
+                    onPointerUp={handleTensionBarPointerUp}
+                    onPointerCancel={handleTensionBarPointerUp}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        animatePinPullAndDetonate(pullPx);
+                      } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        const next = Math.min(PULL_THRESHOLD_PX, pullPx + PULL_THRESHOLD_PX * 0.2);
+                        setPullPx(next);
+                        if (next >= PULL_THRESHOLD_PX) triggerDetonation();
+                      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setPullPx((prev) => Math.max(0, prev - PULL_THRESHOLD_PX * 0.2));
+                      }
+                    }}
+                    className="relative h-4 w-full rounded-full bg-white/10 border border-[#E8B84B]/30 overflow-hidden cursor-ew-resize touch-none select-none shadow-inner focus:outline-none focus:ring-2 focus:ring-[#F6C84C]/60"
+                  >
+                    {/* Subtle armed idle shimmer sweep */}
+                    {tensionPercent === 0 && phase === 'armed' && (
+                      <motion.div
+                        aria-hidden="true"
+                        initial={{ x: '-100%', opacity: 0.45 }}
+                        animate={{ x: '220%', opacity: 0.45 }}
+                        transition={{
+                          duration: 2.1,
+                          repeat: Infinity,
+                          ease: 'easeInOut',
+                          repeatDelay: 0.5,
+                        }}
+                        className="absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-[#F6C84C]/45 to-transparent pointer-events-none"
+                      />
+                    )}
+
+                    {/* Active Tension Fill Bar */}
                     <div
-                      className="h-full bg-gradient-to-r from-[#C99422] via-[#F6C84C] to-[#FF6B4A] transition-all duration-75"
-                      style={{ width: `${Math.round(pullProgress * 100)}%` }}
+                      className="relative h-full rounded-full bg-gradient-to-r from-[#C99422] via-[#F6C84C] to-[#FF6B4A] shadow-[0_0_16px_rgba(246,200,76,0.75)]"
+                      style={{
+                        width: `${Math.max(tensionPercent, 0)}%`,
+                        transition:
+                          isDragging || isTensionDragging || isAutoPulling
+                            ? 'none'
+                            : 'width 180ms ease-out',
+                      }}
+                    />
+
+                    {/* Active Glowing Tension Knob */}
+                    <div
+                      aria-hidden="true"
+                      className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-[#FFF7D6] border-2 border-[#C99422] shadow-[0_0_12px_rgba(246,200,76,0.95)] pointer-events-none"
+                      style={{
+                        left: `${Math.max(4, Math.min(96, tensionPercent))}%`,
+                        transition:
+                          isDragging || isTensionDragging || isAutoPulling
+                            ? 'none'
+                            : 'left 180ms ease-out',
+                      }}
                     />
                   </div>
                 </div>
 
                 <button
                   type="button"
-                  onClick={triggerDetonation}
-                  className="w-full py-2.5 px-5 rounded-md bg-gradient-to-r from-[#C99422] to-[#DFA72C] hover:from-[#D7A22D] hover:to-[#EAB844] text-[#1A080D] font-bold text-xs tracking-wide shadow-lg shadow-black/30 transition-all cursor-pointer"
+                  disabled={isAutoPulling || phase === 'detonating'}
+                  onClick={() => animatePinPullAndDetonate(pullPx)}
+                  className="w-full py-2.5 px-5 rounded-md bg-gradient-to-r from-[#C99422] to-[#DFA72C] hover:from-[#D7A22D] hover:to-[#EAB844] disabled:opacity-75 text-[#1A080D] font-bold text-xs tracking-wide shadow-lg shadow-black/30 transition-all cursor-pointer"
                 >
-                  Pull Safety Pin &amp; Reveal Login
+                  {isAutoPulling || phase === 'detonating'
+                    ? `Pulling Safety Pin (${tensionPercent}%)...`
+                    : 'Pull Safety Pin & Reveal Login'}
                 </button>
               </div>
             </motion.section>
@@ -1509,95 +1855,378 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                 </form>
               )}
 
-              {/* ==================== TAB 3: STUDENT LRN LOGIN ==================== */}
+              {/* ==================== TAB 3: STUDENT LRN LOGIN & REGISTER STUDENT ==================== */}
               {loginMode === 'student' && (
-                <form onSubmit={handleStudentSubmit} className="p-5 sm:p-6 space-y-4">
-                  {studentError && (
-                    <div className="flex items-start gap-2 px-3 py-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
-                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span>{studentError}</span>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                    <div>
-                      <label className="block text-xs font-semibold text-stone-700 mb-1">
-                        12-Digit LRN
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={lrnInput}
-                        onChange={(e) => {
-                          setLrnInput(e.target.value);
-                          setStudentError(null);
-                        }}
-                        placeholder="e.g. 132601202601"
-                        className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                      />
-                    </div>
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <label className="block text-xs font-semibold text-stone-700">
-                          Password
-                        </label>
-                        <button
-                          type="button"
-                          onClick={handleOpenStudentChangePassword}
-                          className="text-[11px] font-semibold text-[#661224] hover:underline cursor-pointer"
-                        >
-                          Change Password
-                        </button>
-                      </div>
-                      <input
-                        type="password"
-                        required
-                        value={passwordInput}
-                        onChange={(e) => {
-                          setPasswordInput(e.target.value);
-                          setStudentError(null);
-                        }}
-                        placeholder="Adviser-issued password"
-                        className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                      />
-                    </div>
+                <div className="p-5 sm:p-6 space-y-4 max-h-[68vh] overflow-y-auto">
+                  {/* Student Sub-Menu Toggle: Student Sign In vs Register Student */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#FAF8F8] border border-stone-200 rounded-md">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStudentSubMode('login');
+                        setRegStuError(null);
+                      }}
+                      className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-semibold rounded transition-colors cursor-pointer ${
+                        studentSubMode === 'login'
+                          ? 'bg-[#661224] text-white'
+                          : 'text-stone-600 hover:text-stone-900'
+                      }`}
+                    >
+                      <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                      <span>Student Sign In</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStudentSubMode('register');
+                        setStudentError(null);
+                      }}
+                      className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-semibold rounded transition-colors cursor-pointer ${
+                        studentSubMode === 'register'
+                          ? 'bg-[#661224] text-white'
+                          : 'text-stone-600 hover:text-stone-900'
+                      }`}
+                    >
+                      <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                      <span>Register Student</span>
+                    </button>
                   </div>
 
-                  {students.length > 0 && (
-                    <div className="bg-[#FAF8F8] border border-stone-200 rounded-md p-2.5 space-y-1.5">
-                      <p className="text-[11px] font-semibold text-stone-500">
-                        Quick-fill registered learner:
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {students.slice(0, 3).map((st) => (
-                          <button
-                            key={st.id}
-                            type="button"
-                            onClick={() => {
-                              setLrnInput(st.lrn);
-                              setPasswordInput(
-                                st.password.startsWith('scrypt$') ? '' : st.password
-                              );
+                  {studentSubMode === 'login' ? (
+                    <form onSubmit={handleStudentSubmit} className="space-y-4">
+                      {studentError && (
+                        <div className="flex items-start gap-2 px-3 py-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>{studentError}</span>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            12-Digit LRN
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={lrnInput}
+                            onChange={(e) => {
+                              setLrnInput(e.target.value);
                               setStudentError(null);
                             }}
-                            className="px-2 py-1 text-[11px] font-mono font-medium text-[#661224] bg-white border border-[#661224]/25 rounded hover:bg-[#FDF5F7] cursor-pointer"
-                          >
-                            {st.fullName.split(',')[0]} ({st.lrn})
-                          </button>
-                        ))}
+                            placeholder="e.g. 132601202601"
+                            className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-xs font-semibold text-stone-700">
+                              Password
+                            </label>
+                            <button
+                              type="button"
+                              onClick={handleOpenStudentChangePassword}
+                              className="text-[11px] font-semibold text-[#661224] hover:underline cursor-pointer"
+                            >
+                              Change Password
+                            </button>
+                          </div>
+                          <input
+                            type="password"
+                            required
+                            value={passwordInput}
+                            onChange={(e) => {
+                              setPasswordInput(e.target.value);
+                              setStudentError(null);
+                            }}
+                            placeholder="Student password"
+                            className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                          />
+                        </div>
                       </div>
-                    </div>
-                  )}
 
-                  <button
-                    type="submit"
-                    disabled={studentSubmitting}
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors cursor-pointer"
-                  >
-                    <KeyRound className="w-4 h-4" />
-                    {studentSubmitting ? 'Signing In...' : 'Sign In with LRN'}
-                  </button>
-                </form>
+                      {students.length > 0 && (
+                        <div className="bg-[#FAF8F8] border border-stone-200 rounded-md p-2.5 space-y-1.5">
+                          <p className="text-[11px] font-semibold text-stone-500">
+                            Quick-fill registered learner:
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {students.slice(0, 3).map((st) => (
+                              <button
+                                key={st.id}
+                                type="button"
+                                onClick={() => {
+                                  setLrnInput(st.lrn);
+                                  setPasswordInput(
+                                    st.password.startsWith('scrypt$') ? '' : st.password
+                                  );
+                                  setStudentError(null);
+                                }}
+                                className="px-2 py-1 text-[11px] font-mono font-medium text-[#661224] bg-white border border-[#661224]/25 rounded hover:bg-[#FDF5F7] cursor-pointer"
+                              >
+                                {st.fullName.split(',')[0]} ({st.lrn})
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={studentSubmitting}
+                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        <KeyRound className="w-4 h-4" />
+                        {studentSubmitting ? 'Signing In...' : 'Sign In with LRN'}
+                      </button>
+
+                      <p className="text-center text-[11px] text-stone-500">
+                        New learner at Barobo NHS?{' '}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStudentSubMode('register');
+                            setStudentError(null);
+                          }}
+                          className="font-semibold text-[#661224] hover:underline cursor-pointer"
+                        >
+                          Register Student under Section &amp; Year Level
+                        </button>
+                      </p>
+                    </form>
+                  ) : (
+                    /* ==================== REGISTER STUDENT UNDER SECTION & YEAR LEVEL ==================== */
+                    <form onSubmit={handleStudentRegisterSubmit} className="space-y-3.5">
+                      {regStuError && (
+                        <div className="flex items-start gap-2 px-3 py-2.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>{regStuError}</span>
+                        </div>
+                      )}
+
+                      {/* Section & Year Level Placement Box */}
+                      <div className="bg-[#FDF5F7] border border-[#661224]/20 rounded-lg p-3 space-y-2.5">
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-[#661224]">
+                          Section &amp; Year Level
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-stone-700 mb-1">
+                              Department
+                            </label>
+                            <select
+                              value={regStuDept}
+                              onChange={(e) => {
+                                const next = e.target.value as Department;
+                                setRegStuDept(next);
+                                setRegStuGradeLevel(next === 'SHS' ? 'Grade 11' : 'Grade 7');
+                                setRegStuSection('');
+                              }}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                            >
+                              <option value="JHS">Junior High School (JHS)</option>
+                              <option value="SHS">Senior High School (SHS)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-stone-700 mb-1">
+                              Year / Grade Level
+                            </label>
+                            <select
+                              value={regStuGradeLevel}
+                              onChange={(e) => {
+                                setRegStuGradeLevel(e.target.value);
+                                setRegStuSection('');
+                              }}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                            >
+                              {(regStuDept === 'SHS'
+                                ? SHS_GRADE_LEVELS
+                                : JHS_GRADE_LEVELS
+                              ).map((gl) => (
+                                <option key={gl} value={gl}>
+                                  {gl}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div
+                          className={`grid grid-cols-1 ${
+                            regStuDept === 'SHS' ? 'sm:grid-cols-2' : ''
+                          } gap-2.5`}
+                        >
+                          {regStuDept === 'SHS' && (
+                            <div>
+                              <label className="block text-[11px] font-semibold text-stone-700 mb-1">
+                                SHS Strand
+                              </label>
+                              <select
+                                value={regStuStrand}
+                                onChange={(e) => setRegStuStrand(e.target.value)}
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                              >
+                                {SHS_STRAND_OPTIONS.map((st) => (
+                                  <option key={st} value={st}>
+                                    {st}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
+                          <div>
+                            <label className="block text-[11px] font-semibold text-stone-700 mb-1">
+                              Section
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              maxLength={80}
+                              value={regStuSection}
+                              onChange={(e) => setRegStuSection(e.target.value)}
+                              placeholder={
+                                regStuDept === 'SHS'
+                                  ? 'e.g. 11 HUMSS-A'
+                                  : 'e.g. 7 CAPUYAN'
+                              }
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-md text-stone-900 uppercase focus:outline-none focus:border-[#661224]"
+                            />
+                          </div>
+                        </div>
+
+                        {sectionsForSelectedGrade.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            <span className="text-[10px] font-medium text-stone-500 mr-1">
+                              Sections in {regStuGradeLevel}:
+                            </span>
+                            {sectionsForSelectedGrade.slice(0, 6).map((sec) => (
+                              <button
+                                key={sec}
+                                type="button"
+                                onClick={() => setRegStuSection(sec)}
+                                className={`px-2 py-0.5 text-[10px] font-semibold rounded border transition-colors cursor-pointer ${
+                                  regStuSection.trim().toUpperCase() === sec.toUpperCase()
+                                    ? 'bg-[#661224] text-white border-[#661224]'
+                                    : 'bg-white text-[#661224] border-[#661224]/25 hover:bg-[#F8E8EC]'
+                                }`}
+                              >
+                                {sec}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Learner Identity Fields */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            12-Digit LRN
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            maxLength={24}
+                            value={regStuLrn}
+                            onChange={(e) => setRegStuLrn(e.target.value)}
+                            placeholder="e.g. 132601202699"
+                            className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            Sex
+                          </label>
+                          <select
+                            value={regStuSex}
+                            onChange={(e) =>
+                              setRegStuSex(e.target.value as 'Male' | 'Female')
+                            }
+                            className="w-full px-3 py-2 text-xs bg-[#FAF8F8] border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                          >
+                            <option value="Male">Male</option>
+                            <option value="Female">Female</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            Full Name (Last, First M.)
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            maxLength={140}
+                            value={regStuFullName}
+                            onChange={(e) => setRegStuFullName(e.target.value)}
+                            placeholder="e.g. Dela Cruz, Juan M."
+                            className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            Email Address (Optional)
+                          </label>
+                          <input
+                            type="email"
+                            maxLength={200}
+                            value={regStuEmail}
+                            onChange={(e) => setRegStuEmail(e.target.value)}
+                            placeholder="student@email.com"
+                            className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Password Fields */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            Password
+                          </label>
+                          <input
+                            type="password"
+                            required
+                            minLength={6}
+                            value={regStuPassword}
+                            onChange={(e) => setRegStuPassword(e.target.value)}
+                            placeholder="Min. 6 characters"
+                            className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            Confirm Password
+                          </label>
+                          <input
+                            type="password"
+                            required
+                            minLength={6}
+                            value={regStuConfirmPassword}
+                            onChange={(e) => setRegStuConfirmPassword(e.target.value)}
+                            placeholder="Re-enter password"
+                            className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                          />
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={regStuSubmitting}
+                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        <UserPlus className="w-4 h-4" />
+                        {regStuSubmitting
+                          ? 'Registering Student Account...'
+                          : 'Register Student Account & Sign In'}
+                      </button>
+                    </form>
+                  )}
+                </div>
               )}
             </motion.section>
           )}
