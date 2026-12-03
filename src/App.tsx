@@ -66,7 +66,10 @@ import {
 } from './components/SuperAdminSystemView';
 import { StudentExamPortalView } from './components/StudentExamPortalView';
 import { TeacherStudentScoresView } from './components/TeacherStudentScoresView';
-import { TeacherDepartmentSetupView } from './components/TeacherDepartmentSetupView';
+import {
+  SaveTeacherProfilePayload,
+  TeacherDepartmentSetupView,
+} from './components/TeacherDepartmentSetupView';
 import {
   GrenadeLoginScreen,
   TeacherInitialAssignment,
@@ -823,85 +826,93 @@ export default function App() {
     setNotice('Section assessment record removed.');
   };
 
-  const handleTeacherSaveSubjectAndSection = (payload: {
-    department: Department;
-    shsCategory?: SHSSubjectCategory;
-    gradeLevel: string;
-    term: TermOption;
-    schoolYear: string;
-    subject: string;
-    section: string;
-  }) => {
-    const gradeNum =
-      payload.gradeLevel.replace(/\D/g, '') || (payload.department === 'SHS' ? '11' : '7');
-    const cleanSubjectRaw = payload.subject.trim().toUpperCase();
-    const subjectHeader = new RegExp(`\\b${gradeNum}\\b`).test(cleanSubjectRaw)
-      ? cleanSubjectRaw
-      : `${cleanSubjectRaw} - ${gradeNum}`;
-    const cleanSection = payload.section.trim().toUpperCase();
+  const handleSaveTeacherProfile = (payload: SaveTeacherProfilePayload) => {
+    const cleanFullName = payload.fullName.trim() || activeAccount.name;
+    const cleanEmail = payload.email.trim().toLowerCase();
     const cleanSy = payload.schoolYear.trim() || schoolYear;
+    const updatedProfile = {
+      ...payload.profile,
+      name: cleanFullName,
+    };
 
     if (cleanSy !== schoolYear) {
       setSchoolYear(cleanSy);
       runCloudSync((user) => syncSchoolYearToCloud(cleanSy, user));
     }
 
-    // Update ONLY this teacher's own account (never revealed to other teacher accounts)
-    const nextAssigned = activeAccount.assignedSubjects.includes(subjectHeader)
-      ? activeAccount.assignedSubjects
-      : [...activeAccount.assignedSubjects, subjectHeader];
+    const nextAssigned = [...activeAccount.assignedSubjects];
+    const nextSubjectMeta = { ...(activeAccount.subjectMeta || {}) };
+
+    for (const item of payload.newAssignments) {
+      if (!nextAssigned.includes(item.subjectHeader)) {
+        nextAssigned.push(item.subjectHeader);
+      }
+      nextSubjectMeta[item.subjectHeader] = {
+        department: item.department,
+        gradeLevel: item.gradeLevel,
+        shsCategory: item.department === 'SHS' ? item.shsCategory : undefined,
+        schoolYear: item.schoolYear || cleanSy,
+      };
+    }
 
     const updatedAccount: UserAccount = {
       ...activeAccount,
+      name: cleanFullName,
+      email: cleanEmail || activeAccount.email,
       department: payload.department,
+      title:
+        payload.profile.position ||
+        (payload.department === 'SHS'
+          ? 'Senior High School Subject Teacher'
+          : 'Junior High School Subject Teacher'),
+      adviserGradeLevel: payload.adviserGradeLevel || undefined,
+      adviserSection: payload.adviserSection || undefined,
+      profile: updatedProfile,
       assignedSubjects: nextAssigned,
-      subjectMeta: {
-        ...(activeAccount.subjectMeta || {}),
-        [subjectHeader]: {
-          department: payload.department,
-          gradeLevel: payload.gradeLevel,
-          shsCategory: payload.department === 'SHS' ? payload.shsCategory : undefined,
-          schoolYear: cleanSy,
-        },
-      },
+      subjectMeta: nextSubjectMeta,
     };
 
     setAccounts((prev) =>
       prev.map((a) => (a.id === updatedAccount.id ? updatedAccount : a))
     );
-    runCloudSync((user) => syncAccountToCloud(updatedAccount, user));
 
-    // Create a private teacher-owned section row so it reflects automatically in Profile of Subject Teachers
-    const existingRow = latestWorkspaceRef.current.assessments.find(
-      (r) =>
-        r.teacherId === activeAccount.id &&
-        r.subjectHeader === subjectHeader &&
-        r.section.toUpperCase() === cleanSection &&
-        r.term === payload.term
-    );
+    const existingAssessments = latestWorkspaceRef.current.assessments;
+    const updatedExistingRows: SectionAssessment[] = [];
+    const refreshedAssessments = existingAssessments.map((row) => {
+      if (row.teacherId !== activeAccount.id) return row;
+      const nextRow: SectionAssessment = {
+        ...row,
+        teacherProfile: { ...updatedProfile },
+        updatedAt: new Date().toISOString(),
+      };
+      updatedExistingRows.push(nextRow);
+      return nextRow;
+    });
 
-    if (!existingRow) {
-      const newRecord: SectionAssessment = {
-        id: sanitizeFirestoreId(`sec-${Date.now()}`, 'sec'),
-        subject: cleanSubjectRaw,
-        department: payload.department,
-        gradeLevel: payload.gradeLevel,
-        shsCategory: payload.department === 'SHS' ? payload.shsCategory : undefined,
-        subjectHeader,
-        term: payload.term,
-        schoolYear: cleanSy,
-        section: cleanSection,
+    const newlyCreatedRows: SectionAssessment[] = [];
+    const baseTs = Date.now();
+    payload.newAssignments.forEach((item, idx) => {
+      const alreadyExists = [...refreshedAssessments, ...newlyCreatedRows].some(
+        (r) =>
+          r.teacherId === activeAccount.id &&
+          r.subjectHeader === item.subjectHeader &&
+          r.section.toUpperCase() === item.section.toUpperCase() &&
+          r.term === item.term
+      );
+      if (alreadyExists) return;
+
+      newlyCreatedRows.push({
+        id: sanitizeFirestoreId(`sec-${baseTs}-${idx}`, 'sec'),
+        subject: item.subject,
+        department: item.department,
+        gradeLevel: item.gradeLevel,
+        shsCategory: item.department === 'SHS' ? item.shsCategory : undefined,
+        subjectHeader: item.subjectHeader,
+        term: item.term,
+        schoolYear: item.schoolYear || cleanSy,
+        section: item.section,
         teacherId: activeAccount.id,
-        teacherProfile: {
-          name: activeAccount.profile?.name || activeAccount.name,
-          age: activeAccount.profile?.age || '',
-          sex: activeAccount.profile?.sex || '',
-          civilStatus: activeAccount.profile?.civilStatus || 'Single',
-          educationalAttainment: activeAccount.profile?.educationalAttainment || '',
-          position: activeAccount.profile?.position || '',
-          ipcrfSchoolYear: activeAccount.profile?.ipcrfSchoolYear || 'SY 2025-2026',
-          ipcrfRating: activeAccount.profile?.ipcrfRating || 'Very Satisfactory',
-        },
+        teacherProfile: { ...updatedProfile },
         examStatus: 'pending',
         totalItems: 50,
         actualTakers: 0,
@@ -919,21 +930,40 @@ export default function App() {
           notProficient: { male: 0, female: 0 },
         },
         updatedAt: new Date().toISOString(),
-      };
-      setAssessments((prev) => [...prev, newRecord]);
-      runCloudSync((user) => syncAssessmentToCloud(newRecord, user));
+      });
+    });
+
+    if (updatedExistingRows.length > 0 || newlyCreatedRows.length > 0) {
+      setAssessments([...refreshedAssessments, ...newlyCreatedRows]);
     }
+
+    runCloudSync(async (user) => {
+      await syncAccountToCloud(updatedAccount, user);
+      for (const row of updatedExistingRows) {
+        await syncAssessmentToCloud(row, user);
+      }
+      for (const row of newlyCreatedRows) {
+        await syncAssessmentToCloud(row, user);
+      }
+    });
 
     setSelectedTerm(payload.term);
     setSheetTermFilter(payload.term);
-    setSelectedSubjectHeader(subjectHeader);
-    setNotice(
-      `Saved ${formatSubjectDisplayTitle(
-        subjectHeader,
-        payload.department,
-        payload.shsCategory
-      )} · Section ${cleanSection} (${payload.term}, ${cleanSy}) privately to your Teacher account.`
-    );
+    if (payload.newAssignments.length > 0) {
+      const latestItem = payload.newAssignments[payload.newAssignments.length - 1];
+      setSelectedSubjectHeader(latestItem.subjectHeader);
+      setNotice(
+        `Saved Teacher Profile for ${cleanFullName} and added ${
+          newlyCreatedRows.length || payload.newAssignments.length
+        } section assignment${
+          (newlyCreatedRows.length || payload.newAssignments.length) === 1 ? '' : 's'
+        } to your Profile of Subject Teachers table.`
+      );
+    } else {
+      setNotice(
+        `Saved Teacher Profile for ${cleanFullName} and updated all your Profile of Subject Teachers rows.`
+      );
+    }
   };
 
   const handleRenameAssignedSubject = (
@@ -1574,7 +1604,7 @@ export default function App() {
       return `Super Admin / Subject Sheets / ${selectedSubjectHeader}`;
     }
     if (activeTab === 'department_setup')
-      return 'Teacher Account / Department, Subject & Section Setup';
+      return 'Teacher Account / Teacher Profile';
     if (activeTab === 'results') return `Teacher Account / ${selectedSubjectHeader}`;
     if (activeTab === 'student_scores')
       return `Teacher Account / Student Exam Scores / ${selectedSubjectHeader}`;
@@ -1775,8 +1805,8 @@ export default function App() {
                       : 'text-stone-700 hover:bg-stone-100'
                   }`}
                 >
-                  <Building2 className="w-4 h-4 shrink-0" />
-                  <span className="whitespace-nowrap">Department</span>
+                  <UserCheck className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">Teacher Profile</span>
                 </button>
                 <button
                   type="button"
@@ -2211,17 +2241,6 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setEditModalState({ open: true, record: null, isNew: true });
-                  setMobileMenuOpen(false);
-                }}
-                className="sm:hidden w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-stone-700 hover:bg-white hover:text-[#661224] rounded-md transition-colors cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5 shrink-0" />
-                <span className="whitespace-nowrap">Add Section Assessment Row</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
                   setUploadModalOpen(true);
                   setMobileMenuOpen(false);
                 }}
@@ -2320,17 +2339,6 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() =>
-                    setEditModalState({ open: true, record: null, isNew: true })
-                  }
-                  className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5 shrink-0" />
-                  Add Section Assessment Row
-                </button>
-
-                <button
-                  type="button"
                   onClick={() => {
                     setQuestionnaireSubTab('upload');
                     setActiveTab('tos_questionnaire');
@@ -2410,14 +2418,14 @@ export default function App() {
             />
           )}
 
-          {/* ==================== TEACHER: DEPARTMENT, SUBJECT & SECTION SETUP ==================== */}
+          {/* ==================== TEACHER: TEACHER PROFILE ==================== */}
           {isTeacher && activeTab === 'department_setup' && (
             <TeacherDepartmentSetupView
               activeAccount={activeAccount}
               schoolYear={schoolYear}
               selectedTerm={selectedTerm}
               teacherAssessments={teacherAllTermRecords}
-              onSaveSubjectAndSection={handleTeacherSaveSubjectAndSection}
+              onSaveTeacherProfile={handleSaveTeacherProfile}
               onRenameSubject={handleRenameAssignedSubject}
               onDeleteSubject={handleDeleteAssignedSubject}
               onEditSection={(rec) =>
@@ -2460,8 +2468,8 @@ export default function App() {
                     onClick={() => setActiveTab('department_setup')}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Building2 className="w-3.5 h-3.5" />
-                    Department / Add Subject &amp; Section
+                    <UserCheck className="w-3.5 h-3.5" />
+                    Teacher Profile
                   </button>
                   <button
                     type="button"

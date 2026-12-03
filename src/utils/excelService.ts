@@ -485,57 +485,206 @@ export async function parseAssessmentExcelFile(
 }
 
 /**
- * Direct client-side spreadsheet parser for structured TOS Excel/CSV files
+ * Converts all non-empty rows of an Excel/CSV buffer into clean tab-separated text
+ * for fast text/AI fallback parsing when column headers are non-standard.
+ */
+export function extractSpreadsheetAsText(buffer: ArrayBuffer): string {
+  try {
+    const wb = XLSX.read(buffer, { type: 'array' });
+    const sections: string[] = [];
+    for (const sheetName of wb.SheetNames) {
+      const sheet = wb.Sheets[sheetName];
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+        header: 1,
+        defval: '',
+        blankrows: false,
+      });
+      const lines = rows
+        .map((row) =>
+          row
+            .map((cell) => toCleanString(cell).replace(/\s+/g, ' '))
+            .join('\t')
+            .trim()
+        )
+        .filter(Boolean);
+      if (lines.length > 0) {
+        sections.push(lines.join('\n'));
+      }
+    }
+    return sections.join('\n\n').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Direct client-side spreadsheet parser for structured DepEd TOS Excel/CSV files
+ * (handles multi-row title headers and both single "Item Placement" or cognitive-level item columns)
  */
 export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
   const wb = XLSX.read(buffer, { type: 'array' });
-  const sheet = wb.Sheets[wb.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-    header: 1,
-    defval: '',
-    blankrows: false,
-  });
-  if (rows.length < 2) return [];
+  const cognitiveKeywords = [
+    { key: 'remember', label: 'Remembering' },
+    { key: 'understand', label: 'Understanding' },
+    { key: 'apply', label: 'Applying' },
+    { key: 'analyz', label: 'Analyzing' },
+    { key: 'evaluat', label: 'Evaluating' },
+    { key: 'creat', label: 'Creating' },
+  ];
 
-  let headerIdx = 0;
-  for (let i = 0; i < Math.min(6, rows.length); i++) {
-    const joined = rows[i].map((c) => toCleanString(c).toLowerCase()).join(' ');
-    if (joined.includes('competenc') || joined.includes('item')) {
-      headerIdx = i;
-      break;
-    }
-  }
-
-  const headers = rows[headerIdx].map((c) => toCleanString(c).toLowerCase());
-  const codeCol = headers.findIndex((h) => h.includes('code'));
-  const compCol = headers.findIndex(
-    (h) => h.includes('competenc') || h.includes('topic') || h.includes('objective')
-  );
-  const itemCol = headers.findIndex(
-    (h) => h.includes('item') || h.includes('placement') || h.includes('number')
-  );
-  const levelCol = headers.findIndex(
-    (h) => h.includes('cognitive') || h.includes('domain') || h.includes('level')
-  );
-
-  const entries: TOSEntry[] = [];
-  for (let r = headerIdx + 1; r < rows.length; r++) {
-    const row = rows[r];
-    const comp = compCol >= 0 ? toCleanString(row[compCol]) : toCleanString(row[1] ?? row[0]);
-    const itemRaw = itemCol >= 0 ? toCleanString(row[itemCol]) : toCleanString(row[2] ?? row[1]);
-    if (!comp) continue;
-    const itemNumbers = parseItemNumberList(itemRaw);
-    if (itemNumbers.length === 0) continue;
-
-    entries.push({
-      id: `tos-xl-${r}-${Date.now()}`,
-      competencyCode: codeCol >= 0 ? toCleanString(row[codeCol]) : '',
-      competency: comp,
-      itemNumbers,
-      cognitiveLevel: levelCol >= 0 ? toCleanString(row[levelCol]) || 'Understanding' : 'Understanding',
+  for (const sheetName of wb.SheetNames) {
+    const sheet = wb.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      defval: '',
+      blankrows: false,
     });
+    if (rows.length < 2) continue;
+
+    // Scan up to first 25 rows to locate the real DepEd TOS table header row
+    let headerIdx = -1;
+    for (let i = 0; i < Math.min(25, rows.length); i++) {
+      const joined = rows[i].map((c) => toCleanString(c).toLowerCase()).join(' ');
+      if (
+        joined.includes('competenc') ||
+        joined.includes('learning objective') ||
+        (joined.includes('topic') && (joined.includes('item') || joined.includes('placement'))) ||
+        (joined.includes('item placement') && joined.includes('days'))
+      ) {
+        headerIdx = i;
+        break;
+      }
+    }
+    if (headerIdx < 0) headerIdx = 0;
+
+    // Merge header row + sub-header row (DepEd TOS often has 2-row merged headers: Cognitive Process -> Remembering, Understanding, ...)
+    const rowA = rows[headerIdx] || [];
+    const rowB = rows[headerIdx + 1] || [];
+    const maxCols = Math.max(rowA.length, rowB.length);
+    const hasSubHeader =
+      headerIdx + 1 < rows.length &&
+      rowB
+        .map((c) => toCleanString(c).toLowerCase())
+        .some((h) =>
+          /remember|understand|apply|analyz|evaluat|creat|placement|item\s*no|item\s*#/.test(h)
+        );
+    const dataStartIdx = hasSubHeader ? headerIdx + 2 : headerIdx + 1;
+
+    const headers: string[] = [];
+    for (let c = 0; c < maxCols; c++) {
+      const h1 = toCleanString(rowA[c]).toLowerCase();
+      const h2 = hasSubHeader ? toCleanString(rowB[c]).toLowerCase() : '';
+      headers.push(`${h1} ${h2}`.trim());
+    }
+
+    const codeCol = headers.findIndex(
+      (h) => h.includes('code') || h.includes('melc') || h.includes('cg')
+    );
+    const compCol = headers.findIndex(
+      (h) =>
+        h.includes('competenc') ||
+        h.includes('objective') ||
+        h.includes('topic') ||
+        h.includes('content') ||
+        h.includes('lesson')
+    );
+    // Explicitly prefer "Item Placement" / "Item Numbers" over "No. of Items" (which is a count)
+    const placementCol = headers.findIndex(
+      (h) =>
+        (h.includes('placement') || h.includes('item no') || h.includes('item #') || h.includes('item number') || h === 'items') &&
+        !h.includes('no. of') &&
+        !h.includes('number of') &&
+        !h.includes('total')
+    );
+    const levelCol = headers.findIndex(
+      (h) => (h.includes('cognitive') || h.includes('domain') || h.includes('level')) && !h.includes('remember')
+    );
+
+    const cogCols: Array<{ idx: number; label: string }> = [];
+    headers.forEach((h, idx) => {
+      if (idx === compCol || idx === codeCol) return;
+      for (const kw of cognitiveKeywords) {
+        if (h.includes(kw.key)) {
+          cogCols.push({ idx, label: kw.label });
+          break;
+        }
+      }
+    });
+
+    const entries: TOSEntry[] = [];
+    for (let r = dataStartIdx; r < rows.length; r++) {
+      const row = rows[r];
+      const joinedLower = row.map((c) => toCleanString(c).toLowerCase()).join(' ');
+      if (/^\s*total\b/.test(joinedLower) || joinedLower.includes('prepared by') || joinedLower.includes('checked by')) {
+        continue;
+      }
+
+      let comp = compCol >= 0 ? toCleanString(row[compCol]) : '';
+      if (!comp) {
+        // Fallback to the longest alphabetic cell in the row
+        const alphaCells = row
+          .map((c) => toCleanString(c))
+          .filter((s) => /[a-zA-Z]{5,}/.test(s) && !/^total$/i.test(s));
+        comp = alphaCells.sort((a, b) => b.length - a.length)[0] || '';
+      }
+      if (!comp || comp.length < 4) continue;
+
+      let itemNumbers: number[] = [];
+      let detectedLevel =
+        levelCol >= 0 ? toCleanString(row[levelCol]) || 'Understanding' : 'Understanding';
+
+      if (placementCol >= 0) {
+        itemNumbers = parseItemNumberList(toCleanString(row[placementCol]));
+      }
+
+      // Check cognitive domain columns (DepEd TOS often places item numbers like "1-3", "4,5" inside Remembering/Understanding/etc.)
+      if (itemNumbers.length === 0 && cogCols.length > 0) {
+        const collected = new Set<number>();
+        const matchedLabels: string[] = [];
+        for (const cc of cogCols) {
+          const val = toCleanString(row[cc.idx]);
+          if (!val || val.includes('%')) continue;
+          // Accept explicit ranges/lists or item numbers inside cognitive columns
+          if (/^\d{1,3}\s*[-–—,]\s*\d{1,3}/.test(val) || /^\d{1,3}(?:\s*,\s*\d{1,3})+$/.test(val)) {
+            for (const n of parseItemNumberList(val)) collected.add(n);
+            matchedLabels.push(cc.label);
+          }
+        }
+        if (collected.size > 0) {
+          itemNumbers = Array.from(collected).sort((a, b) => a - b);
+          if (matchedLabels.length > 0) detectedLevel = matchedLabels[0];
+        }
+      }
+
+      // Fallback: scan other cells in the row for explicit item ranges like "1-5" or "1, 2, 3"
+      if (itemNumbers.length === 0) {
+        const collected = new Set<number>();
+        for (let c = 0; c < row.length; c++) {
+          if (c === compCol || c === codeCol) continue;
+          const val = toCleanString(row[c]);
+          if (!val || val.includes('%')) continue;
+          if (/^\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*,\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*$/.test(val) || /^\d{1,3}(?:\s*,\s*\d{1,3})+$/.test(val)) {
+            for (const n of parseItemNumberList(val)) collected.add(n);
+          }
+        }
+        itemNumbers = Array.from(collected).sort((a, b) => a - b);
+      }
+
+      if (itemNumbers.length === 0) continue;
+
+      entries.push({
+        id: `tos-xl-${r}-${Date.now()}`,
+        competencyCode: codeCol >= 0 ? toCleanString(row[codeCol]) : '',
+        competency: comp,
+        itemNumbers,
+        cognitiveLevel: detectedLevel,
+      });
+    }
+
+    if (entries.length > 0) return entries;
   }
-  return entries;
+
+  return [];
 }
 
 /**
@@ -543,60 +692,89 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
  */
 export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQuestion[] {
   const wb = XLSX.read(buffer, { type: 'array' });
-  const sheet = wb.Sheets[wb.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-    header: 1,
-    defval: '',
-    blankrows: false,
-  });
-  if (rows.length < 2) return [];
 
-  let headerIdx = 0;
-  for (let i = 0; i < Math.min(6, rows.length); i++) {
-    const joined = rows[i].map((c) => toCleanString(c).toLowerCase()).join(' ');
-    if (joined.includes('question') && (joined.includes('answer') || joined.includes('choice'))) {
-      headerIdx = i;
-      break;
-    }
-  }
-
-  const headers = rows[headerIdx].map((c) => toCleanString(c).toLowerCase());
-  const numCol = headers.findIndex((h) => h.includes('item') || h === '#' || h === 'no');
-  const qCol = headers.findIndex((h) => h.includes('question'));
-  const aCol = headers.findIndex((h) => h === 'a' || h.includes('choice a') || h.includes('option a'));
-  const bCol = headers.findIndex((h) => h === 'b' || h.includes('choice b') || h.includes('option b'));
-  const cCol = headers.findIndex((h) => h === 'c' || h.includes('choice c') || h.includes('option c'));
-  const dCol = headers.findIndex((h) => h === 'd' || h.includes('choice d') || h.includes('option d'));
-  const ansCol = headers.findIndex((h) => h.includes('answer') || h.includes('key'));
-  const compCol = headers.findIndex((h) => h.includes('competenc'));
-
-  if (qCol < 0 || aCol < 0 || bCol < 0) return [];
-
-  const questions: ExamQuestion[] = [];
-  for (let r = headerIdx + 1; r < rows.length; r++) {
-    const row = rows[r];
-    const qText = toCleanString(row[qCol]);
-    if (!qText) continue;
-    const itemNum = numCol >= 0 && toNumber(row[numCol]) > 0 ? Math.round(toNumber(row[numCol])) : questions.length + 1;
-    const rawAns = ansCol >= 0 ? toCleanString(row[ansCol]).toUpperCase().charAt(0) : 'A';
-    const correctAnswer: 'A' | 'B' | 'C' | 'D' =
-      rawAns === 'B' || rawAns === 'C' || rawAns === 'D' ? rawAns : 'A';
-
-    questions.push({
-      id: `q-xl-${r}-${Date.now()}`,
-      itemNumber: itemNum,
-      questionText: qText,
-      choices: {
-        A: toCleanString(row[aCol]) || 'Option A',
-        B: toCleanString(row[bCol]) || 'Option B',
-        C: cCol >= 0 ? toCleanString(row[cCol]) || 'Option C' : 'Option C',
-        D: dCol >= 0 ? toCleanString(row[dCol]) || 'Option D' : 'Option D',
-      },
-      correctAnswer,
-      competency: compCol >= 0 ? toCleanString(row[compCol]) : '',
+  for (const sheetName of wb.SheetNames) {
+    const sheet = wb.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      defval: '',
+      blankrows: false,
     });
+    if (rows.length < 2) continue;
+
+    let headerIdx = -1;
+    for (let i = 0; i < Math.min(25, rows.length); i++) {
+      const joined = rows[i].map((c) => toCleanString(c).toLowerCase()).join(' ');
+      if (
+        (joined.includes('question') || joined.includes('stem')) &&
+        (joined.includes('answer') ||
+          joined.includes('choice') ||
+          joined.includes('option') ||
+          /\ba\b.*\bb\b/.test(joined))
+      ) {
+        headerIdx = i;
+        break;
+      }
+    }
+    if (headerIdx < 0) headerIdx = 0;
+
+    const headers = rows[headerIdx].map((c) => toCleanString(c).toLowerCase());
+    const numCol = headers.findIndex(
+      (h) => h.includes('item') || h === '#' || h === 'no' || h === 'no.' || h === 'number'
+    );
+    const qCol = headers.findIndex(
+      (h) => h.includes('question') || h.includes('stem') || h.includes('prompt')
+    );
+    const aCol = headers.findIndex(
+      (h) => h === 'a' || h === 'a.' || h.includes('choice a') || h.includes('option a')
+    );
+    const bCol = headers.findIndex(
+      (h) => h === 'b' || h === 'b.' || h.includes('choice b') || h.includes('option b')
+    );
+    const cCol = headers.findIndex(
+      (h) => h === 'c' || h === 'c.' || h.includes('choice c') || h.includes('option c')
+    );
+    const dCol = headers.findIndex(
+      (h) => h === 'd' || h === 'd.' || h.includes('choice d') || h.includes('option d')
+    );
+    const ansCol = headers.findIndex(
+      (h) => h.includes('answer') || h.includes('key') || h.includes('correct')
+    );
+    const compCol = headers.findIndex((h) => h.includes('competenc') || h.includes('topic'));
+
+    if (qCol < 0 || aCol < 0 || bCol < 0) continue;
+
+    const questions: ExamQuestion[] = [];
+    for (let r = headerIdx + 1; r < rows.length; r++) {
+      const row = rows[r];
+      const qText = toCleanString(row[qCol]);
+      if (!qText) continue;
+      const itemNum =
+        numCol >= 0 && toNumber(row[numCol]) > 0
+          ? Math.round(toNumber(row[numCol]))
+          : questions.length + 1;
+      const rawAns = ansCol >= 0 ? toCleanString(row[ansCol]).toUpperCase().replace(/[^A-D]/g, '').charAt(0) : 'A';
+      const correctAnswer: 'A' | 'B' | 'C' | 'D' =
+        rawAns === 'B' || rawAns === 'C' || rawAns === 'D' ? rawAns : 'A';
+
+      questions.push({
+        id: `q-xl-${r}-${Date.now()}`,
+        itemNumber: itemNum,
+        questionText: qText,
+        choices: {
+          A: toCleanString(row[aCol]) || 'Option A',
+          B: toCleanString(row[bCol]) || 'Option B',
+          C: cCol >= 0 ? toCleanString(row[cCol]) || 'Option C' : 'Option C',
+          D: dCol >= 0 ? toCleanString(row[dCol]) || 'Option D' : 'Option D',
+        },
+        correctAnswer,
+        competency: compCol >= 0 ? toCleanString(row[compCol]) : '',
+      });
+    }
+    if (questions.length > 0) return questions;
   }
-  return questions;
+
+  return [];
 }
 
 function buildOfficialSubjectWorksheet(

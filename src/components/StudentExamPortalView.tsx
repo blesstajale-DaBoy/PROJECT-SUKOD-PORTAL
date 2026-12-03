@@ -152,9 +152,11 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
   // Live Exam & Result State
   const [activeRun, setActiveRun] = useState<ActiveExamRunState | null>(null);
   const [feedback, setFeedback] = useState<PostExamFeedbackState | null>(null);
+  const [screenshotShieldActive, setScreenshotShieldActive] = useState(false);
 
-  // Refs for anti-cheating debounce & latest run access inside event listeners
+  // Refs for anti-cheating debounce, mobile hardware combo detection & latest run access
   const lastViolationTsRef = useRef<number>(0);
+  const lastVolumeKeyTsRef = useRef<number>(0);
   const activeRunRef = useRef<ActiveExamRunState | null>(null);
   activeRunRef.current = activeRun;
 
@@ -163,6 +165,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
     if (!activeRun || !activeRun.isLocked) return;
     const latestLog = activityLogs.find((l) => l.id === activeRun.logId);
     if (latestLog && !latestLog.isLocked && latestLog.status === 'in_progress') {
+      setScreenshotShieldActive(false);
       setActiveRun((prev) =>
         prev
           ? {
@@ -394,6 +397,8 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
     };
 
     lastViolationTsRef.current = Date.now();
+    lastVolumeKeyTsRef.current = 0;
+    setScreenshotShieldActive(false);
     setFeedback(null);
     setActiveRun(runState);
     persistRunToActivityLog(runState, loggedInStudent);
@@ -479,20 +484,54 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
   };
 
   // ==================== ANTI-CHEATING VIOLATION HANDLER ====================
-  const recordAntiCheatViolation = (reason: string) => {
+  const recordAntiCheatViolation = (
+    reason: string,
+    forceImmediateLock = false
+  ) => {
     const run = activeRunRef.current;
     if (!run || !loggedInStudent || run.isLocked) return;
 
-    // Debounce blur + visibilitychange firing simultaneously (1000ms window)
     const now = Date.now();
-    if (now - lastViolationTsRef.current < 1000) return;
+    // Screenshot / screen-capture attempts bypass debounce & warning and immediately auto-lock
+    if (!forceImmediateLock && now - lastViolationTsRef.current < 1000) return;
     lastViolationTsRef.current = now;
 
     const isoNow = new Date().toISOString();
     const nextCount = run.tabSwitchCount + 1;
 
+    if (forceImmediateLock) {
+      setScreenshotShieldActive(true);
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText('').catch(() => {});
+        }
+      } catch {
+        // Ignore clipboard permission errors
+      }
+      const updated: ActiveExamRunState = {
+        ...run,
+        tabSwitchCount: nextCount,
+        warningModalOpen: false,
+        lastViolationReason: reason,
+        isLocked: true,
+        lockEvents: [
+          ...run.lockEvents,
+          {
+            timestamp: isoNow,
+            reason: `Screenshot / Screen Capture Detected: ${reason} (Auto-Locked)`,
+          },
+        ],
+      };
+      setActiveRun(updated);
+      persistRunToActivityLog(updated, loggedInStudent, {
+        isLocked: true,
+        status: 'locked',
+      });
+      return;
+    }
+
     if (nextCount === 1) {
-      // 1st violation: Warning message
+      // 1st tab-switch violation: Warning message
       const updated: ActiveExamRunState = {
         ...run,
         tabSwitchCount: nextCount,
@@ -526,26 +565,177 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
     }
   };
 
-  // Attach visibilitychange & window blur listeners while exam is running
+  // Attach anti-cheating listeners (tab switch, focus loss, and cross-device screenshot/screen-capture auto-lock)
   useEffect(() => {
     if (!activeRun || activeRun.isLocked) return;
 
+    const triggerScreenshotLock = (reason: string) => {
+      setScreenshotShieldActive(true);
+      recordAntiCheatViolation(reason, true);
+    };
+
     const handleVisibilityChange = () => {
       if (document.hidden) {
-        recordAntiCheatViolation('Tab switched or browser minimized');
+        if (Date.now() - lastVolumeKeyTsRef.current <= 1500) {
+          triggerScreenshotLock('Mobile hardware screenshot chord detected');
+        } else {
+          recordAntiCheatViolation('Tab switched or browser minimized');
+        }
       }
     };
 
     const handleWindowBlur = () => {
-      recordAntiCheatViolation('Exam window lost focus / switched window');
+      if (Date.now() - lastVolumeKeyTsRef.current <= 1500) {
+        triggerScreenshotLock('Mobile hardware screenshot chord detected');
+      } else {
+        recordAntiCheatViolation('Exam window lost focus / switched window');
+      }
     };
+
+    const inspectKeyForScreenshot = (e: KeyboardEvent) => {
+      const key = e.key || '';
+      const lowerKey = key.toLowerCase();
+      const code = e.code || '';
+      const metaActive = Boolean(
+        e.metaKey || (typeof e.getModifierState === 'function' && e.getModifierState('Meta'))
+      );
+
+      // Track mobile hardware volume keys (Volume Down + Power screenshot combo)
+      if (
+        key === 'AudioVolumeDown' ||
+        key === 'VolumeDown' ||
+        key === 'AudioVolumeUp' ||
+        key === 'VolumeUp'
+      ) {
+        lastVolumeKeyTsRef.current = Date.now();
+        return;
+      }
+
+      // Dedicated PrintScreen / Snapshot / ScreenCapture keys (Windows / Linux / Android external keyboards)
+      if (
+        key === 'PrintScreen' ||
+        code === 'PrintScreen' ||
+        e.keyCode === 44 ||
+        key === 'ScreenCapture' ||
+        key === 'Snapshot' ||
+        key === 'Camera'
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerScreenshotLock('PrintScreen / Screen Capture key pressed');
+        return;
+      }
+
+      // Windows Snipping Tool: Win + Shift + S (or Win + Alt + R screen record)
+      if (metaActive && e.shiftKey && lowerKey === 's') {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerScreenshotLock('Windows Snipping Tool shortcut (Win+Shift+S)');
+        return;
+      }
+      if (metaActive && e.altKey && lowerKey === 'r') {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerScreenshotLock('Windows Screen Recording shortcut (Win+Alt+R)');
+        return;
+      }
+
+      // macOS Screenshot & Screen Recording: Cmd + Shift + 3 / 4 / 5 / 6
+      if (
+        metaActive &&
+        e.shiftKey &&
+        (['3', '4', '5', '6', '#', '$', '%', '^'].includes(key) ||
+          ['Digit3', 'Digit4', 'Digit5', 'Digit6'].includes(code))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerScreenshotLock('macOS Screenshot shortcut (Cmd+Shift+3/4/5)');
+        return;
+      }
+
+      // Chromebook Screenshot: Ctrl + F5 / ShowAllWindows / Overview
+      if (
+        e.ctrlKey &&
+        (key === 'F5' ||
+          code === 'F5' ||
+          key === 'Overview' ||
+          code === 'ShowAllWindows')
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerScreenshotLock('Chromebook Screenshot shortcut (Ctrl+Show Windows)');
+        return;
+      }
+
+      // Print / Save-to-PDF capture: Ctrl+P / Cmd+P
+      if ((e.ctrlKey || metaActive) && lowerKey === 'p') {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerScreenshotLock('Print / Save Screen attempt (Ctrl/Cmd+P)');
+        return;
+      }
+    };
+
+    const handleBeforePrint = () => {
+      triggerScreenshotLock('Browser Print / Save-as-PDF capture attempted');
+    };
+
+    // Mobile 3-finger screenshot gesture (Android / Xiaomi / Oppo / Vivo / OnePlus / Realme)
+    const handleTouchStart = (e: TouchEvent) => {
+      if (e.touches && e.touches.length >= 3) {
+        e.preventDefault();
+        triggerScreenshotLock('Mobile 3-finger screenshot gesture detected');
+      }
+    };
+
+    // Intercept browser Screen Capture / Screen Recording API (getDisplayMedia)
+    let originalGetDisplayMedia:
+      | ((constraints?: DisplayMediaStreamOptions) => Promise<MediaStream>)
+      | null = null;
+    try {
+      if (
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.getDisplayMedia === 'function'
+      ) {
+        originalGetDisplayMedia = navigator.mediaDevices.getDisplayMedia.bind(
+          navigator.mediaDevices
+        );
+        navigator.mediaDevices.getDisplayMedia = async () => {
+          triggerScreenshotLock('Browser screen recording / capture attempted');
+          throw new DOMException(
+            'Screen capture is blocked during an active SUKOD examination.',
+            'NotAllowedError'
+          );
+        };
+      }
+    } catch {
+      // Ignore if mediaDevices is read-only
+    }
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('keydown', inspectKeyForScreenshot, true);
+    window.addEventListener('keyup', inspectKeyForScreenshot, true);
+    window.addEventListener('beforeprint', handleBeforePrint);
+    window.addEventListener('touchstart', handleTouchStart, {
+      passive: false,
+      capture: true,
+    });
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('keydown', inspectKeyForScreenshot, true);
+      window.removeEventListener('keyup', inspectKeyForScreenshot, true);
+      window.removeEventListener('beforeprint', handleBeforePrint);
+      window.removeEventListener('touchstart', handleTouchStart, true);
+      if (originalGetDisplayMedia && navigator.mediaDevices) {
+        try {
+          navigator.mediaDevices.getDisplayMedia = originalGetDisplayMedia;
+        } catch {
+          // Ignore restore errors
+        }
+      }
     };
   }, [activeRun?.logId, activeRun?.isLocked, loggedInStudent]);
 
@@ -825,7 +1015,23 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
     const totalCount = activeRun.displayOrder.length;
 
     return (
-      <div className="max-w-4xl mx-auto space-y-4 sm:space-y-5 relative">
+      <div
+        className="exam-anti-screenshot-shield select-none max-w-4xl mx-auto space-y-4 sm:space-y-5 relative"
+        onContextMenu={(e) => e.preventDefault()}
+        onCopy={(e) => e.preventDefault()}
+        onCut={(e) => e.preventDefault()}
+      >
+        {/* Instant Privacy Blackout Shield during Screenshot Attempt */}
+        {screenshotShieldActive && !activeRun.isLocked && (
+          <div className="fixed inset-0 z-[70] bg-stone-950 text-white flex flex-col items-center justify-center p-6 text-center">
+            <Lock className="w-10 h-10 text-red-400 mb-3" />
+            <div className="text-base font-bold">Screenshot Protection Triggered</div>
+            <p className="text-xs text-stone-300 mt-1 max-w-sm">
+              Screen capture is prohibited. Locking examination now...
+            </p>
+          </div>
+        )}
+
         {/* Top Proctor & Timer Bar */}
         <div className="sticky top-14 lg:top-2 z-20 bg-[#661224] text-white rounded-lg px-4 sm:px-5 py-3 sm:py-3.5 flex flex-wrap items-center justify-between gap-3 sm:gap-4 shadow-sm">
           <div className="min-w-0">
@@ -872,21 +1078,38 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
           <div className="flex items-center gap-2 text-[#6B4605]">
             <ShieldAlert className="w-4 h-4 text-[#93640C] shrink-0" />
             <span>
-              <strong>Anti-Cheating Active:</strong> Tab switch / minimize warnings:{' '}
+              <strong>Anti-Cheating Active:</strong> Tab switch warnings:{' '}
               <span className="font-mono font-bold">{activeRun.tabSwitchCount} / 2</span>{' '}
-              (1st = Warning, 2nd = Immediate Freeze &amp; Lock).
+              (1st = Warning, 2nd = Lock) ·{' '}
+              <strong className="text-red-700">
+                Screenshot / Screen Capture (Phone, Laptop, Any Device) = Instant Auto-Lock.
+              </strong>
             </span>
           </div>
           {!activeRun.isLocked && (
-            <button
-              type="button"
-              onClick={() =>
-                recordAntiCheatViolation('Simulated tab switch / window focus loss')
-              }
-              className="px-2.5 py-1 text-[11px] font-semibold text-[#7A5107] bg-white border border-[#DFC47F] rounded hover:bg-[#FBF1D6] whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Test Tab-Switch Lock
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  recordAntiCheatViolation('Simulated tab switch / window focus loss')
+                }
+                className="px-2.5 py-1 text-[11px] font-semibold text-[#7A5107] bg-white border border-[#DFC47F] rounded hover:bg-[#FBF1D6] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Test Tab-Switch Lock
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  recordAntiCheatViolation(
+                    'Simulated screenshot / screen capture attempt',
+                    true
+                  )
+                }
+                className="px-2.5 py-1 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Test Screenshot Lock
+              </button>
+            </div>
           )}
         </div>
 
@@ -900,7 +1123,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
               Examination Frozen &amp; Locked
             </h2>
             <p className="text-xs text-stone-700 max-w-lg mx-auto leading-relaxed">
-              Your examination was automatically locked after detecting repeated tab switching, minimizing, or leaving the exam window ({activeRun.lastViolationReason}). All your answers ({answeredCount}/{totalCount}) and activity logs have been saved securely.
+              Your examination was automatically locked after an anti-cheating violation was detected — including a screenshot / screen-capture attempt, print attempt, or leaving the exam window (<strong>{activeRun.lastViolationReason}</strong>). All your answers ({answeredCount}/{totalCount}) and activity logs have been saved securely.
             </p>
             <div className="inline-block px-4 py-2.5 bg-red-50 border border-red-200 rounded-md text-xs font-semibold text-red-800">
               Only your assigned Subject Teacher or the Super Admin can unlock and resume this examination.
@@ -908,7 +1131,10 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
             <div className="pt-2">
               <button
                 type="button"
-                onClick={() => setActiveRun(null)}
+                onClick={() => {
+                  setScreenshotShieldActive(false);
+                  setActiveRun(null);
+                }}
                 className="w-full sm:w-auto px-4 py-2.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 cursor-pointer"
               >
                 Return to Student Dashboard

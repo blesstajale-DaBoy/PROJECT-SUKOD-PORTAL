@@ -490,10 +490,15 @@ export function parseTOSTextLocally(rawText: string): TOSEntry[] {
 }
 
 /**
- * Generates TOS entries automatically from ExamQuestions that already carry competency strings
- * when the teacher uploads a Test Questionnaire before uploading a separate TOS.
+ * Generates TOS entries automatically from ExamQuestions when the teacher uploads
+ * a Test Questionnaire before uploading a separate TOS.
  */
-export function buildTOSEntriesFromQuestions(questions: ExamQuestion[]): TOSEntry[] {
+export function buildTOSEntriesFromQuestions(
+  questions: ExamQuestion[],
+  subjectHeader?: string
+): TOSEntry[] {
+  if (!questions || questions.length === 0) return [];
+
   const grouped = new Map<string, number[]>();
   for (const q of questions) {
     const comp = (q.competency || '').trim();
@@ -501,6 +506,7 @@ export function buildTOSEntriesFromQuestions(questions: ExamQuestion[]): TOSEntr
     if (!grouped.has(comp)) grouped.set(comp, []);
     grouped.get(comp)!.push(q.itemNumber);
   }
+
   const result: TOSEntry[] = [];
   let idx = 0;
   for (const [rawComp, nums] of grouped.entries()) {
@@ -519,5 +525,40 @@ export function buildTOSEntriesFromQuestions(questions: ExamQuestion[]): TOSEntr
       cognitiveLevel: 'Understanding',
     });
   }
+
+  if (result.length > 0) return result;
+
+  // Fallback when uploaded questionnaire items do not include embedded competency labels:
+  // group items cleanly into DepEd TOS item-placement blocks so TOS auto-populates immediately.
+  const sortedNums = Array.from(
+    new Set(questions.map((q) => q.itemNumber).filter((n) => n > 0))
+  ).sort((a, b) => a - b);
+  const chunkSize = sortedNums.length <= 15 ? 5 : 10;
+  const cognitiveCycle = [
+    'Remembering',
+    'Understanding',
+    'Applying',
+    'Analyzing',
+    'Evaluating',
+    'Creating',
+  ];
+  const subjLabel = (subjectHeader || 'Subject').split('-')[0].trim();
+
+  for (let i = 0; i < sortedNums.length; i += chunkSize) {
+    const slice = sortedNums.slice(i, i + chunkSize);
+    const first = slice[0];
+    const last = slice[slice.length - 1];
+    const blockIdx = Math.floor(i / chunkSize);
+    result.push({
+      id: `tos-auto-${Date.now()}-${blockIdx}`,
+      competencyCode: `LC-${blockIdx + 1}`,
+      competency: `${subjLabel} Competency Cluster ${blockIdx + 1} (Items ${first}${
+        last > first ? `–${last}` : ''
+      })`,
+      itemNumbers: slice,
+      cognitiveLevel: cognitiveCycle[blockIdx % cognitiveCycle.length],
+    });
+  }
+
   return result;
 }

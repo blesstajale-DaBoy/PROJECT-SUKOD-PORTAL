@@ -7,7 +7,12 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import mammoth from 'mammoth';
 import nodemailer from 'nodemailer';
-import { GoogleGenAI, Type } from '@google/genai';
+import * as XLSX from 'xlsx';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  parseQuestionnaireTextLocally,
+  parseTOSTextLocally,
+} from './src/utils/documentParsers';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -191,13 +196,29 @@ function isAllowedGoogleRedirectHost(hostname: string): boolean {
   );
 }
 
+function normalizeGoogleInputUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^(?:docs|drive)\.google\.com\//i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
 function resolveGoogleDownloadUrl(
   rawUrl: string,
   preferFormat: 'excel' | 'text' | 'raw'
-): { downloadUrl: string; inferredName: string; kind: 'sheets' | 'docs' | 'drive' } {
+): {
+  downloadUrl: string;
+  fallbackUrls: string[];
+  fileId: string;
+  inferredName: string;
+  kind: 'sheets' | 'docs' | 'slides' | 'drive';
+} {
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl.trim());
+    parsed = new URL(normalizeGoogleInputUrl(rawUrl));
   } catch {
     throw new Error('Please paste a valid Google Drive, Google Docs, or Google Sheets URL.');
   }
@@ -207,13 +228,17 @@ function resolveGoogleDownloadUrl(
   }
 
   const host = parsed.hostname.toLowerCase();
-  if (host !== 'docs.google.com' && host !== 'drive.google.com') {
+  if (
+    host !== 'docs.google.com' &&
+    host !== 'drive.google.com' &&
+    host !== 'drive.usercontent.google.com'
+  ) {
     throw new Error(
       'Only links from docs.google.com or drive.google.com are allowed.'
     );
   }
 
-  // Extract Google file ID safely
+  // Extract Google file ID safely (handles /d/ID, /u/0/d/ID, /file/d/ID, ?id=ID)
   const pathMatch = parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]{10,120})/);
   const queryId = parsed.searchParams.get('id');
   const fileId =
@@ -227,9 +252,15 @@ function resolveGoogleDownloadUrl(
   }
 
   if (host === 'docs.google.com' && parsed.pathname.includes('/spreadsheets/')) {
-    const fmt = preferFormat === 'text' ? 'csv' : 'xlsx';
+    const fmt = preferFormat === 'text' ? 'xlsx' : 'xlsx';
+    const gid = parsed.searchParams.get('gid') || parsed.hash.match(/gid=(\d+)/)?.[1];
+    const gidSuffix = gid ? `&gid=${gid}` : '';
     return {
-      downloadUrl: `https://docs.google.com/spreadsheets/d/${fileId}/export?format=${fmt}`,
+      downloadUrl: `https://docs.google.com/spreadsheets/d/${fileId}/export?format=${fmt}${gidSuffix}`,
+      fallbackUrls: [
+        `https://docs.google.com/spreadsheets/d/${fileId}/export?format=csv${gidSuffix}`,
+      ],
+      fileId,
       inferredName: `Google_Sheet_${fileId.slice(0, 8)}.${fmt}`,
       kind: 'sheets',
     };
@@ -238,42 +269,67 @@ function resolveGoogleDownloadUrl(
   if (host === 'docs.google.com' && parsed.pathname.includes('/document/')) {
     return {
       downloadUrl: `https://docs.google.com/document/d/${fileId}/export?format=txt`,
+      fallbackUrls: [
+        `https://docs.google.com/document/d/${fileId}/export?format=docx`,
+      ],
+      fileId,
       inferredName: `Google_Doc_${fileId.slice(0, 8)}.txt`,
       kind: 'docs',
     };
   }
 
-  // Standard Google Drive file link
+  if (host === 'docs.google.com' && parsed.pathname.includes('/presentation/')) {
+    return {
+      downloadUrl: `https://docs.google.com/presentation/d/${fileId}/export/txt`,
+      fallbackUrls: [
+        `https://docs.google.com/presentation/d/${fileId}/export/pdf`,
+      ],
+      fileId,
+      inferredName: `Google_Slides_${fileId.slice(0, 8)}.txt`,
+      kind: 'slides',
+    };
+  }
+
+  // Standard Google Drive file link:
+  // Use drive.usercontent.google.com with confirm=t to bypass virus-scan HTML interstitial,
+  // and provide native Google Docs / Sheets export fallbacks if the Drive file is a Docs/Sheets item!
   return {
-    downloadUrl: `https://drive.google.com/uc?export=download&id=${fileId}`,
+    downloadUrl: `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`,
+    fallbackUrls: [
+      `https://drive.google.com/uc?export=download&confirm=t&id=${fileId}`,
+      `https://docs.google.com/document/d/${fileId}/export?format=txt`,
+      `https://docs.google.com/spreadsheets/d/${fileId}/export?format=xlsx`,
+    ],
+    fileId,
     inferredName: `Google_Drive_${fileId.slice(0, 8)}`,
     kind: 'drive',
   };
 }
 
-async function fetchValidatedGoogleFile(
-  rawUrl: string,
-  preferFormat: 'excel' | 'text' | 'raw'
+async function fetchSingleGoogleUrl(
+  startUrl: string,
+  inferredName: string
 ): Promise<{ buffer: Buffer; mimeType: string; fileName: string }> {
-  const { downloadUrl, inferredName } = resolveGoogleDownloadUrl(rawUrl, preferFormat);
-  let currentUrl = downloadUrl;
+  let currentUrl = startUrl;
   let response: globalThis.Response | null = null;
 
-  for (let hop = 0; hop < 5; hop++) {
+  for (let hop = 0; hop < 8; hop++) {
     const checkUrl = new URL(currentUrl);
     if (checkUrl.protocol !== 'https:' || !isAllowedGoogleRedirectHost(checkUrl.hostname)) {
       throw new Error('Blocked redirect to a non-Google host.');
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const timer = setTimeout(() => controller.abort(), 18000);
     try {
       response = await fetch(currentUrl, {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
         headers: {
-          'User-Agent': 'SUKOD-Portal/1.0',
+          'User-Agent':
+            'Mozilla/5.0 (compatible; SUKOD-Portal/1.0; +https://barobonhs.edu.ph)',
+          Accept: '*/*',
         },
       });
     } finally {
@@ -294,20 +350,30 @@ async function fetchValidatedGoogleFile(
 
   if (!response || !response.ok) {
     throw new Error(
-      `Could not download file from Google link (HTTP ${response?.status ?? 'network error'}). Make sure link sharing is set to "Anyone with the link can view".`
+      `HTTP ${response?.status ?? 'network error'}`
     );
   }
 
   const contentType = response.headers.get('content-type') || 'application/octet-stream';
   if (contentType.includes('text/html')) {
-    throw new Error(
-      'Google returned a sign-in or access page instead of the file. Please set the Google Drive / Docs / Sheets sharing permission to "Anyone with the link can view".'
-    );
+    const htmlBody = await response.text();
+    // Check for Google Drive virus-scan download confirm form
+    const actionMatch = htmlBody.match(/action="(https:\/\/drive\.usercontent\.google\.com\/download[^"]*)"/i);
+    if (actionMatch?.[1]) {
+      const confirmUrl = new URL(actionMatch[1].replace(/&amp;/g, '&'));
+      const hiddenRegex = /<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"/gi;
+      let hm: RegExpExecArray | null;
+      while ((hm = hiddenRegex.exec(htmlBody)) !== null) {
+        confirmUrl.searchParams.set(hm[1], hm[2]);
+      }
+      return fetchSingleGoogleUrl(confirmUrl.toString(), inferredName);
+    }
+    throw new Error('HTML_ACCESS_PAGE');
   }
 
   const arrayBuffer = await response.arrayBuffer();
   if (arrayBuffer.byteLength > MAX_UPLOAD_BYTES) {
-    throw new Error('File exceeds the 12 MB limit.');
+    throw new Error('File exceeds the 18 MB limit.');
   }
 
   const disposition = response.headers.get('content-disposition') || '';
@@ -321,6 +387,40 @@ async function fetchValidatedGoogleFile(
     mimeType: contentType.split(';')[0].trim(),
     fileName,
   };
+}
+
+async function fetchValidatedGoogleFile(
+  rawUrl: string,
+  preferFormat: 'excel' | 'text' | 'raw'
+): Promise<{ buffer: Buffer; mimeType: string; fileName: string }> {
+  const { downloadUrl, fallbackUrls, inferredName } = resolveGoogleDownloadUrl(
+    rawUrl,
+    preferFormat
+  );
+
+  const candidates = [downloadUrl, ...fallbackUrls];
+  let lastError: unknown = null;
+
+  for (const candidateUrl of candidates) {
+    try {
+      const result = await fetchSingleGoogleUrl(candidateUrl, inferredName);
+      if (result.buffer.byteLength > 0) {
+        return result;
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  const msg = lastError instanceof Error ? lastError.message : '';
+  if (msg === 'HTML_ACCESS_PAGE') {
+    throw new Error(
+      'Google returned a sign-in or access-denied page instead of the file. Please set the Google Drive / Docs / Sheets sharing permission to "Anyone with the link can view".'
+    );
+  }
+  throw new Error(
+    `Could not download file from Google link (${msg || 'access denied'}). Make sure link sharing is set to "Anyone with the link can view".`
+  );
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -365,6 +465,31 @@ function safeParseGeminiJson<T>(rawText: string | undefined): T {
   }
 }
 
+function extractExcelBufferToText(buffer: Buffer): string {
+  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const parts: string[] = [];
+  for (const sheetName of wb.SheetNames) {
+    const sheet = wb.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      defval: '',
+      blankrows: false,
+    });
+    const lines = rows
+      .map((row) =>
+        row
+          .map((cell) => String(cell ?? '').replace(/\s+/g, ' ').trim())
+          .join('\t')
+          .trim()
+      )
+      .filter(Boolean);
+    if (lines.length > 0) {
+      parts.push(lines.join('\n'));
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
 async function prepareDocumentForGemini(payload: {
   fileBase64?: string;
   mimeType?: string;
@@ -380,6 +505,13 @@ async function prepareDocumentForGemini(payload: {
   let mimeType = (payload.mimeType || '').toLowerCase();
   let resolvedFileName = payload.fileName || 'Uploaded_Document';
 
+  if (payload.textContent && payload.textContent.trim()) {
+    return {
+      extractedText: payload.textContent.trim(),
+      resolvedFileName,
+    };
+  }
+
   if (payload.googleUrl && payload.googleUrl.trim()) {
     const fetched = await fetchValidatedGoogleFile(payload.googleUrl, 'text');
     buffer = fetched.buffer;
@@ -388,15 +520,8 @@ async function prepareDocumentForGemini(payload: {
   } else if (payload.fileBase64) {
     buffer = Buffer.from(payload.fileBase64, 'base64');
     if (buffer.byteLength > MAX_UPLOAD_BYTES) {
-      throw new Error('Uploaded file exceeds 12 MB limit.');
+      throw new Error('Uploaded file exceeds 18 MB limit.');
     }
-  }
-
-  if (payload.textContent && payload.textContent.trim()) {
-    return {
-      extractedText: payload.textContent.trim(),
-      resolvedFileName,
-    };
   }
 
   if (!buffer) {
@@ -404,15 +529,92 @@ async function prepareDocumentForGemini(payload: {
   }
 
   const lowerName = resolvedFileName.toLowerCase();
+  const isZipArchive =
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b &&
+    buffer[2] === 0x03 &&
+    buffer[3] === 0x04;
+  const isPdfMagic =
+    buffer.byteLength >= 5 && buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+  const isPngMagic =
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47;
+  const isJpegMagic =
+    buffer.byteLength >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff;
+  const isOleSpreadsheet =
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0xd0 &&
+    buffer[1] === 0xcf &&
+    buffer[2] === 0x11 &&
+    buffer[3] === 0xe0;
+
+  // Detect ZIP-based Office formats accurately even when Google Drive omits file extensions
+  const zipSignatureProbe = isZipArchive
+    ? buffer.subarray(0, Math.min(buffer.byteLength, 65536)).toString('latin1')
+    : '';
+  const looksLikeDocx =
+    lowerName.endsWith('.docx') ||
+    mimeType.includes('wordprocessingml.document') ||
+    (isZipArchive && zipSignatureProbe.includes('word/'));
+  const looksLikeXlsx =
+    lowerName.endsWith('.xlsx') ||
+    lowerName.endsWith('.xls') ||
+    mimeType.includes('spreadsheetml') ||
+    mimeType.includes('ms-excel') ||
+    (isZipArchive && zipSignatureProbe.includes('xl/')) ||
+    (isOleSpreadsheet && (lowerName.endsWith('.xls') || mimeType.includes('excel')));
+
+  // Excel spreadsheet extraction (.xlsx / .xls)
+  if (looksLikeXlsx) {
+    const sheetText = extractExcelBufferToText(buffer);
+    if (sheetText) {
+      return {
+        extractedText: sheetText,
+        resolvedFileName,
+      };
+    }
+  }
 
   // DOCX extraction via mammoth
-  if (
-    lowerName.endsWith('.docx') ||
-    mimeType.includes('wordprocessingml.document')
-  ) {
+  if (looksLikeDocx) {
     const { value } = await mammoth.extractRawText({ buffer });
     return {
       extractedText: value.trim(),
+      resolvedFileName,
+    };
+  }
+
+  // PDF or Image -> send directly as multimodal inlineData to Gemini
+  if (
+    isPdfMagic ||
+    mimeType === 'application/pdf' ||
+    lowerName.endsWith('.pdf') ||
+    isPngMagic ||
+    isJpegMagic ||
+    mimeType.startsWith('image/')
+  ) {
+    const safeMime =
+      isPdfMagic || lowerName.endsWith('.pdf')
+        ? 'application/pdf'
+        : isPngMagic
+        ? 'image/png'
+        : isJpegMagic
+        ? 'image/jpeg'
+        : mimeType || 'image/png';
+    return {
+      inlinePart: {
+        inlineData: {
+          mimeType: safeMime,
+          data: buffer.toString('base64'),
+        },
+      },
       resolvedFileName,
     };
   }
@@ -426,24 +628,6 @@ async function prepareDocumentForGemini(payload: {
   ) {
     return {
       extractedText: buffer.toString('utf-8').trim(),
-      resolvedFileName,
-    };
-  }
-
-  // PDF or Image -> send directly as multimodal inlineData to Gemini
-  if (
-    mimeType === 'application/pdf' ||
-    lowerName.endsWith('.pdf') ||
-    mimeType.startsWith('image/')
-  ) {
-    const safeMime = lowerName.endsWith('.pdf') ? 'application/pdf' : mimeType;
-    return {
-      inlinePart: {
-        inlineData: {
-          mimeType: safeMime,
-          data: buffer.toString('base64'),
-        },
-      },
       resolvedFileName,
     };
   }
@@ -627,6 +811,31 @@ async function createServer() {
         googleUrl,
       });
 
+      // Fast deterministic path for clean structured text (Google Docs, DOCX, XLSX, TXT) — responds in < 50ms
+      if (prepared.extractedText) {
+        const fastQuestions = parseQuestionnaireTextLocally(
+          prepared.extractedText,
+          (tosEntries || []).map((t, i) => ({
+            id: `tos-hint-${i}`,
+            competencyCode: t.competencyCode || '',
+            competency: t.competency,
+            itemNumbers: t.itemNumbers,
+            cognitiveLevel: 'Understanding',
+          }))
+        );
+        const hasRealChoices = fastQuestions.some(
+          (q) => q.choices.A !== 'Option A' && q.choices.B !== 'Option B'
+        );
+        if (fastQuestions.length >= 1 && hasRealChoices) {
+          res.json({
+            fileName: prepared.resolvedFileName,
+            questions: fastQuestions,
+            mode: 'instant',
+          });
+          return;
+        }
+      }
+
       const ai = getGeminiClient();
 
       const tosHint =
@@ -658,6 +867,7 @@ ${prepared.extractedText ? `\n--- TEST QUESTIONNAIRE CONTENT ---\n${prepared.ext
         model: 'gemini-4-hydrogen',
         contents: { parts },
         config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -757,6 +967,19 @@ ${prepared.extractedText ? `\n--- TEST QUESTIONNAIRE CONTENT ---\n${prepared.ext
         googleUrl,
       });
 
+      // Fast deterministic path for structured TOS text / spreadsheets — responds in < 50ms
+      if (prepared.extractedText) {
+        const fastEntries = parseTOSTextLocally(prepared.extractedText);
+        if (fastEntries.length > 0) {
+          res.json({
+            fileName: prepared.resolvedFileName,
+            entries: fastEntries,
+            mode: 'instant',
+          });
+          return;
+        }
+      }
+
       const ai = getGeminiClient();
 
       const promptText = `You are an academic Table of Specifications (TOS) parser for Barobo National High School (SUKOD Portal).
@@ -780,6 +1003,7 @@ ${prepared.extractedText ? `\n--- TOS DOCUMENT CONTENT ---\n${prepared.extracted
         model: 'gemini-4-hydrogen',
         contents: { parts },
         config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
