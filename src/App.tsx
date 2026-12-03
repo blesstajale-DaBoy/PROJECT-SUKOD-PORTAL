@@ -1954,7 +1954,6 @@ export default function App() {
       <GrenadeLoginScreen
         schoolName={schoolName}
         schoolYear={schoolYear}
-        onUpdateSchoolIdentity={handleChangeSchoolIdentity}
         accounts={accounts}
         students={students}
         availableSubjects={allAvailableSubjects}
@@ -2025,7 +2024,7 @@ export default function App() {
                     >
                       {schoolName} · {schoolYear}
                     </span>
-                    {!isStudentMode && (
+                    {isSuperAdmin && (
                       <button
                         type="button"
                         onClick={() => {
@@ -2033,7 +2032,7 @@ export default function App() {
                           setSidebarSchoolYearDraft(schoolYear);
                           setEditingSidebarSchool((prev) => !prev);
                         }}
-                        title="Edit School Name & School Year"
+                        title="Edit School Name & School Year (Admin Only)"
                         aria-label="Edit School Name and School Year"
                         className="p-0.5 text-stone-400 hover:text-[#661224] rounded shrink-0 cursor-pointer"
                       >
@@ -2053,7 +2052,7 @@ export default function App() {
               </button>
             </div>
 
-            {editingSidebarSchool && !isStudentMode && (
+            {editingSidebarSchool && isSuperAdmin && (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -2700,6 +2699,21 @@ export default function App() {
 
       {/* ==================== MAIN CONTENT WORKSPACE ==================== */}
       <div className="flex-1 flex flex-col min-w-0">
+        {/* Welcome Banner Above SUKOD Portal */}
+        <div className="no-print bg-[#661224] text-white border-b border-[#C99422]/60 px-3 sm:px-5 lg:px-7 py-2">
+          <div className="max-w-[1600px] mx-auto flex flex-col sm:flex-row sm:items-center gap-0.5 sm:gap-2.5">
+            <span className="text-[11px] font-extrabold uppercase tracking-[0.18em] text-[#FBF1D6] shrink-0">
+              Welcome
+            </span>
+            <span className="hidden sm:inline text-[#C99422]" aria-hidden="true">
+              ·
+            </span>
+            <p className="text-[11px] sm:text-xs text-rose-100/95 leading-snug">
+              Welcome to the <strong className="text-white font-semibold">SUKOD Portal</strong> — {schoolName}&apos;s unified online assessment and academic performance monitoring platform supporting Three-Term examinations, real-time item analysis, and data-driven learner achievement.
+            </p>
+          </div>
+        </div>
+
         {/* Top Workspace Header */}
         <header className="no-print sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-stone-200 px-2.5 sm:px-5 lg:px-7 py-2 sm:py-3 flex items-center justify-between gap-1.5 sm:gap-4">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
@@ -2783,11 +2797,7 @@ export default function App() {
         </header>
 
         {/* Main Viewport */}
-        <main
-          className={`print-full flex-1 p-3.5 sm:p-5 lg:p-7 max-w-[1600px] w-full mx-auto space-y-5 sm:space-y-6 ${
-            isStudentMode ? 'pb-8' : 'pb-24 lg:pb-7'
-          }`}
-        >
+        <main className="print-full flex-1 p-3.5 sm:p-5 lg:p-7 max-w-[1600px] w-full mx-auto space-y-5 sm:space-y-6">
           {/* Action Confirmation Toast */}
           {notice && (
             <div className="no-print flex items-center justify-between gap-3 px-4 py-3 bg-[#FEFAEE] border border-[#DFC47F] rounded-md text-xs text-[#6B4605]">
@@ -3271,6 +3281,20 @@ export default function App() {
             </div>
           )}
         </main>
+
+        {/* Official Portal Footer (Admin, Teacher & Student Accounts) */}
+        <footer
+          className={`no-print border-t border-stone-200 bg-white px-4 sm:px-6 lg:px-7 pt-3.5 text-center text-[11px] sm:text-xs text-stone-600 ${
+            isStudentMode ? 'pb-5' : 'pb-20 lg:pb-4'
+          }`}
+        >
+          <p className="max-w-[1600px] mx-auto leading-relaxed">
+            <span className="font-semibold text-[#661224]">{schoolName}</span> · SUKOD (Student Understanding, Knowledge, Outcomes, and Data) Assessment and Academic Performance Monitoring Tool{' '}
+            <span className="font-semibold text-stone-800 whitespace-nowrap">
+              Developed by: Bless T. Tajale
+            </span>
+          </p>
+        </footer>
 
         {/* ==================== MOBILE & TABLET BOTTOM NAVIGATION BAR ==================== */}
         {!isStudentMode && (
