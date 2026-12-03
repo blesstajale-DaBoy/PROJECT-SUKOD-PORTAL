@@ -1,14 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import { Save, X } from 'lucide-react';
 import {
   CIVIL_STATUS_OPTIONS,
   Department,
   IPCRF_RATING_OPTIONS,
-  JHS_GRADE_LEVELS,
   ProficiencyDistribution,
   SectionAssessment,
-  SHS_GRADE_LEVELS,
-  SHS_SUBJECT_CATEGORIES,
   SHSSubjectCategory,
   TeacherProfile,
   TermOption,
@@ -20,10 +17,15 @@ interface EditSectionModalProps {
   record: SectionAssessment | null;
   isNew?: boolean;
   defaultSubjectHeader?: string;
+  defaultDepartment?: Department;
+  defaultGradeLevel?: string;
+  defaultShsCategory?: SHSSubjectCategory;
   defaultTeacherId?: string;
   defaultTeacherName?: string;
   defaultTeacherProfile?: TeacherProfile;
   defaultTerm?: TermOption;
+  defaultSchoolYear?: string;
+  defaultSection?: string;
   onClose: () => void;
   onSave: (record: SectionAssessment) => void;
 }
@@ -40,29 +42,37 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
   record,
   isNew = false,
   defaultSubjectHeader = 'ENGLISH - 7',
+  defaultDepartment,
+  defaultGradeLevel,
+  defaultShsCategory,
   defaultTeacherId = 'teacher-english',
   defaultTeacherName = '',
   defaultTeacherProfile,
   defaultTerm = 'Term 1',
+  defaultSchoolYear = SCHOOL_YEAR,
+  defaultSection = '',
   onClose,
   onSave,
 }) => {
-  const initialSubjectHeader = record?.subjectHeader || defaultSubjectHeader;
-  const parts = initialSubjectHeader.split('-').map((s) => s.trim());
-  const initialGrade = record?.gradeLevel || (parts[1] ? `Grade ${parts[1]}` : 'Grade 7');
-  const initialDept: Department =
-    record?.department || inferDepartmentFromGrade(initialGrade);
+  const resolvedSubjectHeader = record?.subjectHeader || defaultSubjectHeader;
+  const parts = resolvedSubjectHeader.split('-').map((s) => s.trim());
+  const resolvedGrade =
+    record?.gradeLevel ||
+    defaultGradeLevel ||
+    (parts[1] ? `Grade ${parts[1].replace(/\D/g, '') || '7'}` : 'Grade 7');
+  const resolvedDept: Department =
+    record?.department || defaultDepartment || inferDepartmentFromGrade(resolvedGrade);
+  const resolvedShsCategory =
+    resolvedDept === 'SHS' ? record?.shsCategory || defaultShsCategory : undefined;
+  const resolvedTerm: TermOption = record?.term || defaultTerm;
+  const resolvedSchoolYear = record?.schoolYear || defaultSchoolYear || SCHOOL_YEAR;
+  const resolvedSubject = record?.subject || parts[0] || resolvedSubjectHeader;
+  const resolvedSection =
+    record?.section ||
+    defaultSection ||
+    `${resolvedGrade.replace(/\D/g, '') || '7'} SECTION`;
 
-  const [department, setDepartment] = useState<Department>(initialDept);
-  const [shsCategory, setShsCategory] = useState<SHSSubjectCategory>(
-    record?.shsCategory || 'Core Subject'
-  );
-  const [subject, setSubject] = useState(record?.subject || parts[0] || 'ENGLISH');
-  const [gradeLevel, setGradeLevel] = useState<string>(initialGrade);
-  const [term, setTerm] = useState<TermOption>(record?.term || defaultTerm);
-  const [section, setSection] = useState(record?.section || '');
-
-  // Teacher Profile (auto-prefills from logged-in teacher when adding new row)
+  // Profile of Subject Teacher
   const [teacherName, setTeacherName] = useState(
     record?.teacherProfile.name || defaultTeacherProfile?.name || defaultTeacherName
   );
@@ -94,40 +104,19 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
       'Very Satisfactory'
   );
 
-  const allowedGrades = useMemo(
-    () => (department === 'SHS' ? [...SHS_GRADE_LEVELS] : [...JHS_GRADE_LEVELS]),
-    [department]
-  );
-
-  const handleDepartmentChange = (nextDept: Department) => {
-    setDepartment(nextDept);
-    if (nextDept === 'SHS' && !SHS_GRADE_LEVELS.includes(gradeLevel as 'Grade 11' | 'Grade 12')) {
-      setGradeLevel('Grade 11');
-    } else if (
-      nextDept === 'JHS' &&
-      !JHS_GRADE_LEVELS.includes(gradeLevel as 'Grade 7' | 'Grade 8' | 'Grade 9' | 'Grade 10')
-    ) {
-      setGradeLevel('Grade 7');
-    }
-  };
-
-  const gradeNum = gradeLevel.replace(/\D/g, '') || (department === 'SHS' ? '11' : '7');
-  const subjectHeader = `${subject.trim().toUpperCase() || 'SUBJECT'} - ${gradeNum}`;
-
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!section.trim()) return;
 
     const savedRecord: SectionAssessment = {
       id: record?.id || `sec-${Date.now()}`,
-      subject: subject.trim().toUpperCase() || 'ENGLISH',
-      department,
-      gradeLevel,
-      shsCategory: department === 'SHS' ? shsCategory : undefined,
-      subjectHeader,
-      term,
-      schoolYear: record?.schoolYear || SCHOOL_YEAR,
-      section: section.trim().toUpperCase(),
+      subject: resolvedSubject.trim().toUpperCase() || 'ENGLISH',
+      department: resolvedDept,
+      gradeLevel: resolvedGrade,
+      shsCategory: resolvedShsCategory,
+      subjectHeader: resolvedSubjectHeader,
+      term: resolvedTerm,
+      schoolYear: resolvedSchoolYear,
+      section: resolvedSection.trim().toUpperCase(),
       teacherId: record?.teacherId || defaultTeacherId,
       teacherProfile: {
         name: teacherName.trim(),
@@ -151,6 +140,7 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
       proficiency: record?.proficiency ?? EMPTY_PROFICIENCY,
       studentSubmissions: record?.studentSubmissions,
       itemResults: record?.itemResults,
+      leastLearnedCompetencies: record?.leastLearnedCompetencies,
       rawUploaded: record?.rawUploaded,
       sourceFileName: record?.sourceFileName,
       updatedAt: new Date().toISOString(),
@@ -164,16 +154,18 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-4">
       <form
         onSubmit={handleSubmit}
-        className="bg-white border border-stone-200 rounded-lg w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden"
+        className="bg-white border border-stone-200 rounded-lg w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden"
       >
         {/* Header */}
         <div className="flex items-start sm:items-center justify-between gap-2 px-4 sm:px-6 py-3.5 sm:py-4 bg-[#661224] text-white border-b-2 border-[#C99422]">
           <div className="min-w-0">
             <h2 className="text-sm sm:text-base font-bold">
-              {isNew ? 'Add New Section Assessment Row' : `Edit Section Assessment Row — ${record?.section}`}
+              {isNew
+                ? 'Add New Section Assessment Row'
+                : `Edit Section Assessment Row — ${record?.section}`}
             </h2>
             <p className="text-[11px] sm:text-xs text-rose-100 mt-0.5">
-              Configure department, subject, grade level, section, and teacher profile for this assessment row.
+              Encode the Profile of Subject Teacher for {resolvedSubjectHeader} · Section {resolvedSection} ({resolvedTerm}, {resolvedSchoolYear}).
             </p>
           </div>
           <button
@@ -186,114 +178,11 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
           </button>
         </div>
 
-        {/* Form Body */}
-        <div className="p-4 sm:p-6 overflow-y-auto space-y-6">
-          {/* 1. Department, Subject & Section */}
+        {/* Form Body — Profile of Subject Teacher Only */}
+        <div className="p-4 sm:p-6 overflow-y-auto space-y-5">
           <div>
             <h3 className="text-xs font-bold text-[#661224] tracking-wide mb-3">
-              1. Department, Subject &amp; Section
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Department *
-                </label>
-                <select
-                  value={department}
-                  onChange={(e) => handleDepartmentChange(e.target.value as Department)}
-                  className="w-full px-2.5 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                >
-                  <option value="JHS">JHS (Junior High School)</option>
-                  <option value="SHS">SHS (Senior High School)</option>
-                </select>
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Grade Level *
-                </label>
-                <select
-                  value={gradeLevel}
-                  onChange={(e) => setGradeLevel(e.target.value)}
-                  className="w-full px-2.5 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                >
-                  {allowedGrades.map((g) => (
-                    <option key={g} value={g}>
-                      {g}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-stone-600 mb-1">Term *</label>
-                <select
-                  value={term}
-                  onChange={(e) => setTerm(e.target.value as TermOption)}
-                  className="w-full px-2.5 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                >
-                  <option value="Term 1">Term 1</option>
-                  <option value="Term 2">Term 2</option>
-                  <option value="Term 3">Term 3</option>
-                </select>
-              </div>
-
-              {/* Conditional SHS Subject Category */}
-              {department === 'SHS' && (
-                <div className="sm:col-span-6">
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Subject&apos;s Category (Senior High School) *
-                  </label>
-                  <select
-                    value={shsCategory}
-                    onChange={(e) =>
-                      setShsCategory(e.target.value as SHSSubjectCategory)
-                    }
-                    className="w-full px-2.5 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                  >
-                    {SHS_SUBJECT_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div className="sm:col-span-3">
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Subject Name *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={subject}
-                  onChange={(e) => setSubject(e.target.value)}
-                  placeholder={department === 'SHS' ? 'e.g. ORAL COMMUNICATION' : 'e.g. ENGLISH'}
-                  className="w-full px-2.5 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-
-              <div className="sm:col-span-3">
-                <label className="block text-xs font-medium text-stone-600 mb-1">
-                  Section *
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder={department === 'SHS' ? 'e.g. 11 HUMSS-A' : 'e.g. 7 ALAS-AS'}
-                  value={section}
-                  onChange={(e) => setSection(e.target.value)}
-                  className="w-full px-2.5 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* 2. Profile of Subject Teacher */}
-          <div>
-            <h3 className="text-xs font-bold text-[#661224] tracking-wide mb-3">
-              2. Profile of Subject Teacher
+              Profile of Subject Teacher
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
               <div className="sm:col-span-3">
@@ -372,7 +261,6 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
                 />
               </div>
 
-              {/* Editable IPCRF School Year + Rating Dropdown */}
               <div className="sm:col-span-3">
                 <label className="block text-xs font-medium text-stone-600 mb-1">
                   IPCRF School Year
@@ -404,13 +292,12 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
               </div>
             </div>
           </div>
-
         </div>
 
         {/* Footer */}
         <div className="px-4 sm:px-6 py-3.5 bg-[#FAF8F8] border-t border-stone-200 flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] text-stone-500">
-            Sheet: <strong className="text-[#661224]">{subjectHeader}</strong> · {term}
+            Sheet: <strong className="text-[#661224]">{resolvedSubjectHeader}</strong> · {resolvedTerm} · {resolvedSchoolYear}
           </span>
           <div className="flex items-center gap-2 w-full sm:w-auto">
             <button

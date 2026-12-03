@@ -434,7 +434,7 @@ export const UploadExcelModal: React.FC<UploadExcelModalProps> = ({
                             {m.totalNOfTakers}
                           </td>
                           <td className="border-t border-stone-200 px-3 py-2 text-right font-mono tabular-nums bg-[#FEFAEE] text-[#93640C] font-semibold">
-                            {formatPct(m.pScore)}
+                            {m.pScore.toFixed(2)}
                           </td>
                           <td className="border-t border-stone-200 px-3 py-2 text-right font-mono tabular-nums">
                             {m.skewness.toFixed(2)}

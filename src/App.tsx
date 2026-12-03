@@ -5,6 +5,7 @@ import {
   BarChart3,
   BookOpenCheck,
   Building2,
+  Check,
   CheckCircle2,
   ClipboardCheck,
   Download,
@@ -14,22 +15,26 @@ import {
   Layers,
   LogOut,
   Menu,
+  Pencil,
   Plus,
   RotateCcw,
   Settings,
   ShieldAlert,
   ShieldCheck,
   Table2,
+  Trash2,
   Upload,
   UserCheck,
   Users,
   X,
 } from 'lucide-react';
 import {
+  Department,
   ExamActivityLog,
   ExamScheduleConfig,
   RetakeRequest,
   SectionAssessment,
+  SHSSubjectCategory,
   StudentExamSubmission,
   StudentRecord,
   SubjectExamPackage,
@@ -61,6 +66,7 @@ import {
 } from './components/SuperAdminSystemView';
 import { StudentExamPortalView } from './components/StudentExamPortalView';
 import { TeacherStudentScoresView } from './components/TeacherStudentScoresView';
+import { TeacherDepartmentSetupView } from './components/TeacherDepartmentSetupView';
 import { GrenadeLoginScreen } from './components/GrenadeLoginScreen';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { auth } from './firebase';
@@ -87,6 +93,7 @@ import {
   computeSchoolSummary,
   computeSectionStatsFromStudents,
   formatPct,
+  formatSubjectDisplayTitle,
   inferDepartmentFromGrade,
   round2,
 } from './utils/calculations';
@@ -115,6 +122,7 @@ const STUDENT_PORTAL_PLACEHOLDER: UserAccount = {
 
 type ActiveViewTab =
   | 'results'
+  | 'department_setup'
   | 'student_scores'
   | 'pending'
   | 'tos_questionnaire'
@@ -224,6 +232,7 @@ export default function App() {
 
   const [activeAccountId, setActiveAccountId] = useState<string>(SEED_ACCOUNTS[0].id);
   const [selectedTerm, setSelectedTerm] = useState<TermOption>('Term 1');
+  const [sheetTermFilter, setSheetTermFilter] = useState<TermOption | 'ALL'>('Term 1');
   const [activeTab, setActiveTab] = useState<ActiveViewTab>('results');
   const [questionnaireSubTab, setQuestionnaireSubTab] = useState<'manual' | 'upload'>(
     'manual'
@@ -231,6 +240,13 @@ export default function App() {
   const [selectedSubjectHeader, setSelectedSubjectHeader] =
     useState<string>('ENGLISH - 7');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Sidebar Assigned Subjects inline edit / delete state
+  const [editingSidebarSubject, setEditingSidebarSubject] = useState<string | null>(null);
+  const [editingSidebarSubjectValue, setEditingSidebarSubjectValue] = useState<string>('');
+  const [confirmDeleteSidebarSubject, setConfirmDeleteSidebarSubject] = useState<string | null>(
+    null
+  );
 
   // Modals
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
@@ -453,25 +469,34 @@ export default function App() {
     [assessments, selectedTerm]
   );
 
-  // Teacher Account records: strictly scoped to assigned subjects
+  // Teacher Account records across ALL terms: strictly isolated to this teacher's own account
+  const teacherAllTermRecords = useMemo(() => {
+    if (!isTeacher) return assessments;
+    return assessments.filter((r) => {
+      if (r.teacherId === activeAccount.id) return true;
+      const ownedByAnotherTeacher =
+        Boolean(r.teacherId) &&
+        r.teacherId !== activeAccount.id &&
+        accounts.some((a) => a.id === r.teacherId && a.role === 'teacher');
+      return !ownedByAnotherTeacher && activeAccount.assignedSubjects.includes(r.subjectHeader);
+    });
+  }, [assessments, activeAccount, isTeacher, accounts]);
+
+  // Teacher Account records scoped to the selected term
   const teacherRecords = useMemo(() => {
     if (!isTeacher) return termRecords;
-    return termRecords.filter(
-      (r) =>
-        activeAccount.assignedSubjects.includes(r.subjectHeader) ||
-        r.teacherId === activeAccount.id
-    );
-  }, [termRecords, activeAccount, isTeacher]);
+    return teacherAllTermRecords.filter((r) => r.term === selectedTerm);
+  }, [termRecords, teacherAllTermRecords, selectedTerm, isTeacher]);
 
   const visibleSubjectHeaders = useMemo(() => {
-    const source = isSuperAdmin ? termRecords : teacherRecords;
+    const source = isSuperAdmin ? assessments : teacherAllTermRecords;
     const set = new Set<string>();
     if (isTeacher) {
       activeAccount.assignedSubjects.forEach((s) => set.add(s));
     }
     source.forEach((r) => set.add(r.subjectHeader));
     return Array.from(set).sort();
-  }, [activeAccount, isSuperAdmin, isTeacher, termRecords, teacherRecords]);
+  }, [activeAccount, isSuperAdmin, isTeacher, assessments, teacherAllTermRecords]);
 
   useEffect(() => {
     if (
@@ -709,6 +734,289 @@ export default function App() {
     setNotice('Section assessment record removed.');
   };
 
+  const handleTeacherSaveSubjectAndSection = (payload: {
+    department: Department;
+    shsCategory?: SHSSubjectCategory;
+    gradeLevel: string;
+    term: TermOption;
+    schoolYear: string;
+    subject: string;
+    section: string;
+  }) => {
+    const gradeNum =
+      payload.gradeLevel.replace(/\D/g, '') || (payload.department === 'SHS' ? '11' : '7');
+    const cleanSubjectRaw = payload.subject.trim().toUpperCase();
+    const subjectHeader = new RegExp(`\\b${gradeNum}\\b`).test(cleanSubjectRaw)
+      ? cleanSubjectRaw
+      : `${cleanSubjectRaw} - ${gradeNum}`;
+    const cleanSection = payload.section.trim().toUpperCase();
+    const cleanSy = payload.schoolYear.trim() || schoolYear;
+
+    if (cleanSy !== schoolYear) {
+      setSchoolYear(cleanSy);
+      runCloudSync((user) => syncSchoolYearToCloud(cleanSy, user));
+    }
+
+    // Update ONLY this teacher's own account (never revealed to other teacher accounts)
+    const nextAssigned = activeAccount.assignedSubjects.includes(subjectHeader)
+      ? activeAccount.assignedSubjects
+      : [...activeAccount.assignedSubjects, subjectHeader];
+
+    const updatedAccount: UserAccount = {
+      ...activeAccount,
+      department: payload.department,
+      assignedSubjects: nextAssigned,
+      subjectMeta: {
+        ...(activeAccount.subjectMeta || {}),
+        [subjectHeader]: {
+          department: payload.department,
+          gradeLevel: payload.gradeLevel,
+          shsCategory: payload.department === 'SHS' ? payload.shsCategory : undefined,
+          schoolYear: cleanSy,
+        },
+      },
+    };
+
+    setAccounts((prev) =>
+      prev.map((a) => (a.id === updatedAccount.id ? updatedAccount : a))
+    );
+    runCloudSync((user) => syncAccountToCloud(updatedAccount, user));
+
+    // Create a private teacher-owned section row so it reflects automatically in Profile of Subject Teachers
+    const existingRow = latestWorkspaceRef.current.assessments.find(
+      (r) =>
+        r.teacherId === activeAccount.id &&
+        r.subjectHeader === subjectHeader &&
+        r.section.toUpperCase() === cleanSection &&
+        r.term === payload.term
+    );
+
+    if (!existingRow) {
+      const newRecord: SectionAssessment = {
+        id: sanitizeFirestoreId(`sec-${Date.now()}`, 'sec'),
+        subject: cleanSubjectRaw,
+        department: payload.department,
+        gradeLevel: payload.gradeLevel,
+        shsCategory: payload.department === 'SHS' ? payload.shsCategory : undefined,
+        subjectHeader,
+        term: payload.term,
+        schoolYear: cleanSy,
+        section: cleanSection,
+        teacherId: activeAccount.id,
+        teacherProfile: {
+          name: activeAccount.profile?.name || activeAccount.name,
+          age: activeAccount.profile?.age || '',
+          sex: activeAccount.profile?.sex || '',
+          civilStatus: activeAccount.profile?.civilStatus || 'Single',
+          educationalAttainment: activeAccount.profile?.educationalAttainment || '',
+          position: activeAccount.profile?.position || '',
+          ipcrfSchoolYear: activeAccount.profile?.ipcrfSchoolYear || 'SY 2025-2026',
+          ipcrfRating: activeAccount.profile?.ipcrfRating || 'Very Satisfactory',
+        },
+        examStatus: 'pending',
+        totalItems: 50,
+        actualTakers: 0,
+        minScore: 0,
+        maxScore: 0,
+        average: 0,
+        median: 0,
+        stdDeviation: 0,
+        mps: 0,
+        proficiency: {
+          highlyProficient: { male: 0, female: 0 },
+          proficient: { male: 0, female: 0 },
+          nearlyProficient: { male: 0, female: 0 },
+          lowProficient: { male: 0, female: 0 },
+          notProficient: { male: 0, female: 0 },
+        },
+        updatedAt: new Date().toISOString(),
+      };
+      setAssessments((prev) => [...prev, newRecord]);
+      runCloudSync((user) => syncAssessmentToCloud(newRecord, user));
+    }
+
+    setSelectedTerm(payload.term);
+    setSheetTermFilter(payload.term);
+    setSelectedSubjectHeader(subjectHeader);
+    setNotice(
+      `Saved ${formatSubjectDisplayTitle(
+        subjectHeader,
+        payload.department,
+        payload.shsCategory
+      )} · Section ${cleanSection} (${payload.term}, ${cleanSy}) privately to your Teacher account.`
+    );
+  };
+
+  const handleRenameAssignedSubject = (
+    oldSubjectHeader: string,
+    nextConfig: {
+      subject: string;
+      department?: Department;
+      gradeLevel?: string;
+      shsCategory?: SHSSubjectCategory;
+      term?: TermOption;
+      schoolYear?: string;
+    }
+  ) => {
+    const cleanInput = nextConfig.subject.trim().toUpperCase();
+    if (!cleanInput) return;
+
+    const existingSample = latestWorkspaceRef.current.assessments.find(
+      (r) =>
+        r.subjectHeader === oldSubjectHeader &&
+        (isSuperAdmin || r.teacherId === activeAccount.id)
+    );
+    const resolvedGrade =
+      nextConfig.gradeLevel ||
+      activeAccount.subjectMeta?.[oldSubjectHeader]?.gradeLevel ||
+      existingSample?.gradeLevel ||
+      `Grade ${oldSubjectHeader.match(/(7|8|9|10|11|12)\b/)?.[1] || '7'}`;
+    const resolvedDept =
+      nextConfig.department ||
+      activeAccount.subjectMeta?.[oldSubjectHeader]?.department ||
+      existingSample?.department ||
+      inferDepartmentFromGrade(resolvedGrade);
+    const resolvedShsCat =
+      resolvedDept === 'SHS'
+        ? nextConfig.shsCategory ||
+          activeAccount.subjectMeta?.[oldSubjectHeader]?.shsCategory ||
+          existingSample?.shsCategory
+        : undefined;
+    const gradeNum = resolvedGrade.replace(/\D/g, '') || (resolvedDept === 'SHS' ? '11' : '7');
+    const newSubjectHeader = new RegExp(`\\b${gradeNum}\\b`).test(cleanInput)
+      ? cleanInput
+      : `${cleanInput} - ${gradeNum}`;
+    const newSubjectName = cleanInput.split('-')[0].trim() || cleanInput;
+    const resolvedSy = nextConfig.schoolYear || schoolYear;
+
+    // Update account(s)
+    const updatedAccounts: UserAccount[] = [];
+    setAccounts((prev) =>
+      prev.map((acc) => {
+        if (!isSuperAdmin && acc.id !== activeAccount.id) return acc;
+        if (!acc.assignedSubjects.includes(oldSubjectHeader) && acc.id !== activeAccount.id) {
+          return acc;
+        }
+        const nextSubjects = Array.from(
+          new Set(
+            acc.assignedSubjects.map((s) =>
+              s === oldSubjectHeader ? newSubjectHeader : s
+            )
+          )
+        );
+        const nextMeta = { ...(acc.subjectMeta || {}) };
+        delete nextMeta[oldSubjectHeader];
+        nextMeta[newSubjectHeader] = {
+          department: resolvedDept,
+          gradeLevel: resolvedGrade,
+          shsCategory: resolvedShsCat,
+          schoolYear: resolvedSy,
+        };
+        const updatedAcc: UserAccount = {
+          ...acc,
+          assignedSubjects: nextSubjects,
+          subjectMeta: nextMeta,
+        };
+        updatedAccounts.push(updatedAcc);
+        return updatedAcc;
+      })
+    );
+
+    // Update assessments owned by this teacher (or all matching if Super Admin)
+    const updatedAssessments: SectionAssessment[] = [];
+    setAssessments((prev) =>
+      prev.map((rec) => {
+        if (rec.subjectHeader !== oldSubjectHeader) return rec;
+        if (!isSuperAdmin && rec.teacherId && rec.teacherId !== activeAccount.id) {
+          return rec;
+        }
+        const nextRec: SectionAssessment = {
+          ...rec,
+          subject: newSubjectName,
+          subjectHeader: newSubjectHeader,
+          department: resolvedDept,
+          gradeLevel: resolvedGrade,
+          shsCategory: resolvedShsCat,
+          schoolYear: resolvedSy,
+          updatedAt: new Date().toISOString(),
+        };
+        updatedAssessments.push(nextRec);
+        return nextRec;
+      })
+    );
+
+    // Update exam packages
+    const updatedPackages: SubjectExamPackage[] = [];
+    setExamPackages((prev) =>
+      prev.map((pkg) => {
+        if (pkg.subjectHeader !== oldSubjectHeader) return pkg;
+        const nextPkg: SubjectExamPackage = {
+          ...pkg,
+          subject: newSubjectName,
+          subjectHeader: newSubjectHeader,
+          department: resolvedDept,
+          gradeLevel: resolvedGrade,
+          shsCategory: resolvedShsCat,
+          updatedAt: new Date().toISOString(),
+        };
+        updatedPackages.push(nextPkg);
+        return nextPkg;
+      })
+    );
+
+    runCloudSync(async (user) => {
+      for (const acc of updatedAccounts) await syncAccountToCloud(acc, user);
+      for (const rec of updatedAssessments) await syncAssessmentToCloud(rec, user);
+      for (const pkg of updatedPackages) await syncExamPackageToCloud(pkg, user);
+    });
+
+    if (selectedSubjectHeader === oldSubjectHeader) {
+      setSelectedSubjectHeader(newSubjectHeader);
+    }
+    setNotice(`Updated assigned subject "${oldSubjectHeader}" to "${newSubjectHeader}".`);
+  };
+
+  const handleDeleteAssignedSubject = (subjectHeader: string) => {
+    const updatedAccounts: UserAccount[] = [];
+    setAccounts((prev) =>
+      prev.map((acc) => {
+        if (!isSuperAdmin && acc.id !== activeAccount.id) return acc;
+        if (!acc.assignedSubjects.includes(subjectHeader)) return acc;
+        const nextMeta = { ...(acc.subjectMeta || {}) };
+        delete nextMeta[subjectHeader];
+        const nextAcc: UserAccount = {
+          ...acc,
+          assignedSubjects: acc.assignedSubjects.filter((s) => s !== subjectHeader),
+          subjectMeta: nextMeta,
+        };
+        updatedAccounts.push(nextAcc);
+        return nextAcc;
+      })
+    );
+
+    const idsToDelete: string[] = [];
+    setAssessments((prev) =>
+      prev.filter((rec) => {
+        const isMatch =
+          rec.subjectHeader === subjectHeader &&
+          (isSuperAdmin || !rec.teacherId || rec.teacherId === activeAccount.id);
+        if (isMatch) {
+          idsToDelete.push(rec.id);
+          return false;
+        }
+        return true;
+      })
+    );
+
+    runCloudSync(async (user) => {
+      for (const acc of updatedAccounts) await syncAccountToCloud(acc, user);
+      for (const id of idsToDelete) await deleteAssessmentFromCloud(id);
+    });
+
+    setConfirmDeleteSidebarSubject(null);
+    setNotice(`Deleted assigned subject "${subjectHeader}" and its section rows.`);
+  };
+
   const handleSaveExamPackage = (pkg: SubjectExamPackage) => {
     const normalized: SubjectExamPackage = {
       ...pkg,
@@ -725,7 +1033,29 @@ export default function App() {
       }
       return [...prev, normalized];
     });
-    runCloudSync((user) => syncExamPackageToCloud(normalized, user));
+    if (normalized.targetItemCount && normalized.targetItemCount > 0) {
+      const updatedRows: SectionAssessment[] = [];
+      setAssessments((prev) =>
+        prev.map((r) => {
+          if (
+            r.subjectHeader === normalized.subjectHeader &&
+            r.term === normalized.term &&
+            r.totalItems !== normalized.targetItemCount
+          ) {
+            const nextRow = { ...r, totalItems: normalized.targetItemCount! };
+            updatedRows.push(nextRow);
+            return nextRow;
+          }
+          return r;
+        })
+      );
+      runCloudSync(async (user) => {
+        await syncExamPackageToCloud(normalized, user);
+        for (const r of updatedRows) await syncAssessmentToCloud(r, user);
+      });
+    } else {
+      runCloudSync((user) => syncExamPackageToCloud(normalized, user));
+    }
     setNotice(
       `Saved Test Questionnaire & TOS for ${normalized.subjectHeader} (${normalized.term}) with original item sequence preserved.`
     );
@@ -1041,18 +1371,36 @@ export default function App() {
     return pool.filter((r) => r.subjectHeader === selectedSubjectHeader);
   }, [isSuperAdmin, termRecords, teacherRecords, selectedSubjectHeader]);
 
+  const activeSubjectAllTermRecords = useMemo(() => {
+    const pool = isSuperAdmin ? assessments : teacherAllTermRecords;
+    return pool.filter((r) => r.subjectHeader === selectedSubjectHeader);
+  }, [isSuperAdmin, assessments, teacherAllTermRecords, selectedSubjectHeader]);
+
   const activeSubjectMeta = useMemo(() => {
+    const accountMeta = activeAccount.subjectMeta?.[selectedSubjectHeader];
     const sample =
       activeSubjectRecords[0] ||
+      activeSubjectAllTermRecords[0] ||
       assessments.find((r) => r.subjectHeader === selectedSubjectHeader);
     const gradeNum = selectedSubjectHeader.match(/(7|8|9|10|11|12)\b/)?.[1] || '7';
-    const gradeLevel = sample?.gradeLevel || `Grade ${gradeNum}`;
+    const gradeLevel = accountMeta?.gradeLevel || sample?.gradeLevel || `Grade ${gradeNum}`;
+    const department =
+      accountMeta?.department || sample?.department || inferDepartmentFromGrade(gradeLevel);
     return {
-      department: sample?.department || inferDepartmentFromGrade(gradeLevel),
+      department,
       gradeLevel,
-      shsCategory: sample?.shsCategory,
+      shsCategory:
+        department === 'SHS' ? accountMeta?.shsCategory || sample?.shsCategory : undefined,
+      schoolYear: accountMeta?.schoolYear || sample?.schoolYear || schoolYear,
     };
-  }, [activeSubjectRecords, assessments, selectedSubjectHeader]);
+  }, [
+    activeAccount.subjectMeta,
+    activeSubjectRecords,
+    activeSubjectAllTermRecords,
+    assessments,
+    selectedSubjectHeader,
+    schoolYear,
+  ]);
 
   const activeExamPackage = useMemo(() => {
     return (
@@ -1136,6 +1484,8 @@ export default function App() {
         return 'Super Admin / Teacher Accounts & Backup';
       return `Super Admin / Subject Sheets / ${selectedSubjectHeader}`;
     }
+    if (activeTab === 'department_setup')
+      return 'Teacher Account / Department, Subject & Section Setup';
     if (activeTab === 'results') return `Teacher Account / ${selectedSubjectHeader}`;
     if (activeTab === 'student_scores')
       return `Teacher Account / Student Exam Scores / ${selectedSubjectHeader}`;
@@ -1324,6 +1674,21 @@ export default function App() {
               </div>
             ) : isTeacher ? (
               <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('department_setup');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    activeTab === 'department_setup'
+                      ? 'bg-[#661224] text-white'
+                      : 'text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  <Building2 className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">Department</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -1594,47 +1959,154 @@ export default function App() {
               </>
             )}
 
-            {/* Assigned / Available Subjects Quick List */}
+            {/* Assigned / Available Subjects Quick List with Edit & Delete Menu */}
             {!isStudentMode && visibleSubjectHeaders.length > 0 && (
               <div className="pt-4 mt-4 border-t border-stone-200">
                 <p className="px-3 text-[11px] font-semibold text-stone-400 mb-1.5">
                   {isSuperAdmin ? 'School Subjects' : 'Assigned Subjects'}
                 </p>
-                <div className="space-y-0.5">
+                <div className="space-y-1">
                   {visibleSubjectHeaders.map((subj) => {
                     const isSelected =
                       selectedSubjectHeader === subj &&
+                      activeTab !== 'department_setup' &&
                       activeTab !== 'pending' &&
                       activeTab !== 'students_schedules' &&
                       activeTab !== 'activity_logs' &&
                       activeTab !== 'super_admin_system' &&
                       !(isSuperAdmin && activeTab === 'results');
+
+                    if (editingSidebarSubject === subj) {
+                      return (
+                        <form
+                          key={subj}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (editingSidebarSubjectValue.trim()) {
+                              handleRenameAssignedSubject(subj, {
+                                subject: editingSidebarSubjectValue.trim(),
+                              });
+                            }
+                            setEditingSidebarSubject(null);
+                          }}
+                          className="flex items-center gap-1 px-2 py-1 bg-[#FAF8F8] border border-[#661224]/30 rounded-md"
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingSidebarSubjectValue}
+                            onChange={(e) => setEditingSidebarSubjectValue(e.target.value)}
+                            aria-label="Edit subject name"
+                            className="flex-1 min-w-0 px-1.5 py-1 text-[11px] bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                          />
+                          <button
+                            type="submit"
+                            title="Save subject name"
+                            className="p-1 text-emerald-700 hover:bg-emerald-50 rounded cursor-pointer"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingSidebarSubject(null)}
+                            title="Cancel edit"
+                            className="p-1 text-stone-500 hover:bg-stone-200 rounded cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </form>
+                      );
+                    }
+
+                    if (confirmDeleteSidebarSubject === subj) {
+                      return (
+                        <div
+                          key={subj}
+                          className="px-2.5 py-1.5 bg-red-50 border border-red-200 rounded-md space-y-1"
+                        >
+                          <p className="text-[11px] font-medium text-red-900 truncate">
+                            Delete {subj}?
+                          </p>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteAssignedSubject(subj)}
+                              className="px-2 py-0.5 text-[10px] font-bold text-white bg-red-700 rounded hover:bg-red-800 cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSidebarSubject(null)}
+                              className="px-2 py-0.5 text-[10px] font-medium text-stone-700 bg-white border border-stone-300 rounded hover:bg-stone-50 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
                     return (
-                      <button
+                      <div
                         key={subj}
-                        type="button"
-                        onClick={() => {
-                          setSelectedSubjectHeader(subj);
-                          if (isSuperAdmin && activeTab === 'results') {
-                            setActiveTab('admin_sheets');
-                          } else if (
-                            activeTab === 'pending' ||
-                            activeTab === 'students_schedules' ||
-                            activeTab === 'activity_logs' ||
-                            activeTab === 'super_admin_system'
-                          ) {
-                            setActiveTab(isSuperAdmin ? 'admin_sheets' : 'results');
-                          }
-                          setMobileMenuOpen(false);
-                        }}
-                        className={`w-full flex items-center justify-between px-3 py-1.5 text-xs rounded-md transition-colors cursor-pointer ${
+                        className={`group flex items-center gap-1 rounded-md transition-colors ${
                           isSelected
-                            ? 'bg-[#FDF5F7] text-[#661224] font-semibold'
+                            ? 'bg-[#FDF5F7] text-[#661224]'
                             : 'text-stone-600 hover:bg-stone-100 hover:text-stone-900'
                         }`}
                       >
-                        <span className="truncate">{subj}</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedSubjectHeader(subj);
+                            if (isSuperAdmin && activeTab === 'results') {
+                              setActiveTab('admin_sheets');
+                            } else if (
+                              activeTab === 'department_setup' ||
+                              activeTab === 'pending' ||
+                              activeTab === 'students_schedules' ||
+                              activeTab === 'activity_logs' ||
+                              activeTab === 'super_admin_system'
+                            ) {
+                              setActiveTab(isSuperAdmin ? 'admin_sheets' : 'results');
+                            }
+                            setMobileMenuOpen(false);
+                          }}
+                          className={`flex-1 min-w-0 text-left px-3 py-1.5 text-xs truncate cursor-pointer ${
+                            isSelected ? 'font-semibold' : ''
+                          }`}
+                        >
+                          {subj}
+                        </button>
+                        <div className="flex items-center pr-1.5 shrink-0">
+                          <button
+                            type="button"
+                            title={`Edit ${subj}`}
+                            aria-label={`Edit ${subj}`}
+                            onClick={() => {
+                              setConfirmDeleteSidebarSubject(null);
+                              setEditingSidebarSubject(subj);
+                              setEditingSidebarSubjectValue(subj);
+                            }}
+                            className="p-1 text-stone-400 hover:text-[#661224] rounded cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            title={`Delete ${subj}`}
+                            aria-label={`Delete ${subj}`}
+                            onClick={() => {
+                              setEditingSidebarSubject(null);
+                              setConfirmDeleteSidebarSubject(subj);
+                            }}
+                            className="p-1 text-stone-400 hover:text-red-700 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
                     );
                   })}
                 </div>
@@ -1744,7 +2216,11 @@ export default function App() {
               <>
                 <select
                   value={selectedTerm}
-                  onChange={(e) => setSelectedTerm(e.target.value as TermOption)}
+                  onChange={(e) => {
+                    const next = e.target.value as TermOption;
+                    setSelectedTerm(next);
+                    setSheetTermFilter(next);
+                  }}
                   aria-label="Select assessment term"
                   className="px-2 sm:px-2.5 py-1.5 text-xs font-medium bg-[#FAF8F8] border border-stone-300 rounded-md text-stone-700 focus:outline-none focus:border-[#661224]"
                 >
@@ -1845,26 +2321,56 @@ export default function App() {
             />
           )}
 
+          {/* ==================== TEACHER: DEPARTMENT, SUBJECT & SECTION SETUP ==================== */}
+          {isTeacher && activeTab === 'department_setup' && (
+            <TeacherDepartmentSetupView
+              activeAccount={activeAccount}
+              schoolYear={schoolYear}
+              selectedTerm={selectedTerm}
+              teacherAssessments={teacherAllTermRecords}
+              onSaveSubjectAndSection={handleTeacherSaveSubjectAndSection}
+              onRenameSubject={handleRenameAssignedSubject}
+              onDeleteSubject={handleDeleteAssignedSubject}
+              onDeleteSection={handleDeleteSection}
+              onOpenSubjectSheet={(subjHeader, t) => {
+                setSelectedSubjectHeader(subjHeader);
+                setSelectedTerm(t);
+                setSheetTermFilter(t);
+                setActiveTab('results');
+              }}
+            />
+          )}
+
           {/* ==================== TEACHER: EXAMINATION RESULTS ==================== */}
           {isTeacher && activeTab === 'results' && (
             <div className="space-y-6">
               <div className="no-print flex flex-wrap items-end justify-between gap-3 sm:gap-4">
                 <div>
                   <h1 className="text-lg sm:text-xl font-bold text-stone-900 tracking-tight">
-                    Teacher Account — Examination Results Summary
+                    Teacher Account — Consolidated Assessment Results
                   </h1>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-stone-500">
                     <span>{activeAccount.name}</span>
                     <span aria-hidden="true">·</span>
-                    <span>Assigned: {activeAccount.assignedSubjects.join(', ')}</span>
+                    <span>
+                      Assigned: {activeAccount.assignedSubjects.join(', ') || 'None yet'}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <span>
-                      {selectedTerm} ({schoolYear})
+                      {selectedTerm} ({activeSubjectMeta.schoolYear || schoolYear})
                     </span>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('department_setup')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Building2 className="w-3.5 h-3.5" />
+                    Department / Add Subject &amp; Section
+                  </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab('item_analysis')}
@@ -1913,7 +2419,7 @@ export default function App() {
                 <div className="px-3.5 sm:px-5 py-3 sm:py-3.5 bg-white">
                   <p className="text-[11px] sm:text-xs text-stone-500">Avg P-Score / Skewness</p>
                   <p className="mt-1 text-lg sm:text-xl font-bold font-mono tabular-nums text-stone-900">
-                    {formatPct(teacherSummary.avgPScore, 1)} /{' '}
+                    {teacherSummary.avgPScore.toFixed(2)} /{' '}
                     {teacherSummary.avgSkewness.toFixed(2)}
                   </p>
                 </div>
@@ -1941,8 +2447,17 @@ export default function App() {
               <OfficialAssessmentTable
                 subjectHeader={selectedSubjectHeader}
                 term={selectedTerm}
-                schoolYear={schoolYear}
-                records={activeSubjectRecords}
+                schoolYear={activeSubjectMeta.schoolYear || schoolYear}
+                records={activeSubjectAllTermRecords}
+                examPackages={examPackages}
+                department={activeSubjectMeta.department}
+                shsCategory={activeSubjectMeta.shsCategory}
+                selectedTermFilter={sheetTermFilter}
+                onChangeTermFilter={(next) => {
+                  setSheetTermFilter(next);
+                  if (next !== 'ALL') setSelectedTerm(next);
+                }}
+                showGraph={true}
                 canEdit={true}
                 onEditSection={(rec) =>
                   setEditModalState({ open: true, record: rec, isNew: false })
@@ -2153,8 +2668,13 @@ export default function App() {
               </div>
 
               <AdminConsolidatedView
-                records={termRecords}
+                records={assessments}
+                examPackages={examPackages}
                 term={selectedTerm}
+                onChangeTerm={(next) => {
+                  setSelectedTerm(next);
+                  setSheetTermFilter(next);
+                }}
                 schoolYear={schoolYear}
                 onEditSection={(rec) =>
                   setEditModalState({ open: true, record: rec, isNew: false })
@@ -2199,8 +2719,17 @@ export default function App() {
               <OfficialAssessmentTable
                 subjectHeader={selectedSubjectHeader}
                 term={selectedTerm}
-                schoolYear={schoolYear}
-                records={activeSubjectRecords}
+                schoolYear={activeSubjectMeta.schoolYear || schoolYear}
+                records={activeSubjectAllTermRecords}
+                examPackages={examPackages}
+                department={activeSubjectMeta.department}
+                shsCategory={activeSubjectMeta.shsCategory}
+                selectedTermFilter={sheetTermFilter}
+                onChangeTermFilter={(next) => {
+                  setSheetTermFilter(next);
+                  if (next !== 'ALL') setSelectedTerm(next);
+                }}
+                showGraph={true}
                 canEdit={true}
                 onEditSection={(rec) =>
                   setEditModalState({ open: true, record: rec, isNew: false })
@@ -2391,10 +2920,15 @@ export default function App() {
           record={editModalState.record}
           isNew={editModalState.isNew}
           defaultSubjectHeader={selectedSubjectHeader}
+          defaultDepartment={activeSubjectMeta.department}
+          defaultGradeLevel={activeSubjectMeta.gradeLevel}
+          defaultShsCategory={activeSubjectMeta.shsCategory}
           defaultTeacherId={activeAccount.id}
           defaultTeacherName={activeAccount.role === 'teacher' ? activeAccount.name : ''}
           defaultTeacherProfile={activeAccount.profile}
           defaultTerm={selectedTerm}
+          defaultSchoolYear={activeSubjectMeta.schoolYear || schoolYear}
+          defaultSection={activeSubjectRecords[0]?.section || ''}
           onClose={() =>
             setEditModalState({ open: false, record: null, isNew: false })
           }

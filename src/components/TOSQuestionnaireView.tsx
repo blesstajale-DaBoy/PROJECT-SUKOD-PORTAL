@@ -126,6 +126,20 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
 
   const currentTos = examPackage?.tosEntries ?? [];
   const currentQuestions = examPackage?.questions ?? [];
+  const [targetItemCountInput, setTargetItemCountInput] = useState<string>(
+    String(examPackage?.targetItemCount ?? Math.max(currentQuestions.length, 50))
+  );
+
+  useEffect(() => {
+    setTargetItemCountInput(
+      String(examPackage?.targetItemCount ?? Math.max(currentQuestions.length, 50))
+    );
+  }, [examPackage?.id, examPackage?.targetItemCount, currentQuestions.length]);
+
+  const effectiveTargetItemCount = Math.max(
+    1,
+    Number(examPackage?.targetItemCount ?? targetItemCountInput) || 50
+  );
 
   const upsertPackage = (patch: Partial<SubjectExamPackage>) => {
     const subj = subjectHeader.split('-')[0]?.trim() || subjectHeader;
@@ -137,6 +151,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       gradeLevel,
       shsCategory,
       term,
+      targetItemCount: examPackage?.targetItemCount,
       tosEntries: currentTos,
       tosSourceName: examPackage?.tosSourceName,
       questions: currentQuestions,
@@ -145,6 +160,13 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       ...patch,
     };
     onSavePackage(pkg);
+  };
+
+  const handleSaveTargetItemCount = (nextCount: number) => {
+    const clamped = Math.max(1, Math.min(200, Math.round(nextCount)));
+    setTargetItemCountInput(String(clamped));
+    upsertPackage({ targetItemCount: clamped });
+    setManualSuccess(`Target Test Items set to ${clamped} items for ${subjectHeader} (${term}).`);
   };
 
   // ==================== MANUAL QUESTION ENCODING ====================
@@ -529,6 +551,92 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           <span>
             <strong>Original Order vs. Exam Display:</strong> Each encoded or uploaded question keeps its permanent <strong>Original Item #</strong> for <strong>Item Analysis</strong>. During exams, questions display in randomized order per student without affecting Item Analysis.
           </span>
+        </div>
+      </div>
+
+      {/* Test Item Configuration Menu */}
+      <div className="bg-white border border-stone-200 rounded-lg p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xs sm:text-sm font-bold text-[#661224]">
+              Test Item Menu — Set Number of Test Items
+            </h2>
+            <p className="text-[11px] text-stone-500">
+              Choose or encode the total number of test items for {subjectHeader} ({term}).
+            </p>
+          </div>
+          <div className="text-xs font-mono tabular-nums font-semibold text-stone-800">
+            Encoded:{' '}
+            <span className="text-[#661224]">{currentQuestions.length}</span> /{' '}
+            <span>{effectiveTargetItemCount}</span> items
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-stone-100 rounded-md border border-stone-200">
+            {[10, 20, 30, 40, 50, 60].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => handleSaveTargetItemCount(preset)}
+                className={`px-2.5 py-1 text-xs font-mono font-semibold rounded transition-colors cursor-pointer ${
+                  effectiveTargetItemCount === preset
+                    ? 'bg-[#661224] text-white'
+                    : 'text-stone-700 hover:bg-white'
+                }`}
+              >
+                {preset} Items
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="custom-test-items" className="text-xs font-medium text-stone-600">
+              Custom:
+            </label>
+            <input
+              id="custom-test-items"
+              type="number"
+              min={1}
+              max={200}
+              value={targetItemCountInput}
+              onChange={(e) => setTargetItemCountInput(e.target.value)}
+              className="w-20 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const parsed = parseInt(targetItemCountInput, 10);
+                if (!Number.isNaN(parsed) && parsed > 0) {
+                  handleSaveTargetItemCount(parsed);
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors cursor-pointer"
+            >
+              Set Items
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <div className="w-full h-1.5 bg-stone-200 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-[#661224] transition-all duration-200"
+              style={{
+                width: `${Math.min(
+                  100,
+                  Math.round((currentQuestions.length / effectiveTargetItemCount) * 100)
+                )}%`,
+              }}
+            />
+          </div>
+          <p className="text-[11px] text-stone-500">
+            {currentQuestions.length >= effectiveTargetItemCount
+              ? `Target reached (${currentQuestions.length} of ${effectiveTargetItemCount} items encoded).`
+              : `${effectiveTargetItemCount - currentQuestions.length} item${
+                  effectiveTargetItemCount - currentQuestions.length === 1 ? '' : 's'
+                } remaining to reach your ${effectiveTargetItemCount}-item target.`}
+          </p>
         </div>
       </div>
 

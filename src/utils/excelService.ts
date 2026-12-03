@@ -839,7 +839,7 @@ export function exportConsolidatedToExcel(
       'SECTION',
       'ACTUAL TAKERS',
       'MPS (%)',
-      'P-SCORE (%)',
+      'P-SCORE',
       'SKEWNESS',
       'PROFICIENCY LEVELS',
       '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '',

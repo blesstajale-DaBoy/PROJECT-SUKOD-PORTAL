@@ -33,6 +33,25 @@ export const SHS_STRAND_OPTIONS = [
 
 export const JHS_GRADE_LEVELS = ['Grade 7', 'Grade 8', 'Grade 9', 'Grade 10'] as const;
 export const SHS_GRADE_LEVELS = ['Grade 11', 'Grade 12'] as const;
+export const ALL_GRADE_LEVELS = [
+  'Grade 7',
+  'Grade 8',
+  'Grade 9',
+  'Grade 10',
+  'Grade 11',
+  'Grade 12',
+] as const;
+
+export const JHS_LEARNING_AREAS = [
+  'ENGLISH',
+  'FILIPINO',
+  'MATHEMATICS',
+  'SCIENCE',
+  'ARAL PAN',
+  'MAPEH',
+  'ESP',
+  'TVE',
+] as const;
 
 export const IPCRF_RATING_OPTIONS = [
   'Outstanding',
@@ -128,6 +147,7 @@ export interface SectionAssessment {
   proficiency: ProficiencyDistribution;
   studentSubmissions?: StudentExamSubmission[];
   itemResults?: Record<number, ItemPerformanceStat>;
+  leastLearnedCompetencies?: string;
   sourceFileName?: string;
   updatedAt: string;
   rawUploaded?: RawUploadedMetrics;
@@ -155,6 +175,14 @@ export interface ComputedSectionMetrics {
   hasRawOverrides: boolean;
 }
 
+export interface SubjectMetaConfig {
+  department: Department;
+  gradeLevel: string;
+  shsCategory?: SHSSubjectCategory;
+  term?: TermOption;
+  schoolYear?: string;
+}
+
 export interface UserAccount {
   id: string;
   name: string;
@@ -165,8 +193,9 @@ export interface UserAccount {
   adviserGradeLevel?: string;
   adviserStrand?: string;
   assignedSubjects: string[];
+  subjectMeta?: Record<string, SubjectMetaConfig>;
   email?: string;
-  passwordHash?: string; // Salted scrypt hash generated server-side
+  passwordHash?: string; // Salted PBKDF2/scrypt hash
   passwordUpdatedAt?: string;
   profile?: TeacherProfile;
 }
@@ -329,6 +358,7 @@ export interface SubjectExamPackage {
   tosEntries: TOSEntry[];
   tosSourceName?: string;
   questions: ExamQuestion[];
+  targetItemCount?: number;
   questionnaireSourceName?: string;
   updatedAt: string;
 }

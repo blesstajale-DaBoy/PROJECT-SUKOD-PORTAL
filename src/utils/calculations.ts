@@ -1,16 +1,20 @@
 import {
+  ALL_GRADE_LEVELS,
   CompetencyAnalysisRow,
   ComputedProficiencyBand,
   ComputedSectionMetrics,
   Department,
   ItemAnalysisRow,
   ItemPerformanceStat,
+  JHS_LEARNING_AREAS,
   MasteryStatus,
   ProficiencyDistribution,
   SchoolConsolidatedSummary,
   SectionAssessment,
+  SHSSubjectCategory,
   StudentExamSubmission,
   SubjectExamPackage,
+  TermOption,
 } from '../types/assessment';
 
 export const PROFICIENCY_BAND_META: Array<{
@@ -79,13 +83,100 @@ export function getMasteryLabel(status: MasteryStatus): string {
   }
 }
 
+export interface PScoreWeights {
+  highlyProficient: number;
+  proficient: number;
+  nearlyProficient: number;
+  lowProficient: number;
+  notProficient: number;
+}
+
+/**
+ * Returns official Barobo NHS P-SCORE multipliers based on total number of test items:
+ * - 30 items: HP×28, P×25, NP×19, LP×11, NotP×3
+ * - 50 items: HP×48, P×41, NP×31, LP×19, NotP×6
+ * - 60 items: HP×58, P×49, NP×37, LP×20, NotP×7
+ * For other custom item counts, scales proportionally using standard band midpoints.
+ */
+export function getPScoreWeights(totalItems?: number): PScoreWeights {
+  const items = Number(totalItems) || 50;
+  if (items === 30) {
+    return {
+      highlyProficient: 28,
+      proficient: 25,
+      nearlyProficient: 19,
+      lowProficient: 11,
+      notProficient: 3,
+    };
+  }
+  if (items === 50) {
+    return {
+      highlyProficient: 48,
+      proficient: 41,
+      nearlyProficient: 31,
+      lowProficient: 19,
+      notProficient: 6,
+    };
+  }
+  if (items === 60) {
+    return {
+      highlyProficient: 58,
+      proficient: 49,
+      nearlyProficient: 37,
+      lowProficient: 20,
+      notProficient: 7,
+    };
+  }
+  if (items <= 0) {
+    return {
+      highlyProficient: 48,
+      proficient: 41,
+      nearlyProficient: 31,
+      lowProficient: 19,
+      notProficient: 6,
+    };
+  }
+  return {
+    highlyProficient: Math.round(items * 0.95),
+    proficient: Math.round(items * 0.82),
+    nearlyProficient: Math.round(items * 0.62),
+    lowProficient: Math.round(items * 0.37),
+    notProficient: Math.round(items * 0.12),
+  };
+}
+
+/**
+ * Computes weighted P-SCORE from the 5 proficiency band percentages (0–100 scale):
+ * P-SCORE = (HP% / 100)×wHP + (P% / 100)×wP + (NP% / 100)×wNP + (LP% / 100)×wLP + (NotP% / 100)×wNotP
+ */
+export function computeWeightedPScore(
+  bandPcts: {
+    highlyProficient: number;
+    proficient: number;
+    nearlyProficient: number;
+    lowProficient: number;
+    notProficient: number;
+  },
+  totalItems?: number
+): number {
+  const w = getPScoreWeights(totalItems);
+  return (
+    (bandPcts.highlyProficient / 100) * w.highlyProficient +
+    (bandPcts.proficient / 100) * w.proficient +
+    (bandPcts.nearlyProficient / 100) * w.nearlyProficient +
+    (bandPcts.lowProficient / 100) * w.lowProficient +
+    (bandPcts.notProficient / 100) * w.notProficient
+  );
+}
+
 /**
  * Computes all official Barobo NHS SUKOD Portal indicators:
  * - Total N (per level) = Male + Female
  * - Total N of Takers = Sum of (Male + Female) across all 5 proficiency levels
  * - Percentage (%) = (Total N / Sum of all Male & Female students) * 100
  * - Percentage of Total Takers = (Total N of Takers / Actual Takers) * 100
- * - P-SCORE = Sum of percentages of all 5 proficiency levels
+ * - P-SCORE = Weighted sum of the 5 proficiency level percentages based on Test Items
+ *   (30 items: 28/25/19/11/3; 50 items: 48/41/31/19/6; 60 items: 58/49/37/20/7)
  * - SKEWNESS = MPS - P-SCORE
  */
 export function computeSectionMetrics(
@@ -163,7 +254,16 @@ export function computeSectionMetrics(
       ? 100
       : 0;
 
-  const computedPScore = bands.reduce((sum, b) => sum + b.percentage, 0);
+  const computedPScore = computeWeightedPScore(
+    {
+      highlyProficient: bands[0]?.percentage ?? 0,
+      proficient: bands[1]?.percentage ?? 0,
+      nearlyProficient: bands[2]?.percentage ?? 0,
+      lowProficient: bands[3]?.percentage ?? 0,
+      notProficient: bands[4]?.percentage ?? 0,
+    },
+    record.totalItems
+  );
   const pScore =
     useRawUploaded && raw?.pScore !== undefined ? raw.pScore : computedPScore;
 
@@ -533,4 +633,368 @@ export function formatCleanNum(value: number | null | undefined): string {
 export function formatPct(value: number | null | undefined, decimals = 2): string {
   if (value === null || value === undefined || Number.isNaN(value)) return '—';
   return `${value.toFixed(decimals)}%`;
+}
+
+/**
+ * Formats subject banner title with SHS Subject Category when applicable.
+ * Example: "Core Subject: GENERAL MATHEMATICS - 11"
+ */
+export function formatSubjectDisplayTitle(
+  subjectHeader: string,
+  department?: Department,
+  shsCategory?: SHSSubjectCategory
+): string {
+  if (department === 'SHS' && shsCategory) {
+    return `${shsCategory}: ${subjectHeader}`;
+  }
+  return `SUBJECT: ${subjectHeader}`;
+}
+
+/**
+ * Official IFS Proficiency Level formula based on Subject/Group MPS (%):
+ * IFS(MPS<=24,"Not Proficient", MPS<=49,"Low Proficient", MPS<=74,"Nearly Proficient", MPS<=89,"Proficient", MPS<=100,"Highly Proficient")
+ */
+export function classifyProficiencyLevelByMps(mps: number | null | undefined): string {
+  if (mps === null || mps === undefined || !Number.isFinite(mps)) return '—';
+  if (mps <= 24) return 'Not Proficient';
+  if (mps <= 49) return 'Low Proficient';
+  if (mps <= 74) return 'Nearly Proficient';
+  if (mps <= 89) return 'Proficient';
+  return 'Highly Proficient';
+}
+
+/**
+ * Extracts Least Learned Competencies (LMC: < 60% mastery) for a section assessment
+ * from its per-item results mapped against the matching SubjectExamPackage TOS.
+ */
+export function getSectionLeastLearnedCompetencies(
+  record: SectionAssessment,
+  examPackages: SubjectExamPackage[]
+): string[] {
+  if (record.examStatus !== 'completed') return [];
+
+  const pkg =
+    examPackages.find(
+      (p) => p.subjectHeader === record.subjectHeader && p.term === record.term
+    ) || examPackages.find((p) => p.subjectHeader === record.subjectHeader);
+
+  if (record.itemResults && Object.keys(record.itemResults).length > 0) {
+    const { competencies } = computeItemAnalysisForSubject([record], pkg);
+    const lmcs = competencies
+      .filter((c) => c.status === 'LMC')
+      .sort((a, b) => a.avgMasteryPct - b.avgMasteryPct)
+      .map((c) => {
+        const prefix =
+          c.competencyCode && !c.competencyCode.startsWith('ITEM-')
+            ? `${c.competencyCode}: `
+            : '';
+        return `${prefix}${c.competency} (${c.avgMasteryPct.toFixed(0)}%)`;
+      });
+    if (lmcs.length > 0) return lmcs;
+  }
+
+  if (record.leastLearnedCompetencies && record.leastLearnedCompetencies.trim()) {
+    return record.leastLearnedCompetencies
+      .split(/[;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  return [];
+}
+
+export interface OverallMpsByTermRow {
+  label: 'JHS' | 'SHS' | 'Average';
+  term1: number | null;
+  term2: number | null;
+  term3: number | null;
+  total: number | null;
+}
+
+function avgDefined(values: Array<number | null>): number | null {
+  const valid = values.filter((v): v is number => v !== null && Number.isFinite(v));
+  if (valid.length === 0) return null;
+  return round2(valid.reduce((s, v) => s + v, 0) / valid.length);
+}
+
+function getDeptTermMps(
+  records: SectionAssessment[],
+  dept: Department,
+  term: TermOption
+): number | null {
+  const matching = records.filter((r) => {
+    const d = r.department || inferDepartmentFromGrade(r.gradeLevel);
+    if (d !== dept || r.term !== term || r.examStatus !== 'completed') return false;
+    return r.actualTakers > 0 || r.mps > 0;
+  });
+  if (matching.length === 0) return null;
+  const sum = matching.reduce((acc, r) => acc + (Number(r.mps) || 0), 0);
+  return round2(sum / matching.length);
+}
+
+/**
+ * Computes Overall MPS for JHS, SHS, and Average across Term 1, Term 2, Term 3, and Total.
+ */
+export function computeOverallMpsByTerm(
+  allRecords: SectionAssessment[]
+): OverallMpsByTermRow[] {
+  const jhsT1 = getDeptTermMps(allRecords, 'JHS', 'Term 1');
+  const jhsT2 = getDeptTermMps(allRecords, 'JHS', 'Term 2');
+  const jhsT3 = getDeptTermMps(allRecords, 'JHS', 'Term 3');
+  const jhsTotal = avgDefined([jhsT1, jhsT2, jhsT3]);
+
+  const shsT1 = getDeptTermMps(allRecords, 'SHS', 'Term 1');
+  const shsT2 = getDeptTermMps(allRecords, 'SHS', 'Term 2');
+  const shsT3 = getDeptTermMps(allRecords, 'SHS', 'Term 3');
+  const shsTotal = avgDefined([shsT1, shsT2, shsT3]);
+
+  const avgT1 = avgDefined([jhsT1, shsT1]);
+  const avgT2 = avgDefined([jhsT2, shsT2]);
+  const avgT3 = avgDefined([jhsT3, shsT3]);
+  const avgTotal = avgDefined([jhsTotal, shsTotal]);
+
+  return [
+    { label: 'JHS', term1: jhsT1, term2: jhsT2, term3: jhsT3, total: jhsTotal },
+    { label: 'SHS', term1: shsT1, term2: shsT2, term3: shsT3, total: shsTotal },
+    { label: 'Average', term1: avgT1, term2: avgT2, term3: avgT3, total: avgTotal },
+  ];
+}
+
+export interface ConsolidatedLearningAreaRow {
+  label: string;
+  hasData: boolean;
+  sectionCount: number;
+  totalTakers: number;
+  mps: number | null;
+  highlyProficientPct: number | null;
+  proficientPct: number | null;
+  nearlyProficientPct: number | null;
+  lowProficientPct: number | null;
+  notProficientPct: number | null;
+  totalPct: number | null;
+  proficiencyLevel: string;
+}
+
+export interface ConsolidatedLearningAreaTableResult {
+  rows: ConsolidatedLearningAreaRow[];
+  meanRow: ConsolidatedLearningAreaRow;
+}
+
+function buildGroupMetricsRow(
+  label: string,
+  matching: SectionAssessment[]
+): ConsolidatedLearningAreaRow {
+  const completed = matching.filter(
+    (r) => r.examStatus === 'completed' && (r.actualTakers > 0 || r.mps > 0)
+  );
+  if (completed.length === 0) {
+    return {
+      label,
+      hasData: false,
+      sectionCount: 0,
+      totalTakers: 0,
+      mps: null,
+      highlyProficientPct: null,
+      proficientPct: null,
+      nearlyProficientPct: null,
+      lowProficientPct: null,
+      notProficientPct: null,
+      totalPct: null,
+      proficiencyLevel: '—',
+    };
+  }
+
+  const sectionStats = completed.map((r) => computeSectionMetrics(r, false));
+  const count = sectionStats.length;
+  const totalTakers = completed.reduce(
+    (s, r, idx) => s + (r.actualTakers > 0 ? r.actualTakers : sectionStats[idx].totalNOfTakers),
+    0
+  );
+
+  const avgBand = (bandIdx: number) =>
+    round2(
+      sectionStats.reduce((s, m) => s + (m.bands[bandIdx]?.percentage ?? 0), 0) / count
+    );
+
+  const mps = round2(sectionStats.reduce((s, m) => s + m.mps, 0) / count);
+  const hp = avgBand(0);
+  const p = avgBand(1);
+  const np = avgBand(2);
+  const lp = avgBand(3);
+  const notP = avgBand(4);
+  const totalPct = round2(hp + p + np + lp + notP);
+
+  return {
+    label,
+    hasData: true,
+    sectionCount: count,
+    totalTakers,
+    mps,
+    highlyProficientPct: hp,
+    proficientPct: p,
+    nearlyProficientPct: np,
+    lowProficientPct: lp,
+    notProficientPct: notP,
+    totalPct,
+    proficiencyLevel: classifyProficiencyLevelByMps(mps),
+  };
+}
+
+function computeMeanSummaryRow(
+  rows: ConsolidatedLearningAreaRow[]
+): ConsolidatedLearningAreaRow {
+  const active = rows.filter((r) => r.hasData);
+  if (active.length === 0) {
+    return {
+      label: 'MEAN:',
+      hasData: false,
+      sectionCount: 0,
+      totalTakers: 0,
+      mps: null,
+      highlyProficientPct: null,
+      proficientPct: null,
+      nearlyProficientPct: null,
+      lowProficientPct: null,
+      notProficientPct: null,
+      totalPct: null,
+      proficiencyLevel: '—',
+    };
+  }
+
+  const avg = (getter: (r: ConsolidatedLearningAreaRow) => number | null) => {
+    const vals = active
+      .map(getter)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    if (vals.length === 0) return 0;
+    return round2(vals.reduce((s, v) => s + v, 0) / vals.length);
+  };
+
+  const mps = avg((r) => r.mps);
+  const hp = avg((r) => r.highlyProficientPct);
+  const p = avg((r) => r.proficientPct);
+  const np = avg((r) => r.nearlyProficientPct);
+  const lp = avg((r) => r.lowProficientPct);
+  const notP = avg((r) => r.notProficientPct);
+  const totalPct = round2(hp + p + np + lp + notP);
+
+  return {
+    label: 'MEAN:',
+    hasData: true,
+    sectionCount: active.reduce((s, r) => s + r.sectionCount, 0),
+    totalTakers: active.reduce((s, r) => s + r.totalTakers, 0),
+    mps,
+    highlyProficientPct: hp,
+    proficientPct: p,
+    nearlyProficientPct: np,
+    lowProficientPct: lp,
+    notProficientPct: notP,
+    totalPct,
+    proficiencyLevel: classifyProficiencyLevelByMps(mps),
+  };
+}
+
+export function matchJhsLearningArea(subject: string, learningArea: string): boolean {
+  const norm = subject.trim().toUpperCase();
+  const area = learningArea.trim().toUpperCase();
+  if (norm === area || norm.startsWith(`${area} `) || norm.startsWith(`${area}-`)) {
+    return true;
+  }
+  switch (area) {
+    case 'ENGLISH':
+      return norm.includes('ENGLISH') || norm.startsWith('ENG');
+    case 'FILIPINO':
+      return norm.includes('FILIPINO') || norm.startsWith('FIL');
+    case 'MATHEMATICS':
+      return norm.includes('MATH');
+    case 'SCIENCE':
+      return norm.includes('SCIENCE') || norm.startsWith('SCI');
+    case 'ARAL PAN':
+      return norm.includes('ARAL') || norm.includes('AP ') || norm === 'AP' || norm.includes('SOCIAL');
+    case 'MAPEH':
+      return (
+        norm.includes('MAPEH') ||
+        norm.includes('MUSIC') ||
+        norm.includes('ARTS') ||
+        norm.includes('PHYSICAL EDUCATION') ||
+        norm.includes('HEALTH')
+      );
+    case 'ESP':
+      return norm.includes('ESP') || norm.includes('EDUKASYON SA PAGPAPAKATAO') || norm.includes('VALUES');
+    case 'TVE':
+      return norm.includes('TVE') || norm.includes('TLE') || norm.includes('TECH') || norm.includes('LIVELIHOOD');
+    default:
+      return norm.includes(area);
+  }
+}
+
+export function computeJhsLearningAreaTable(
+  allRecords: SectionAssessment[],
+  term: TermOption | 'ALL'
+): ConsolidatedLearningAreaTableResult {
+  const scoped = allRecords.filter((r) => {
+    const dept = r.department || inferDepartmentFromGrade(r.gradeLevel);
+    if (dept !== 'JHS') return false;
+    if (term !== 'ALL' && r.term !== term) return false;
+    return true;
+  });
+
+  const rows = JHS_LEARNING_AREAS.map((area) => {
+    const matching = scoped.filter((r) =>
+      matchJhsLearningArea(r.subject || r.subjectHeader, area)
+    );
+    return buildGroupMetricsRow(area, matching);
+  });
+
+  return {
+    rows,
+    meanRow: computeMeanSummaryRow(rows),
+  };
+}
+
+export function computeShsCoreLearningAreaTable(
+  allRecords: SectionAssessment[],
+  term: TermOption | 'ALL',
+  coreOnly = true
+): ConsolidatedLearningAreaTableResult {
+  const scoped = allRecords.filter((r) => {
+    const dept = r.department || inferDepartmentFromGrade(r.gradeLevel);
+    if (dept !== 'SHS') return false;
+    if (term !== 'ALL' && r.term !== term) return false;
+    if (coreOnly && r.shsCategory && r.shsCategory !== 'Core Subject') return false;
+    return true;
+  });
+
+  const subjectKeys = Array.from(
+    new Set(scoped.map((r) => r.subject.trim().toUpperCase()))
+  ).sort();
+
+  const rows = subjectKeys.map((subj) => {
+    const matching = scoped.filter(
+      (r) => r.subject.trim().toUpperCase() === subj
+    );
+    return buildGroupMetricsRow(subj, matching);
+  });
+
+  return {
+    rows,
+    meanRow: computeMeanSummaryRow(rows),
+  };
+}
+
+export function computeGradeLevelConsolidatedTable(
+  allRecords: SectionAssessment[],
+  term: TermOption | 'ALL'
+): ConsolidatedLearningAreaTableResult {
+  const scoped = allRecords.filter((r) => term === 'ALL' || r.term === term);
+  const rows = ALL_GRADE_LEVELS.map((grade) => {
+    const matching = scoped.filter(
+      (r) => r.gradeLevel.trim().toLowerCase() === grade.toLowerCase()
+    );
+    return buildGroupMetricsRow(grade, matching);
+  });
+
+  return {
+    rows,
+    meanRow: computeMeanSummaryRow(rows),
+  };
 }
