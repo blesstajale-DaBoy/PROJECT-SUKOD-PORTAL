@@ -91,6 +91,101 @@ function normalizeGoogleLink(raw: string): string {
   return `https://${trimmed}`;
 }
 
+interface ExtractionProgress {
+  message: string;
+  count: number;
+}
+
+interface StreamResult<T> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+  errorText: string;
+}
+
+/**
+ * Consumes an SSE (`text/event-stream`) extraction response with real-time progress
+ * updates, or transparently falls back to `safeParseJsonResponse` for standard JSON/404 responses.
+ */
+async function consumeExtractionStream<T extends { error?: string }>(
+  res: Response,
+  onProgress: (update: ExtractionProgress) => void
+): Promise<StreamResult<T>> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('text/event-stream') || !res.body) {
+    return safeParseJsonResponse<T>(res);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalData: T | null = null;
+  let streamError = '';
+
+  const processEventBlock = (block: string) => {
+    const dataLines = block
+      .split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trim());
+    if (dataLines.length === 0) return;
+    const rawJson = dataLines.join('\n');
+    try {
+      const evt = JSON.parse(rawJson) as Record<string, unknown>;
+      const evtType = String(evt.type || '');
+      if (evtType === 'status' || evtType === 'progress') {
+        onProgress({
+          message:
+            typeof evt.message === 'string' && evt.message
+              ? evt.message
+              : 'Extracting document...',
+          count: typeof evt.count === 'number' ? evt.count : 0,
+        });
+      } else if (evtType === 'done') {
+        finalData = evt as unknown as T;
+      } else if (evtType === 'error') {
+        streamError =
+          typeof evt.error === 'string' && evt.error
+            ? evt.error
+            : 'Document extraction failed.';
+      }
+    } catch {
+      // Ignore malformed SSE keep-alive frame
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (value) {
+      buffer += decoder.decode(value, { stream: !done });
+      let sepIdx = buffer.indexOf('\n\n');
+      while (sepIdx >= 0) {
+        const block = buffer.slice(0, sepIdx).trim();
+        buffer = buffer.slice(sepIdx + 2);
+        if (block) processEventBlock(block);
+        sepIdx = buffer.indexOf('\n\n');
+      }
+    }
+    if (done) break;
+  }
+
+  if (buffer.trim()) {
+    processEventBlock(buffer.trim());
+  }
+
+  if (streamError) {
+    return { ok: false, status: 400, data: null, errorText: streamError };
+  }
+  if (finalData) {
+    return { ok: true, status: 200, data: finalData, errorText: '' };
+  }
+  return {
+    ok: false,
+    status: res.status || 500,
+    data: null,
+    errorText: 'Extraction stream closed before completing.',
+  };
+}
+
 export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
   initialSubTab = 'manual',
   subjectHeader,
@@ -128,6 +223,8 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
   const [tosSourceMode, setTosSourceMode] = useState<'local' | 'google'>('local');
   const [tosGoogleUrl, setTosGoogleUrl] = useState('');
   const [tosLoading, setTosLoading] = useState(false);
+  const [tosProgress, setTosProgress] = useState<ExtractionProgress | null>(null);
+  const [tosElapsedSec, setTosElapsedSec] = useState(0);
   const [tosError, setTosError] = useState<string | null>(null);
   const [tosSuccess, setTosSuccess] = useState<string | null>(null);
 
@@ -135,9 +232,35 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
   const [qSourceMode, setQSourceMode] = useState<'local' | 'google'>('local');
   const [qGoogleUrl, setQGoogleUrl] = useState('');
   const [qLoading, setQLoading] = useState(false);
+  const [qProgress, setQProgress] = useState<ExtractionProgress | null>(null);
+  const [qElapsedSec, setQElapsedSec] = useState(0);
   const [qError, setQError] = useState<string | null>(null);
   const [qSuccess, setQSuccess] = useState<string | null>(null);
   const [showAnswerKey, setShowAnswerKey] = useState(true);
+
+  useEffect(() => {
+    if (!tosLoading) {
+      setTosElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const id = window.setInterval(() => {
+      setTosElapsedSec((Date.now() - start) / 1000);
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [tosLoading]);
+
+  useEffect(() => {
+    if (!qLoading) {
+      setQElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const id = window.setInterval(() => {
+      setQElapsedSec((Date.now() - start) / 1000);
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [qLoading]);
 
   // Manual quick-add TOS competency form
   const [newCode, setNewCode] = useState('');
@@ -283,6 +406,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     setTosError(null);
     setTosSuccess(null);
     setTosLoading(true);
+    setTosProgress({ message: `Reading ${file.name}...`, count: 0 });
     try {
       const lower = file.name.toLowerCase();
       let extractedText = '';
@@ -295,11 +419,13 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           upsertPackage({ tosEntries: entries, tosSourceName: file.name });
           setTosSuccess(`Auto-generated ${entries.length} TOS competencies from ${file.name}.`);
           setTosLoading(false);
+          setTosProgress(null);
           return;
         }
         extractedText = extractSpreadsheetAsText(buffer);
       } else if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
         // 2. Browser-native PDF text extraction via pdfjs-dist
+        setTosProgress({ message: 'Extracting text from PDF pages...', count: 0 });
         const buffer = await file.arrayBuffer();
         extractedText = await extractPdfTextInBrowser(buffer).catch(() => '');
       } else {
@@ -315,11 +441,13 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
             `Auto-generated ${instantEntries.length} TOS learning competencies from ${file.name}.`
           );
           setTosLoading(false);
+          setTosProgress(null);
           return;
         }
       }
 
-      // 4. Server-side AI extraction (scanned PDFs, Images, or non-standard layouts)
+      // 4. Fast streaming server-side AI extraction (scanned PDFs, Images, or complex layouts)
+      setTosProgress({ message: 'Scanning TOS layout with fast AI...', count: 0 });
       const fileBase64 = extractedText ? undefined : await fileToBase64(file);
       const res = await fetch('/api/parse-tos', {
         method: 'POST',
@@ -330,13 +458,14 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           mimeType: file.type,
           fileName: file.name,
           subjectHeader,
+          stream: true,
         }),
       });
-      const parsed = await safeParseJsonResponse<{
+      const parsed = await consumeExtractionStream<{
         entries?: TOSEntry[];
         fileName?: string;
         error?: string;
-      }>(res);
+      }>(res, (update) => setTosProgress(update));
 
       if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
         upsertPackage({
@@ -359,6 +488,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       setTosError(err instanceof Error ? err.message : 'Failed to process TOS file.');
     } finally {
       setTosLoading(false);
+      setTosProgress(null);
     }
   };
 
@@ -369,10 +499,12 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     setTosError(null);
     setTosSuccess(null);
     setTosLoading(true);
+    setTosProgress({ message: 'Connecting to Google link...', count: 0 });
     try {
-      // 1. Fast server-side extraction (handles Docs, Sheets, Slides, Drive & AI fallback)
+      // 1. Fast streaming server-side extraction (handles Docs, Sheets, Slides, Drive & AI fallback)
       try {
         if (cleanUrl.includes('/spreadsheets/')) {
+          setTosProgress({ message: 'Downloading Google Sheet TOS...', count: 0 });
           const fetchRes = await fetch('/api/fetch-google-file', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -396,6 +528,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
               );
               setTosGoogleUrl('');
               setTosLoading(false);
+              setTosProgress(null);
               return;
             }
           }
@@ -407,13 +540,14 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           body: JSON.stringify({
             googleUrl: cleanUrl,
             subjectHeader,
+            stream: true,
           }),
         });
-        const parsed = await safeParseJsonResponse<{
+        const parsed = await consumeExtractionStream<{
           entries?: TOSEntry[];
           fileName?: string;
           error?: string;
-        }>(res);
+        }>(res, (update) => setTosProgress(update));
         if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
           upsertPackage({
             tosEntries: parsed.data.entries,
@@ -425,9 +559,8 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           setTosGoogleUrl('');
           return;
         }
-        // If backend gave an explicit 400 validation error (e.g. private link), surface it unless 404
-        if (parsed.status === 400 && parsed.data?.error) {
-          throw new Error(parsed.data.error);
+        if (parsed.status === 400 && (parsed.data?.error || parsed.errorText)) {
+          throw new Error(parsed.data?.error || parsed.errorText);
         }
       } catch (serverErr) {
         if (
@@ -440,6 +573,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       }
 
       // 2. Direct browser fallback for public Google Sheets / Docs / Drive links
+      setTosProgress({ message: 'Reading public Google file directly...', count: 0 });
       const direct = await fetchGoogleDocumentDirectlyInBrowser(cleanUrl);
       let directEntries: TOSEntry[] = [];
       let directText = direct.text || '';
@@ -482,6 +616,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       setTosError(err instanceof Error ? err.message : 'Failed to import TOS from Google link.');
     } finally {
       setTosLoading(false);
+      setTosProgress(null);
     }
   };
 
@@ -490,6 +625,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     setQError(null);
     setQSuccess(null);
     setQLoading(true);
+    setQProgress({ message: `Reading ${file.name}...`, count: 0 });
     try {
       const lower = file.name.toLowerCase();
       let extractedText = '';
@@ -526,11 +662,13 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         if (questions.length > 0) {
           applyGeneratedQuestions(questions, file.name);
           setQLoading(false);
+          setQProgress(null);
           return;
         }
         extractedText = extractSpreadsheetAsText(buffer);
       } else if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
         // 2. Browser-native PDF text extraction via pdfjs-dist
+        setQProgress({ message: 'Extracting text from PDF pages...', count: 0 });
         const buffer = await file.arrayBuffer();
         extractedText = await extractPdfTextInBrowser(buffer).catch(() => '');
       } else {
@@ -548,11 +686,13 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         if (instantQuestions.length >= 1 && hasRealChoices) {
           applyGeneratedQuestions(instantQuestions, file.name);
           setQLoading(false);
+          setQProgress(null);
           return;
         }
       }
 
-      // 4. Server-side AI extraction (scanned PDFs, Images, or non-standard layouts)
+      // 4. Fast streaming server-side AI extraction (scanned PDFs, Images, or non-standard layouts)
+      setQProgress({ message: 'Scanning document with fast AI...', count: 0 });
       try {
         const fileBase64 = extractedText ? undefined : await fileToBase64(file);
         const res = await fetch('/api/parse-questionnaire', {
@@ -565,13 +705,14 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
             fileName: file.name,
             subjectHeader,
             tosEntries: currentTos,
+            stream: true,
           }),
         });
-        const parsed = await safeParseJsonResponse<{
+        const parsed = await consumeExtractionStream<{
           questions?: ExamQuestion[];
           fileName?: string;
           error?: string;
-        }>(res);
+        }>(res, (update) => setQProgress(update));
 
         if (parsed.ok && parsed.data?.questions && parsed.data.questions.length > 0) {
           applyGeneratedQuestions(
@@ -604,6 +745,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       setQError(err instanceof Error ? err.message : 'Failed to generate questions from file.');
     } finally {
       setQLoading(false);
+      setQProgress(null);
     }
   };
 
@@ -614,6 +756,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     setQError(null);
     setQSuccess(null);
     setQLoading(true);
+    setQProgress({ message: 'Connecting to Google link...', count: 0 });
     try {
       const applyGoogleQuestions = (
         questions: ExamQuestion[],
@@ -640,9 +783,10 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         setQGoogleUrl('');
       };
 
-      // 1. Fast server-side extraction (handles Google Docs, Sheets, Slides, Drive & AI extraction)
+      // 1. Fast streaming server-side extraction (handles Google Docs, Sheets, Slides, Drive & AI extraction)
       try {
         if (cleanUrl.includes('/spreadsheets/')) {
+          setQProgress({ message: 'Downloading Google Sheet questionnaire...', count: 0 });
           const fetchRes = await fetch('/api/fetch-google-file', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -662,6 +806,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                 fetchedParsed.data.fileName || 'Google Sheet Questionnaire'
               );
               setQLoading(false);
+              setQProgress(null);
               return;
             }
           }
@@ -674,13 +819,14 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
             googleUrl: cleanUrl,
             subjectHeader,
             tosEntries: currentTos,
+            stream: true,
           }),
         });
-        const parsed = await safeParseJsonResponse<{
+        const parsed = await consumeExtractionStream<{
           questions?: ExamQuestion[];
           fileName?: string;
           error?: string;
-        }>(res);
+        }>(res, (update) => setQProgress(update));
         if (parsed.ok && parsed.data?.questions && parsed.data.questions.length > 0) {
           applyGoogleQuestions(
             parsed.data.questions,
@@ -688,8 +834,8 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           );
           return;
         }
-        if (parsed.status === 400 && parsed.data?.error) {
-          throw new Error(parsed.data.error);
+        if (parsed.status === 400 && (parsed.data?.error || parsed.errorText)) {
+          throw new Error(parsed.data?.error || parsed.errorText);
         }
       } catch (serverErr) {
         if (
@@ -702,6 +848,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       }
 
       // 2. Direct browser fallback for public Google Sheets / Docs / Drive links
+      setQProgress({ message: 'Reading public Google file directly...', count: 0 });
       const direct = await fetchGoogleDocumentDirectlyInBrowser(cleanUrl);
       let directQuestions: ExamQuestion[] = [];
       let directText = direct.text || '';
@@ -742,6 +889,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       );
     } finally {
       setQLoading(false);
+      setQProgress(null);
     }
   };
 
@@ -1276,7 +1424,25 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                   {tosLoading ? (
                     <div className="flex flex-col items-center gap-2 text-xs text-[#661224] font-medium">
                       <Loader2 className="w-6 h-6 animate-spin" />
-                      Auto-generating TOS competencies &amp; item placements...
+                      <span>{tosProgress?.message || 'Auto-generating TOS competencies...'}</span>
+                      <div className="w-full max-w-xs h-1.5 bg-stone-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-[#661224] transition-all duration-300"
+                          style={{
+                            width: `${
+                              tosProgress && tosProgress.count > 0
+                                ? Math.min(95, 20 + tosProgress.count * 8)
+                                : Math.min(85, 18 + tosElapsedSec * 12)
+                            }%`,
+                          }}
+                        />
+                      </div>
+                      <span className="text-[11px] font-mono text-stone-500">
+                        {tosElapsedSec.toFixed(1)}s elapsed
+                        {tosProgress && tosProgress.count > 0
+                          ? ` · ${tosProgress.count} competencies found`
+                          : ''}
+                      </span>
                     </div>
                   ) : (
                     <>
@@ -1315,6 +1481,26 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                       Import TOS
                     </button>
                   </div>
+                  {tosLoading && (
+                    <div className="p-2.5 bg-[#FDF5F7] border border-[#661224]/20 rounded-md space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-[#661224]">
+                        <span>{tosProgress?.message || 'Importing TOS from Google link...'}</span>
+                        <span className="font-mono">{tosElapsedSec.toFixed(1)}s</span>
+                      </div>
+                      <div className="w-full h-1.5 bg-stone-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-[#661224] transition-all duration-300"
+                          style={{
+                            width: `${
+                              tosProgress && tosProgress.count > 0
+                                ? Math.min(95, 20 + tosProgress.count * 8)
+                                : Math.min(85, 18 + tosElapsedSec * 12)
+                            }%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </form>
               )}
 
@@ -1491,7 +1677,28 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                   {qLoading ? (
                     <div className="flex flex-col items-center gap-2 text-xs text-[#661224] font-medium">
                       <Loader2 className="w-6 h-6 animate-spin" />
-                      Auto-generating exam questions...
+                      <span>{qProgress?.message || 'Auto-generating exam questions...'}</span>
+                      <div className="w-full max-w-xs h-1.5 bg-stone-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-[#661224] transition-all duration-300"
+                          style={{
+                            width: `${
+                              qProgress && qProgress.count > 0
+                                ? Math.min(
+                                    96,
+                                    Math.round((qProgress.count / effectiveTargetItemCount) * 100)
+                                  )
+                                : Math.min(85, 16 + qElapsedSec * 10)
+                            }%`,
+                          }}
+                        />
+                      </div>
+                      <span className="text-[11px] font-mono text-stone-500">
+                        {qElapsedSec.toFixed(1)}s elapsed
+                        {qProgress && qProgress.count > 0
+                          ? ` · ${qProgress.count} items extracted`
+                          : ''}
+                      </span>
                     </div>
                   ) : (
                     <>
@@ -1530,6 +1737,29 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                       Generate Questions
                     </button>
                   </div>
+                  {qLoading && (
+                    <div className="p-2.5 bg-[#FDF5F7] border border-[#661224]/20 rounded-md space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-[#661224]">
+                        <span>{qProgress?.message || 'Generating questions from Google link...'}</span>
+                        <span className="font-mono">{qElapsedSec.toFixed(1)}s</span>
+                      </div>
+                      <div className="w-full h-1.5 bg-stone-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-[#661224] transition-all duration-300"
+                          style={{
+                            width: `${
+                              qProgress && qProgress.count > 0
+                                ? Math.min(
+                                    96,
+                                    Math.round((qProgress.count / effectiveTargetItemCount) * 100)
+                                  )
+                                : Math.min(85, 16 + qElapsedSec * 10)
+                            }%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </form>
               )}
 

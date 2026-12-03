@@ -113,11 +113,11 @@ export const ConsolidatedAssessmentChart: React.FC<ConsolidatedAssessmentChartPr
           </div>
         </div>
 
-        <div className="no-print inline-flex items-center p-0.5 bg-stone-200/80 rounded-md">
+        <div className="no-print grid grid-cols-2 sm:inline-flex items-center p-0.5 bg-stone-200/80 rounded-md w-full sm:w-auto">
           <button
             type="button"
             onClick={() => setChartType('mps')}
-            className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               chartType === 'mps'
                 ? 'bg-white text-[#661224] shadow-xs'
                 : 'text-stone-600 hover:text-stone-900'
@@ -128,7 +128,7 @@ export const ConsolidatedAssessmentChart: React.FC<ConsolidatedAssessmentChartPr
           <button
             type="button"
             onClick={() => setChartType('proficiency')}
-            className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               chartType === 'proficiency'
                 ? 'bg-white text-[#661224] shadow-xs'
                 : 'text-stone-600 hover:text-stone-900'
@@ -139,8 +139,8 @@ export const ConsolidatedAssessmentChart: React.FC<ConsolidatedAssessmentChartPr
         </div>
       </div>
 
-      {/* Hover Readout Strip */}
-      <div className="px-4 sm:px-5 py-2 border-b border-stone-100 bg-white flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-600 min-h-[34px]">
+      {/* Hover / Tap Readout Strip */}
+      <div className="px-3.5 sm:px-5 py-2 border-b border-stone-100 bg-white flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-600 min-h-[34px]">
         {hovered ? (
           <>
             <span className="font-semibold text-[#661224]">{hovered.fullLabel}</span>
@@ -157,7 +157,7 @@ export const ConsolidatedAssessmentChart: React.FC<ConsolidatedAssessmentChartPr
           </>
         ) : (
           <span className="text-stone-400">
-            Hover any bar to inspect exact MPS, proficiency percentages, and learner counts.
+            Hover or tap any bar to inspect exact MPS, proficiency percentages, and learner counts.
           </span>
         )}
       </div>
@@ -213,6 +213,7 @@ export const ConsolidatedAssessmentChart: React.FC<ConsolidatedAssessmentChartPr
                   key={item.id}
                   onMouseEnter={() => setHoveredIdx(idx)}
                   onMouseLeave={() => setHoveredIdx(null)}
+                  onClick={() => setHoveredIdx((prev) => (prev === idx ? null : idx))}
                   className="cursor-pointer"
                 >
                   <rect
@@ -266,6 +267,7 @@ export const ConsolidatedAssessmentChart: React.FC<ConsolidatedAssessmentChartPr
                 key={item.id}
                 onMouseEnter={() => setHoveredIdx(idx)}
                 onMouseLeave={() => setHoveredIdx(null)}
+                onClick={() => setHoveredIdx((prev) => (prev === idx ? null : idx))}
                 className="cursor-pointer"
               >
                 {segments.map((seg, sIdx) => {
@@ -584,11 +586,11 @@ export const LearningAreaConsolidatedChart: React.FC<LearningAreaConsolidatedCha
             <p className="text-[11px] text-stone-500 truncate">{subtitle}</p>
           </div>
         </div>
-        <div className="no-print inline-flex items-center p-0.5 bg-stone-200/80 rounded-md">
+        <div className="no-print grid grid-cols-2 sm:inline-flex items-center p-0.5 bg-stone-200/80 rounded-md w-full sm:w-auto">
           <button
             type="button"
             onClick={() => setChartMode('mps')}
-            className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               chartMode === 'mps'
                 ? 'bg-white text-[#661224] shadow-xs'
                 : 'text-stone-600 hover:text-stone-900'
@@ -599,7 +601,7 @@ export const LearningAreaConsolidatedChart: React.FC<LearningAreaConsolidatedCha
           <button
             type="button"
             onClick={() => setChartMode('proficiency')}
-            className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               chartMode === 'proficiency'
                 ? 'bg-white text-[#661224] shadow-xs'
                 : 'text-stone-600 hover:text-stone-900'

@@ -18,10 +18,16 @@
 }
 
 @layer base {
+  html {
+    scroll-behavior: smooth;
+    scroll-padding-top: 4.5rem;
+  }
+
   html,
   body {
     overflow-x: clip;
     -webkit-text-size-adjust: 100%;
+    min-height: 100dvh;
   }
 
   body {
@@ -39,9 +45,14 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Smooth touch scrolling for wide official assessment tables */
+/* Smooth touch scrolling for wide official assessment tables & charts */
 .sheet-scroll {
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+.safe-bottom-nav {
+  padding-bottom: max(0.375rem, env(safe-area-inset-bottom));
 }
 
 .sheet-scroll::-webkit-scrollbar {

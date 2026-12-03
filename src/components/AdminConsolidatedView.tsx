@@ -489,7 +489,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
   return (
     <div className="space-y-8">
       {/* Quick Section Jump Navigation */}
-      <div className="no-print flex flex-wrap items-center gap-1.5 border-b border-stone-200 pb-3">
+      <div className="no-print flex items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap border-b border-stone-200 pb-3">
         {[
           { href: '#admin-consolidated-table', label: 'Consolidated Results & Graph' },
           { href: '#admin-overall-mps-term', label: 'Overall MPS (JHS / SHS by Term)' },
@@ -500,7 +500,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
           <a
             key={link.href}
             href={link.href}
-            className="px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-200 rounded-md hover:border-[#661224] hover:text-[#661224] transition-colors whitespace-nowrap"
+            className="px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-200 rounded-md hover:border-[#661224] hover:text-[#661224] transition-colors whitespace-nowrap shrink-0"
           >
             {link.label}
           </a>
@@ -548,7 +548,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
               / {formatNum(summary.avgSkewness, 2)}
             </span>
           </p>
-          <p className="mt-0.5 text-[11px] text-stone-500">MPS minus P-Score</p>
+          <p className="mt-0.5 text-[11px] text-stone-500">3 × (Mean − Median) ÷ Std. Dev.</p>
         </div>
       </div>
 
@@ -574,15 +574,15 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
 
           {/* Filter & Export Bar */}
           <div className="no-print flex flex-col gap-3 px-3.5 sm:px-5 py-3.5 bg-[#FAF8F8] border-b border-stone-200">
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5">
               {/* Term Selector (Term 1 / Term 2 / Term 3 / All Terms) */}
-              <div className="inline-flex items-center p-0.5 bg-stone-200/80 rounded-md">
+              <div className="grid grid-cols-4 sm:inline-flex items-center p-0.5 bg-stone-200/80 rounded-md w-full sm:w-auto">
                 {(['Term 1', 'Term 2', 'Term 3', 'ALL'] as const).map((tOpt) => (
                   <button
                     key={tOpt}
                     type="button"
                     onClick={() => handleConsolidatedTermSelect(tOpt)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       consolidatedTerm === tOpt
                         ? 'bg-white text-[#661224] shadow-xs font-semibold'
                         : 'text-stone-600 hover:text-stone-900'
@@ -593,21 +593,22 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
                 ))}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 w-full sm:w-auto">
                 <button
                   type="button"
                   onClick={() =>
                     exportConsolidatedToExcel(filteredRecords, activeTermLabel, schoolYear)
                   }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5 text-[#661224]" />
-                  Export Consolidated Excel
+                  <span className="hidden sm:inline">Export Consolidated Excel</span>
+                  <span className="sm:hidden">Export Excel</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5 text-stone-600" />
                   Print / PDF
@@ -684,22 +685,22 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
                 ))}
               </select>
 
-              <div className="inline-flex items-center p-0.5 bg-stone-200/80 rounded-md">
+              <div className="grid grid-cols-2 sm:inline-flex items-center p-0.5 bg-stone-200/80 rounded-md w-full sm:w-auto sm:col-span-2 lg:col-span-1">
                 <button
                   type="button"
                   onClick={() => setGroupMode('sections')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     groupMode === 'sections'
                       ? 'bg-white text-[#661224] shadow-xs'
                       : 'text-stone-600 hover:text-stone-900'
                   }`}
                 >
-                  By Section (Official Sheet)
+                  By Section
                 </button>
                 <button
                   type="button"
                   onClick={() => setGroupMode('subjects')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     groupMode === 'subjects'
                       ? 'bg-white text-[#661224] shadow-xs'
                       : 'text-stone-600 hover:text-stone-900'
@@ -710,6 +711,13 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Mobile swipe helper for wide official sheet */}
+          {filteredRecords.length > 0 && (
+            <div className="no-print md:hidden px-3.5 py-2 bg-[#FEFAEE] border-b border-[#DFC47F]/60 text-[11px] text-[#7A5107]">
+              Swipe left or right across the table to inspect all official columns
+            </div>
+          )}
 
           {/* Consolidated Data Grid (Identical Structure to Teacher Official Table) */}
           <div className="overflow-x-auto sheet-scroll">
@@ -1405,7 +1413,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
                 <strong className="text-stone-700">P-SCORE</strong> = Weighted Sum of Proficiency % (30 items: 28/25/19/11/3 · 50 items: 48/41/31/19/6 · 60 items: 58/49/37/20/7)
               </span>
               <span>
-                <strong className="text-stone-700">Skewness</strong> = MPS − P-SCORE
+                <strong className="text-stone-700">Skewness</strong> = 3 × (Mean − Median) ÷ Std. Dev.
               </span>
             </div>
             <span className="no-print text-stone-400">

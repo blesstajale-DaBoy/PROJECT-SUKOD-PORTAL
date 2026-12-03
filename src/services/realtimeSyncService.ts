@@ -1,0 +1,362 @@
+import type { FullWorkspacePayload } from './cloudSyncService';
+
+export interface WorkspaceSyncEnvelope {
+  initialized: boolean;
+  revision: number;
+  updatedAt: string;
+  updatedByClientId?: string;
+  fingerprint?: string;
+  payload: FullWorkspacePayload | null;
+}
+
+export interface RemoteWorkspaceUpdate {
+  revision: number;
+  updatedAt: string;
+  fingerprint: string;
+  payload: FullWorkspacePayload;
+  source: 'sse' | 'broadcast' | 'storage' | 'poll';
+}
+
+const BROADCAST_CHANNEL_NAME = 'sukod_portal_realtime_sync_v3';
+export const SYNC_META_STORAGE_KEY = 'sukod_portal_sync_meta_v3';
+
+const TAB_CLIENT_ID = `tab-${Date.now().toString(36)}-${Math.random()
+  .toString(36)
+  .slice(2, 9)}`;
+
+export function getRealtimeClientId(): string {
+  return TAB_CLIENT_ID;
+}
+
+/**
+ * Fast, deterministic FNV-1a 64-bit-ish dual hash over serialized workspace state.
+ * Used to avoid redundant writes and prevent remote-update echo loops.
+ */
+export function computeWorkspaceFingerprint(payload: FullWorkspacePayload): string {
+  const json = JSON.stringify(payload);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < json.length; i++) {
+    const ch = json.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((h1 >>> 0) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${json.length.toString(36)}-${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+}
+
+export function saveLocalSyncMeta(meta: {
+  revision: number;
+  updatedAt: string;
+  fingerprint: string;
+  clientId: string;
+}): void {
+  try {
+    localStorage.setItem(SYNC_META_STORAGE_KEY, JSON.stringify(meta));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadLocalSyncMeta(): {
+  revision: number;
+  updatedAt: string;
+  fingerprint: string;
+  clientId: string;
+} | null {
+  try {
+    const raw = localStorage.getItem(SYNC_META_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      revision?: number;
+      updatedAt?: string;
+      fingerprint?: string;
+      clientId?: string;
+    };
+    if (!parsed || typeof parsed.fingerprint !== 'string') return null;
+    return {
+      revision: typeof parsed.revision === 'number' ? parsed.revision : 0,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+      fingerprint: parsed.fingerprint,
+      clientId: typeof parsed.clientId === 'string' ? parsed.clientId : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchServerWorkspaceState(): Promise<WorkspaceSyncEnvelope | null> {
+  try {
+    const response = await fetch('/api/workspace/state', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) return null;
+    const ct = response.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return null;
+    return (await response.json()) as WorkspaceSyncEnvelope;
+  } catch {
+    return null;
+  }
+}
+
+export async function pushServerWorkspaceState(
+  payload: FullWorkspacePayload,
+  fingerprint: string,
+  options?: { keepalive?: boolean }
+): Promise<{ ok: boolean; revision?: number; updatedAt?: string }> {
+  try {
+    const response = await fetch('/api/workspace/state', {
+      method: 'PUT',
+      keepalive: Boolean(options?.keepalive),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientId: TAB_CLIENT_ID,
+        fingerprint,
+        payload,
+      }),
+    });
+    if (!response.ok) return { ok: false };
+    const ct = response.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return { ok: false };
+    const data = (await response.json()) as {
+      ok?: boolean;
+      revision?: number;
+      updatedAt?: string;
+    };
+    return {
+      ok: Boolean(data.ok),
+      revision: data.revision,
+      updatedAt: data.updatedAt,
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function sendWorkspaceBeacon(
+  payload: FullWorkspacePayload,
+  fingerprint: string
+): boolean {
+  try {
+    if (typeof navigator === 'undefined' || typeof navigator.sendBeacon !== 'function') {
+      return false;
+    }
+    const body = JSON.stringify({
+      clientId: TAB_CLIENT_ID,
+      fingerprint,
+      payload,
+    });
+    const blob = new Blob([body], { type: 'application/json' });
+    return navigator.sendBeacon('/api/workspace/beacon', blob);
+  } catch {
+    return false;
+  }
+}
+
+export function broadcastWorkspaceToLocalTabs(
+  payload: FullWorkspacePayload,
+  fingerprint: string,
+  revision: number
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+      channel.postMessage({
+        type: 'workspace_update',
+        clientId: TAB_CLIENT_ID,
+        revision,
+        updatedAt: new Date().toISOString(),
+        fingerprint,
+        payload,
+      });
+      channel.close();
+    }
+  } catch {
+    // Ignore BroadcastChannel unavailability in restricted iframes
+  }
+}
+
+export function subscribeRealtimeWorkspace(options: {
+  getLocalFingerprint: () => string;
+  getLocalRevision: () => number;
+  readLocalStorageWorkspace: () => FullWorkspacePayload | null;
+  onRemoteUpdate: (update: RemoteWorkspaceUpdate) => void;
+}): () => void {
+  let closed = false;
+  let eventSource: EventSource | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectDelayMs = 1500;
+  let channel: BroadcastChannel | null = null;
+
+  const pullLatestFromServer = async (source: 'sse' | 'poll') => {
+    if (closed) return;
+    const envelope = await fetchServerWorkspaceState();
+    if (!envelope || !envelope.initialized || !envelope.payload) return;
+    const remoteFp =
+      envelope.fingerprint || computeWorkspaceFingerprint(envelope.payload);
+    if (remoteFp === options.getLocalFingerprint()) return;
+    options.onRemoteUpdate({
+      revision: envelope.revision,
+      updatedAt: envelope.updatedAt || new Date().toISOString(),
+      fingerprint: remoteFp,
+      payload: envelope.payload,
+      source,
+    });
+  };
+
+  // 1. Live Server-Sent Events (SSE) stream with auto-reconnect
+  const connectStream = () => {
+    if (closed || typeof EventSource === 'undefined') return;
+    try {
+      const url = `/api/workspace/stream?clientId=${encodeURIComponent(TAB_CLIENT_ID)}`;
+      const es = new EventSource(url);
+      eventSource = es;
+
+      es.onopen = () => {
+        reconnectDelayMs = 1500;
+      };
+
+      es.onmessage = (event) => {
+        if (closed) return;
+        try {
+          const msg = JSON.parse(event.data) as {
+            type?: string;
+            revision?: number;
+            updatedAt?: string;
+            clientId?: string;
+            fingerprint?: string;
+            payload?: FullWorkspacePayload;
+          };
+
+          if (msg.type === 'connected') {
+            if (
+              typeof msg.revision === 'number' &&
+              msg.revision > options.getLocalRevision() &&
+              msg.fingerprint &&
+              msg.fingerprint !== options.getLocalFingerprint()
+            ) {
+              void pullLatestFromServer('sse');
+            }
+            return;
+          }
+
+          if (msg.type === 'workspace_update' && msg.payload) {
+            if (msg.clientId === TAB_CLIENT_ID) return;
+            const fp = msg.fingerprint || computeWorkspaceFingerprint(msg.payload);
+            if (fp === options.getLocalFingerprint()) return;
+            options.onRemoteUpdate({
+              revision: typeof msg.revision === 'number' ? msg.revision : options.getLocalRevision() + 1,
+              updatedAt: msg.updatedAt || new Date().toISOString(),
+              fingerprint: fp,
+              payload: msg.payload,
+              source: 'sse',
+            });
+          }
+        } catch {
+          // Ignore malformed keepalive frames
+        }
+      };
+
+      es.onerror = () => {
+        es.close();
+        if (eventSource === es) eventSource = null;
+        if (!closed) {
+          reconnectTimer = setTimeout(() => {
+            reconnectDelayMs = Math.min(reconnectDelayMs * 1.7, 15000);
+            connectStream();
+          }, reconnectDelayMs);
+        }
+      };
+    } catch {
+      // EventSource not available; visibility/online polling still keeps data fresh
+    }
+  };
+
+  connectStream();
+
+  // 2. Instant same-browser cross-tab sync via BroadcastChannel
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+      channel.onmessage = (ev: MessageEvent) => {
+        if (closed) return;
+        const msg = ev.data as {
+          type?: string;
+          clientId?: string;
+          revision?: number;
+          updatedAt?: string;
+          fingerprint?: string;
+          payload?: FullWorkspacePayload;
+        };
+        if (msg?.type !== 'workspace_update' || !msg.payload) return;
+        if (msg.clientId === TAB_CLIENT_ID) return;
+        const fp = msg.fingerprint || computeWorkspaceFingerprint(msg.payload);
+        if (fp === options.getLocalFingerprint()) return;
+        options.onRemoteUpdate({
+          revision: typeof msg.revision === 'number' ? msg.revision : options.getLocalRevision(),
+          updatedAt: msg.updatedAt || new Date().toISOString(),
+          fingerprint: fp,
+          payload: msg.payload,
+          source: 'broadcast',
+        });
+      };
+    }
+  } catch {
+    channel = null;
+  }
+
+  // 3. Cross-tab localStorage event fallback (Safari / iOS WebViews)
+  const handleStorageEvent = (ev: StorageEvent) => {
+    if (closed || ev.key !== SYNC_META_STORAGE_KEY || !ev.newValue) return;
+    try {
+      const meta = JSON.parse(ev.newValue) as {
+        clientId?: string;
+        fingerprint?: string;
+        revision?: number;
+        updatedAt?: string;
+      };
+      if (meta.clientId === TAB_CLIENT_ID) return;
+      if (meta.fingerprint && meta.fingerprint === options.getLocalFingerprint()) return;
+      const snapshot = options.readLocalStorageWorkspace();
+      if (!snapshot) return;
+      const fp = meta.fingerprint || computeWorkspaceFingerprint(snapshot);
+      if (fp === options.getLocalFingerprint()) return;
+      options.onRemoteUpdate({
+        revision: typeof meta.revision === 'number' ? meta.revision : options.getLocalRevision(),
+        updatedAt: meta.updatedAt || new Date().toISOString(),
+        fingerprint: fp,
+        payload: snapshot,
+        source: 'storage',
+      });
+    } catch {
+      // Ignore storage parse issues
+    }
+  };
+  window.addEventListener('storage', handleStorageEvent);
+
+  // 4. Auto-pull fresh updates when returning to tab or coming back online
+  const handleVisibilityOrOnline = () => {
+    if (document.visibilityState === 'visible') {
+      void pullLatestFromServer('poll');
+      if (!eventSource) {
+        connectStream();
+      }
+    }
+  };
+  document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+  window.addEventListener('online', handleVisibilityOrOnline);
+
+  return () => {
+    closed = true;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (eventSource) eventSource.close();
+    if (channel) channel.close();
+    window.removeEventListener('storage', handleStorageEvent);
+    document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+    window.removeEventListener('online', handleVisibilityOrOnline);
+  };
+}

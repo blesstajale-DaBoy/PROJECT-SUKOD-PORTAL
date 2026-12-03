@@ -177,7 +177,7 @@ export function computeWeightedPScore(
  * - Percentage of Total Takers = (Total N of Takers / Actual Takers) * 100
  * - P-SCORE = Weighted sum of the 5 proficiency level percentages based on Test Items
  *   (30 items: 28/25/19/11/3; 50 items: 48/41/31/19/6; 60 items: 58/49/37/20/7)
- * - SKEWNESS = MPS - P-SCORE
+ * - SKEWNESS = 3 × (Mean - Median) / Standard Deviation
  */
 export function computeSectionMetrics(
   record: SectionAssessment,
@@ -268,8 +268,13 @@ export function computeSectionMetrics(
     useRawUploaded && raw?.pScore !== undefined ? raw.pScore : computedPScore;
 
   const mps = Number(record.mps) || 0;
+  const meanVal = Number(record.average) || 0;
+  const medianVal = Number(record.median) || 0;
+  const stdDevVal = Number(record.stdDeviation) || 0;
+  const computedSkewness =
+    stdDevVal > 0 ? (3 * (meanVal - medianVal)) / stdDevVal : 0;
   const skewness =
-    useRawUploaded && raw?.skewness !== undefined ? raw.skewness : mps - pScore;
+    useRawUploaded && raw?.skewness !== undefined ? raw.skewness : computedSkewness;
 
   return {
     bands,

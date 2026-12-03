@@ -914,7 +914,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen w-full relative overflow-hidden bg-[#14070B] text-stone-100 flex flex-col justify-between selection:bg-[#C99422]/30">
+    <div className="min-h-[100dvh] w-full relative overflow-x-clip bg-[#14070B] text-stone-100 flex flex-col justify-between selection:bg-[#C99422]/30">
       {/* Subtle architectural radial lighting backdrop */}
       <div
         aria-hidden="true"
@@ -1544,7 +1544,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
               </div>
 
               {/* 3-Role Selector ONLY: Super Admin | Teacher | Students */}
-              <div className="px-5 sm:px-6 pt-4 space-y-2">
+              <div className="px-4 sm:px-6 pt-4 space-y-2">
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-stone-500 text-center">
                   Select Your Account Role
                 </p>
@@ -1559,7 +1559,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                       setStaffError(null);
                       setAddAccountError(null);
                     }}
-                    className={`inline-flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`inline-flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 py-2 px-1 sm:px-2 text-[11px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                       loginMode === 'super_admin'
                         ? 'bg-[#661224] text-white shadow-xs'
                         : 'text-stone-600 hover:text-stone-900'
@@ -1578,7 +1578,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                       setStaffError(null);
                       setAddAccountError(null);
                     }}
-                    className={`inline-flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`inline-flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 py-2 px-1 sm:px-2 text-[11px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                       loginMode === 'teacher'
                         ? 'bg-[#661224] text-white shadow-xs'
                         : 'text-stone-600 hover:text-stone-900'
@@ -1594,7 +1594,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                       setStudentError(null);
                       setRegStuError(null);
                     }}
-                    className={`inline-flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`inline-flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 py-2 px-1 sm:px-2 text-[11px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                       loginMode === 'student'
                         ? 'bg-[#661224] text-white shadow-xs'
                         : 'text-stone-600 hover:text-stone-900'
@@ -1608,7 +1608,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
               {/* ==================== SUPER ADMIN & TEACHER ROLE TABS ==================== */}
               {(loginMode === 'super_admin' || loginMode === 'teacher') && (
-                <div className="p-5 sm:p-6 space-y-4 max-h-[68vh] overflow-y-auto">
+                <div className="p-4 sm:p-6 space-y-4 max-h-[72dvh] sm:max-h-[68vh] overflow-y-auto">
                   {/* Inline Sign In / Add Account Sub-Toggle */}
                   <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#FAF8F8] border border-stone-200 rounded-md">
                     <button
@@ -1617,14 +1617,14 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                         setStaffSubMode('signin');
                         setAddAccountError(null);
                       }}
-                      className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-semibold rounded transition-colors cursor-pointer ${
+                      className={`inline-flex items-center justify-center gap-1.5 py-2 sm:py-1.5 px-2 sm:px-2.5 text-[11px] sm:text-xs font-semibold rounded transition-colors cursor-pointer ${
                         staffSubMode === 'signin'
                           ? 'bg-[#661224] text-white'
                           : 'text-stone-600 hover:text-stone-900'
                       }`}
                     >
                       <LogIn className="w-3.5 h-3.5 shrink-0" />
-                      <span>
+                      <span className="truncate">
                         {loginMode === 'super_admin' ? 'Admin Sign In' : 'Teacher Sign In'}
                       </span>
                     </button>
@@ -1634,14 +1634,14 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                         setStaffSubMode('add_account');
                         setStaffError(null);
                       }}
-                      className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-semibold rounded transition-colors cursor-pointer ${
+                      className={`inline-flex items-center justify-center gap-1.5 py-2 sm:py-1.5 px-2 sm:px-2.5 text-[11px] sm:text-xs font-semibold rounded transition-colors cursor-pointer ${
                         staffSubMode === 'add_account'
                           ? 'bg-[#661224] text-white'
                           : 'text-stone-600 hover:text-stone-900'
                       }`}
                     >
                       <UserPlus className="w-3.5 h-3.5 shrink-0" />
-                      <span>
+                      <span className="truncate">
                         {loginMode === 'super_admin'
                           ? 'Add Admin Account'
                           : 'Add Teacher Account'}

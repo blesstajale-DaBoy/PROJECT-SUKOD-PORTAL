@@ -169,13 +169,13 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
 
             {/* Term Filter Segmented Control */}
             {onChangeTermFilter && selectedTermFilter && (
-              <div className="inline-flex items-center p-0.5 bg-stone-200/80 rounded-md">
+              <div className="grid grid-cols-4 sm:inline-flex items-center p-0.5 bg-stone-200/80 rounded-md w-full sm:w-auto">
                 {(['Term 1', 'Term 2', 'Term 3', 'ALL'] as const).map((tOpt) => (
                   <button
                     key={tOpt}
                     type="button"
                     onClick={() => onChangeTermFilter(tOpt)}
-                    className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-2 sm:px-2.5 py-1.5 text-[11px] sm:text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       selectedTermFilter === tOpt
                         ? 'bg-white text-[#661224] shadow-xs font-semibold'
                         : 'text-stone-600 hover:text-stone-900'
@@ -188,7 +188,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
             )}
 
             {anyHasRawOverrides && (
-              <div className="inline-flex items-center p-0.5 bg-stone-200/80 rounded-md">
+              <div className="grid grid-cols-2 sm:inline-flex items-center p-0.5 bg-stone-200/80 rounded-md w-full sm:w-auto">
                 <button
                   type="button"
                   onClick={() => setUseRawUploaded(false)}
@@ -867,7 +867,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
             </div>
 
             {/* Horizontal Scroll Hint & Formula Legend */}
-            <div className="px-5 py-3 bg-[#FAF8F8] border-t border-stone-200 flex flex-wrap items-center justify-between gap-3 text-[11px] text-stone-500">
+            <div className="px-3.5 sm:px-5 py-3 bg-[#FAF8F8] border-t border-stone-200 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 text-[11px] text-stone-500">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 <span>
                   <strong className="text-stone-700">TOTAL N</strong> = MALE + FEMALE
@@ -879,7 +879,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                   <strong className="text-stone-700">P-SCORE</strong> = Weighted Sum of Proficiency % (30 items: 28/25/19/11/3 · 50 items: 48/41/31/19/6 · 60 items: 58/49/37/20/7)
                 </span>
                 <span>
-                  <strong className="text-stone-700">Skewness</strong> = MPS − P-SCORE
+                  <strong className="text-stone-700">Skewness</strong> = 3 × (Mean − Median) ÷ Std. Dev.
                 </span>
               </div>
               <span className="no-print text-stone-400">

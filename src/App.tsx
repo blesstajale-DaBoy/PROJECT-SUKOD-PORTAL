@@ -94,6 +94,17 @@ import {
   syncSchoolYearToCloud,
   syncStudentToCloud,
 } from './services/cloudSyncService';
+import {
+  broadcastWorkspaceToLocalTabs,
+  computeWorkspaceFingerprint,
+  fetchServerWorkspaceState,
+  getRealtimeClientId,
+  loadLocalSyncMeta,
+  pushServerWorkspaceState,
+  saveLocalSyncMeta,
+  sendWorkspaceBeacon,
+  subscribeRealtimeWorkspace,
+} from './services/realtimeSyncService';
 import { downloadOfficialTemplate } from './utils/excelService';
 import {
   computeSchoolSummary,
@@ -384,8 +395,207 @@ export default function App() {
     [firebaseUser]
   );
 
-  // Persist state in localStorage
+  // ==================== AUTOMATIC REAL-TIME AUTO-SYNC ON PREVIEW CHANGES ====================
+  const initialFingerprintRef = useRef<string>(
+    computeWorkspaceFingerprint(latestWorkspaceRef.current)
+  );
+  const lastCommittedFingerprintRef = useRef<string>(initialFingerprintRef.current);
+  const lastSyncedRevisionRef = useRef<number>(loadLocalSyncMeta()?.revision ?? 0);
+  const applyingRemoteUpdateRef = useRef<boolean>(false);
+  const serverHydratedRef = useRef<boolean>(false);
+  const pendingPushRef = useRef<{
+    payload: FullWorkspacePayload;
+    fingerprint: string;
+  } | null>(null);
+  const pushDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const readLocalStorageWorkspace = useCallback((): FullWorkspacePayload | null => {
+    try {
+      const sy = loadStoredString(STORAGE_KEYS.schoolYear, SCHOOL_YEAR);
+      const accs = loadStoredArray<UserAccount>(STORAGE_KEYS.accounts, []);
+      if (accs.length === 0) return null;
+      return {
+        schoolYear: sy,
+        accounts: normalizePortalAccounts(accs).accounts,
+        students: loadStoredArray<StudentRecord>(STORAGE_KEYS.students, SEED_STUDENTS),
+        assessments: loadStoredArray<SectionAssessment>(
+          STORAGE_KEYS.assessments,
+          SEED_ASSESSMENTS
+        ),
+        examPackages: loadStoredArray<SubjectExamPackage>(
+          STORAGE_KEYS.packages,
+          SEED_EXAM_PACKAGES
+        ),
+        schedules: loadStoredArray<ExamScheduleConfig>(
+          STORAGE_KEYS.schedules,
+          SEED_SCHEDULES
+        ),
+        activityLogs: loadStoredArray<ExamActivityLog>(
+          STORAGE_KEYS.activityLogs,
+          SEED_ACTIVITY_LOGS
+        ),
+        retakeRequests: loadStoredArray<RetakeRequest>(
+          STORAGE_KEYS.retakeRequests,
+          SEED_RETAKE_REQUESTS
+        ),
+      };
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const applyRemoteWorkspacePayload = useCallback(
+    (payload: FullWorkspacePayload, revision: number, updatedAt: string, fingerprint: string) => {
+      const normalizedAccounts =
+        payload.accounts && payload.accounts.length > 0
+          ? normalizePortalAccounts(payload.accounts).accounts
+          : SEED_ACCOUNTS;
+
+      const normalizedPayload: FullWorkspacePayload = {
+        schoolYear: payload.schoolYear || SCHOOL_YEAR,
+        accounts: normalizedAccounts,
+        students: Array.isArray(payload.students) ? payload.students : SEED_STUDENTS,
+        assessments:
+          Array.isArray(payload.assessments) && payload.assessments.length > 0
+            ? payload.assessments
+            : SEED_ASSESSMENTS,
+        examPackages:
+          Array.isArray(payload.examPackages) && payload.examPackages.length > 0
+            ? payload.examPackages
+            : SEED_EXAM_PACKAGES,
+        schedules: Array.isArray(payload.schedules) ? payload.schedules : SEED_SCHEDULES,
+        activityLogs: Array.isArray(payload.activityLogs)
+          ? payload.activityLogs
+          : SEED_ACTIVITY_LOGS,
+        retakeRequests: Array.isArray(payload.retakeRequests)
+          ? payload.retakeRequests
+          : SEED_RETAKE_REQUESTS,
+      };
+
+      const normalizedFp = computeWorkspaceFingerprint(normalizedPayload);
+      applyingRemoteUpdateRef.current = true;
+      lastCommittedFingerprintRef.current = normalizedFp;
+      lastSyncedRevisionRef.current = Math.max(lastSyncedRevisionRef.current, revision);
+      pendingPushRef.current = null;
+      if (pushDebounceTimerRef.current) {
+        clearTimeout(pushDebounceTimerRef.current);
+        pushDebounceTimerRef.current = null;
+      }
+
+      setSchoolYear(normalizedPayload.schoolYear);
+      setAccounts(normalizedPayload.accounts);
+      setStudents(normalizedPayload.students);
+      setAssessments(normalizedPayload.assessments);
+      setExamPackages(normalizedPayload.examPackages);
+      setSchedules(normalizedPayload.schedules);
+      setActivityLogs(normalizedPayload.activityLogs);
+      setRetakeRequests(normalizedPayload.retakeRequests);
+
+      saveLocalSyncMeta({
+        revision: lastSyncedRevisionRef.current,
+        updatedAt: updatedAt || new Date().toISOString(),
+        fingerprint: fingerprint || normalizedFp,
+        clientId: getRealtimeClientId(),
+      });
+    },
+    []
+  );
+
+  // Initial server hydration + live SSE / BroadcastChannel / storage auto-sync subscription
   useEffect(() => {
+    let active = true;
+
+    void (async () => {
+      const localSnapshot = latestWorkspaceRef.current;
+      const localFp = computeWorkspaceFingerprint(localSnapshot);
+      const localMeta = loadLocalSyncMeta();
+      const serverEnvelope = await fetchServerWorkspaceState();
+      if (!active) return;
+
+      if (serverEnvelope?.initialized && serverEnvelope.payload) {
+        const serverFp =
+          serverEnvelope.fingerprint || computeWorkspaceFingerprint(serverEnvelope.payload);
+        const localHasNewerUnsyncedEdits =
+          Boolean(localMeta?.updatedAt) &&
+          Boolean(serverEnvelope.updatedAt) &&
+          localMeta!.updatedAt > serverEnvelope.updatedAt &&
+          localFp !== serverFp;
+
+        if (localHasNewerUnsyncedEdits) {
+          const pushed = await pushServerWorkspaceState(localSnapshot, localFp);
+          if (active && pushed.ok) {
+            lastCommittedFingerprintRef.current = localFp;
+            lastSyncedRevisionRef.current = pushed.revision ?? serverEnvelope.revision + 1;
+            saveLocalSyncMeta({
+              revision: lastSyncedRevisionRef.current,
+              updatedAt: pushed.updatedAt || new Date().toISOString(),
+              fingerprint: localFp,
+              clientId: getRealtimeClientId(),
+            });
+          }
+        } else if (serverFp !== localFp) {
+          applyRemoteWorkspacePayload(
+            serverEnvelope.payload,
+            serverEnvelope.revision,
+            serverEnvelope.updatedAt,
+            serverFp
+          );
+        } else {
+          lastCommittedFingerprintRef.current = serverFp;
+          lastSyncedRevisionRef.current = serverEnvelope.revision;
+        }
+      } else {
+        // Seed server automatically on first run so all other devices & tabs receive this state
+        const pushed = await pushServerWorkspaceState(localSnapshot, localFp);
+        if (active && pushed.ok) {
+          lastCommittedFingerprintRef.current = localFp;
+          lastSyncedRevisionRef.current = pushed.revision ?? 1;
+          saveLocalSyncMeta({
+            revision: lastSyncedRevisionRef.current,
+            updatedAt: pushed.updatedAt || new Date().toISOString(),
+            fingerprint: localFp,
+            clientId: getRealtimeClientId(),
+          });
+        }
+      }
+
+      serverHydratedRef.current = true;
+    })();
+
+    const unsubscribeRealtime = subscribeRealtimeWorkspace({
+      getLocalFingerprint: () => computeWorkspaceFingerprint(latestWorkspaceRef.current),
+      getLocalRevision: () => lastSyncedRevisionRef.current,
+      readLocalStorageWorkspace,
+      onRemoteUpdate: (update) => {
+        if (!active) return;
+        applyRemoteWorkspacePayload(
+          update.payload,
+          update.revision,
+          update.updatedAt,
+          update.fingerprint
+        );
+      },
+    });
+
+    return () => {
+      active = false;
+      unsubscribeRealtime();
+    };
+  }, [applyRemoteWorkspacePayload, readLocalStorageWorkspace]);
+
+  // Persist locally & auto-sync every preview/workspace change in real time
+  useEffect(() => {
+    const snapshot: FullWorkspacePayload = {
+      schoolYear,
+      accounts,
+      students,
+      assessments,
+      examPackages,
+      schedules,
+      activityLogs,
+      retakeRequests,
+    };
+
     try {
       localStorage.setItem(STORAGE_KEYS.schoolYear, schoolYear);
       localStorage.setItem(STORAGE_KEYS.accounts, JSON.stringify(accounts));
@@ -398,6 +608,64 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
+
+    const fp = computeWorkspaceFingerprint(snapshot);
+
+    if (applyingRemoteUpdateRef.current) {
+      applyingRemoteUpdateRef.current = false;
+      lastCommittedFingerprintRef.current = fp;
+      return;
+    }
+
+    if (fp === lastCommittedFingerprintRef.current) {
+      return;
+    }
+
+    const optimisticRev = lastSyncedRevisionRef.current + 1;
+    const nowIso = new Date().toISOString();
+    saveLocalSyncMeta({
+      revision: optimisticRev,
+      updatedAt: nowIso,
+      fingerprint: fp,
+      clientId: getRealtimeClientId(),
+    });
+    broadcastWorkspaceToLocalTabs(snapshot, fp, optimisticRev);
+
+    pendingPushRef.current = { payload: snapshot, fingerprint: fp };
+
+    if (pushDebounceTimerRef.current) {
+      clearTimeout(pushDebounceTimerRef.current);
+    }
+
+    pushDebounceTimerRef.current = setTimeout(() => {
+      pushDebounceTimerRef.current = null;
+      const pending = pendingPushRef.current;
+      if (!pending || pending.fingerprint === lastCommittedFingerprintRef.current) return;
+
+      void pushServerWorkspaceState(pending.payload, pending.fingerprint).then((res) => {
+        if (res.ok) {
+          lastCommittedFingerprintRef.current = pending.fingerprint;
+          if (typeof res.revision === 'number') {
+            lastSyncedRevisionRef.current = res.revision;
+          }
+          if (pendingPushRef.current?.fingerprint === pending.fingerprint) {
+            pendingPushRef.current = null;
+          }
+          saveLocalSyncMeta({
+            revision: lastSyncedRevisionRef.current,
+            updatedAt: res.updatedAt || new Date().toISOString(),
+            fingerprint: pending.fingerprint,
+            clientId: getRealtimeClientId(),
+          });
+        }
+      });
+    }, 300);
+
+    return () => {
+      if (pushDebounceTimerRef.current) {
+        clearTimeout(pushDebounceTimerRef.current);
+      }
+    };
   }, [
     schoolYear,
     accounts,
@@ -408,6 +676,37 @@ export default function App() {
     activityLogs,
     retakeRequests,
   ]);
+
+  // Flush any pending preview edits immediately on tab hide / page close
+  useEffect(() => {
+    const flushPendingChanges = () => {
+      const pending = pendingPushRef.current;
+      if (!pending || pending.fingerprint === lastCommittedFingerprintRef.current) return;
+      if (pushDebounceTimerRef.current) {
+        clearTimeout(pushDebounceTimerRef.current);
+        pushDebounceTimerRef.current = null;
+      }
+      const sent = sendWorkspaceBeacon(pending.payload, pending.fingerprint);
+      if (!sent) {
+        void pushServerWorkspaceState(pending.payload, pending.fingerprint, {
+          keepalive: true,
+        });
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingChanges();
+      }
+    };
+
+    window.addEventListener('pagehide', flushPendingChanges);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingChanges);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
 
   useEffect(() => {
     if (!notice) return;
@@ -1657,19 +1956,19 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen flex bg-[#F9F8F7] text-stone-900">
-      {/* Mobile Sidebar Backdrop */}
+    <div className="min-h-[100dvh] flex bg-[#F9F8F7] text-stone-900">
+      {/* Mobile & Tablet Sidebar Backdrop */}
       {mobileMenuOpen && (
         <div
-          className="fixed inset-0 z-40 bg-black/40 lg:hidden"
+          className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px] lg:hidden"
           onClick={() => setMobileMenuOpen(false)}
         />
       )}
 
       {/* ==================== LEFT INSTITUTIONAL SIDEBAR ==================== */}
       <aside
-        className={`no-print fixed lg:static inset-y-0 left-0 z-40 w-64 bg-white border-r border-stone-200 flex flex-col justify-between transition-transform duration-200 ${
-          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+        className={`no-print fixed lg:sticky lg:top-0 inset-y-0 left-0 z-40 w-[min(17rem,84vw)] lg:w-64 lg:h-[100dvh] bg-white border-r border-stone-200 flex flex-col justify-between transition-transform duration-200 ${
+          mobileMenuOpen ? 'translate-x-0 shadow-2xl lg:shadow-none' : '-translate-x-full lg:translate-x-0'
         }`}
       >
         <div className="flex flex-col min-h-0 overflow-y-auto">
@@ -2294,13 +2593,13 @@ export default function App() {
       {/* ==================== MAIN CONTENT WORKSPACE ==================== */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Workspace Header */}
-        <header className="no-print sticky top-0 z-30 bg-white border-b border-stone-200 px-3 sm:px-5 lg:px-7 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-4">
+        <header className="no-print sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-stone-200 px-2.5 sm:px-5 lg:px-7 py-2 sm:py-3 flex items-center justify-between gap-1.5 sm:gap-4">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="lg:hidden p-2 text-stone-600 hover:text-stone-900 border border-stone-200 rounded-md shrink-0"
+              className="lg:hidden p-2 text-stone-600 hover:text-stone-900 border border-stone-200 rounded-md shrink-0 cursor-pointer"
             >
               <Menu className="w-4 h-4" />
             </button>
@@ -2313,8 +2612,8 @@ export default function App() {
               <span className="text-[#661224] sm:text-stone-900 font-bold sm:font-semibold">
                 SUKOD Portal
               </span>
-              <span className="hidden sm:inline mx-2 text-stone-300">/</span>
-              <span className="hidden sm:inline">{breadcrumbTrail}</span>
+              <span className="hidden md:inline mx-2 text-stone-300">/</span>
+              <span className="hidden md:inline">{breadcrumbTrail}</span>
             </div>
           </div>
 
@@ -2347,7 +2646,8 @@ export default function App() {
                 >
                   <Upload className="w-3.5 h-3.5 shrink-0" />
                   <span className="hidden md:inline">Upload the Test Questionnaire</span>
-                  <span className="md:hidden">Upload Test</span>
+                  <span className="hidden sm:inline md:hidden">Upload Test</span>
+                  <span className="sm:hidden">Upload</span>
                 </button>
               </>
             )}
@@ -2365,10 +2665,11 @@ export default function App() {
             <button
               type="button"
               onClick={handleLogout}
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded-md hover:bg-[#F8E8EC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Logout"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded-md hover:bg-[#F8E8EC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5 shrink-0" />
-              <span>Logout</span>
+              <span className="hidden xs:inline sm:inline">Logout</span>
             </button>
           </div>
         </header>
@@ -2858,7 +3159,7 @@ export default function App() {
         {!isStudentMode && (
           <nav
             aria-label="Mobile quick navigation"
-            className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-stone-200 px-1 py-1.5 grid grid-cols-5 gap-0.5"
+            className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-xs border-t border-stone-200 shadow-[0_-4px_16px_rgba(0,0,0,0.06)] px-1 pt-1.5 safe-bottom-nav grid grid-cols-5 gap-0.5"
           >
             {isTeacher ? (
               <>

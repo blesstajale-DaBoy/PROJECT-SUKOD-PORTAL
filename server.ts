@@ -659,6 +659,272 @@ async function createServer() {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '25mb' }));
+  app.use(express.text({ type: 'text/plain', limit: '25mb' }));
+
+  // ==================== REAL-TIME WORKSPACE AUTO-SYNC ENGINE ====================
+  const WORKSPACE_STATE_FILE = path.resolve(__dirname, '.sukod-workspace-state.json');
+
+  interface StoredWorkspaceEnvelope {
+    initialized: boolean;
+    revision: number;
+    updatedAt: string;
+    updatedByClientId: string;
+    fingerprint: string;
+    payload: {
+      schoolYear: string;
+      accounts: unknown[];
+      students: unknown[];
+      assessments: unknown[];
+      examPackages: unknown[];
+      schedules: unknown[];
+      activityLogs: unknown[];
+      retakeRequests: unknown[];
+    } | null;
+  }
+
+  const sseSyncClients = new Set<{ res: Response; clientId: string }>();
+
+  function loadPersistedWorkspaceEnvelope(): StoredWorkspaceEnvelope {
+    try {
+      if (fs.existsSync(WORKSPACE_STATE_FILE)) {
+        const raw = fs.readFileSync(WORKSPACE_STATE_FILE, 'utf-8');
+        const parsed = JSON.parse(raw) as Partial<StoredWorkspaceEnvelope>;
+        if (
+          parsed &&
+          parsed.initialized &&
+          parsed.payload &&
+          Array.isArray(parsed.payload.accounts) &&
+          Array.isArray(parsed.payload.assessments)
+        ) {
+          return {
+            initialized: true,
+            revision: typeof parsed.revision === 'number' && parsed.revision > 0 ? parsed.revision : 1,
+            updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+            updatedByClientId:
+              typeof parsed.updatedByClientId === 'string' ? parsed.updatedByClientId : 'server',
+            fingerprint: typeof parsed.fingerprint === 'string' ? parsed.fingerprint : '',
+            payload: parsed.payload,
+          };
+        }
+      }
+    } catch (err) {
+      console.error('Could not load saved workspace snapshot:', err instanceof Error ? err.message : err);
+    }
+    return {
+      initialized: false,
+      revision: 0,
+      updatedAt: '',
+      updatedByClientId: '',
+      fingerprint: '',
+      payload: null,
+    };
+  }
+
+  let liveWorkspaceEnvelope: StoredWorkspaceEnvelope = loadPersistedWorkspaceEnvelope();
+
+  function saveWorkspaceEnvelopeToDisk(envelope: StoredWorkspaceEnvelope): void {
+    try {
+      const tmpFile = `${WORKSPACE_STATE_FILE}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(envelope), 'utf-8');
+      fs.renameSync(tmpFile, WORKSPACE_STATE_FILE);
+    } catch (err) {
+      console.error('Failed to persist workspace snapshot:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  function validateWorkspacePayload(raw: unknown): StoredWorkspaceEnvelope['payload'] | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    if (
+      typeof obj.schoolYear !== 'string' ||
+      obj.schoolYear.trim().length < 2 ||
+      obj.schoolYear.length > 64 ||
+      !Array.isArray(obj.accounts) ||
+      !Array.isArray(obj.students) ||
+      !Array.isArray(obj.assessments) ||
+      !Array.isArray(obj.examPackages) ||
+      !Array.isArray(obj.schedules) ||
+      !Array.isArray(obj.activityLogs) ||
+      !Array.isArray(obj.retakeRequests)
+    ) {
+      return null;
+    }
+    return {
+      schoolYear: obj.schoolYear.trim(),
+      accounts: obj.accounts,
+      students: obj.students,
+      assessments: obj.assessments,
+      examPackages: obj.examPackages,
+      schedules: obj.schedules,
+      activityLogs: obj.activityLogs,
+      retakeRequests: obj.retakeRequests,
+    };
+  }
+
+  function commitAndBroadcastWorkspace(
+    rawPayload: unknown,
+    clientIdRaw: unknown,
+    fingerprintRaw: unknown
+  ): { ok: true; revision: number; updatedAt: string; changed: boolean } | { ok: false; error: string } {
+    const validated = validateWorkspacePayload(rawPayload);
+    if (!validated) {
+      return { ok: false, error: 'Invalid workspace snapshot payload.' };
+    }
+    const serializedPayload = JSON.stringify(validated);
+    if (Buffer.byteLength(serializedPayload, 'utf-8') > MAX_UPLOAD_BYTES) {
+      return { ok: false, error: 'Workspace snapshot exceeds maximum sync payload size.' };
+    }
+    const clientId =
+      typeof clientIdRaw === 'string' && clientIdRaw.trim()
+        ? clientIdRaw.trim().slice(0, 80)
+        : 'anonymous-tab';
+    const fingerprint =
+      typeof fingerprintRaw === 'string' && fingerprintRaw.trim()
+        ? fingerprintRaw.trim().slice(0, 128)
+        : crypto.createHash('sha256').update(serializedPayload).digest('hex');
+
+    // No-op skip if identical to already-committed snapshot
+    if (liveWorkspaceEnvelope.initialized && liveWorkspaceEnvelope.fingerprint === fingerprint) {
+      return {
+        ok: true,
+        revision: liveWorkspaceEnvelope.revision,
+        updatedAt: liveWorkspaceEnvelope.updatedAt,
+        changed: false,
+      };
+    }
+
+    const nextRevision = liveWorkspaceEnvelope.revision + 1;
+    const nowIso = new Date().toISOString();
+    liveWorkspaceEnvelope = {
+      initialized: true,
+      revision: nextRevision,
+      updatedAt: nowIso,
+      updatedByClientId: clientId,
+      fingerprint,
+      payload: validated,
+    };
+
+    saveWorkspaceEnvelopeToDisk(liveWorkspaceEnvelope);
+
+    const broadcastPacket = `data: ${JSON.stringify({
+      type: 'workspace_update',
+      revision: nextRevision,
+      updatedAt: nowIso,
+      clientId,
+      fingerprint,
+      payload: validated,
+    })}\n\n`;
+
+    for (const subscriber of sseSyncClients) {
+      if (subscriber.clientId === clientId) continue;
+      if (subscriber.res.writableEnded) {
+        sseSyncClients.delete(subscriber);
+        continue;
+      }
+      try {
+        subscriber.res.write(broadcastPacket);
+      } catch {
+        sseSyncClients.delete(subscriber);
+      }
+    }
+
+    return { ok: true, revision: nextRevision, updatedAt: nowIso, changed: true };
+  }
+
+  app.get('/api/workspace/state', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      initialized: liveWorkspaceEnvelope.initialized,
+      revision: liveWorkspaceEnvelope.revision,
+      updatedAt: liveWorkspaceEnvelope.updatedAt,
+      updatedByClientId: liveWorkspaceEnvelope.updatedByClientId,
+      fingerprint: liveWorkspaceEnvelope.fingerprint,
+      payload: liveWorkspaceEnvelope.payload,
+    });
+  });
+
+  app.put('/api/workspace/state', (req: Request, res: Response) => {
+    const body = req.body as {
+      clientId?: unknown;
+      fingerprint?: unknown;
+      payload?: unknown;
+    };
+    const result = commitAndBroadcastWorkspace(body?.payload, body?.clientId, body?.fingerprint);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/workspace/beacon', (req: Request, res: Response) => {
+    let parsed: { clientId?: unknown; fingerprint?: unknown; payload?: unknown } | null = null;
+    if (typeof req.body === 'string') {
+      try {
+        parsed = JSON.parse(req.body) as {
+          clientId?: unknown;
+          fingerprint?: unknown;
+          payload?: unknown;
+        };
+      } catch {
+        parsed = null;
+      }
+    } else if (req.body && typeof req.body === 'object') {
+      parsed = req.body as { clientId?: unknown; fingerprint?: unknown; payload?: unknown };
+    }
+    if (!parsed) {
+      res.status(400).json({ error: 'Invalid beacon body.' });
+      return;
+    }
+    const result = commitAndBroadcastWorkspace(parsed.payload, parsed.clientId, parsed.fingerprint);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.get('/api/workspace/stream', (req: Request, res: Response) => {
+    const rawClientId = typeof req.query.clientId === 'string' ? req.query.clientId : '';
+    const clientId = rawClientId.trim().slice(0, 80) || `client-${Date.now()}`;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const subscriber = { res, clientId };
+    sseSyncClients.add(subscriber);
+
+    res.write(
+      `data: ${JSON.stringify({
+        type: 'connected',
+        revision: liveWorkspaceEnvelope.revision,
+        updatedAt: liveWorkspaceEnvelope.updatedAt,
+        fingerprint: liveWorkspaceEnvelope.fingerprint,
+      })}\n\n`
+    );
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded) {
+        clearInterval(heartbeat);
+        sseSyncClients.delete(subscriber);
+        return;
+      }
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        sseSyncClients.delete(subscriber);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseSyncClients.delete(subscriber);
+    });
+  });
 
   // 0. Client metadata for Exam Activity Logs (IP & User-Agent)
   app.get('/api/client-info', (req: Request, res: Response) => {
@@ -800,25 +1066,47 @@ async function createServer() {
 
   // 2. Parse uploaded Test Questionnaire (Local File or Google Link) -> Auto-generate Exam Questions
   app.post('/api/parse-questionnaire', async (req: Request, res: Response) => {
-    try {
-      const {
-        fileBase64,
-        mimeType,
-        fileName,
-        textContent,
-        googleUrl,
-        subjectHeader,
-        tosEntries,
-      } = req.body as {
-        fileBase64?: string;
-        mimeType?: string;
-        fileName?: string;
-        textContent?: string;
-        googleUrl?: string;
-        subjectHeader?: string;
-        tosEntries?: Array<{ competencyCode?: string; competency: string; itemNumbers: number[] }>;
-      };
+    const {
+      fileBase64,
+      mimeType,
+      fileName,
+      textContent,
+      googleUrl,
+      subjectHeader,
+      tosEntries,
+      stream: wantStream,
+    } = req.body as {
+      fileBase64?: string;
+      mimeType?: string;
+      fileName?: string;
+      textContent?: string;
+      googleUrl?: string;
+      subjectHeader?: string;
+      tosEntries?: Array<{ competencyCode?: string; competency: string; itemNumbers: number[] }>;
+      stream?: boolean;
+    };
 
+    const sendSse = (payload: Record<string, unknown>) => {
+      if (!wantStream || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    if (wantStream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+      sendSse({
+        type: 'status',
+        stage: 'reading',
+        message: googleUrl
+          ? 'Downloading file from Google link...'
+          : 'Reading uploaded document...',
+      });
+    }
+
+    try {
       const prepared = await prepareDocumentForGemini({
         fileBase64,
         mimeType,
@@ -843,34 +1131,47 @@ async function createServer() {
           (q) => q.choices.A !== 'Option A' && q.choices.B !== 'Option B'
         );
         if (fastQuestions.length >= 1 && hasRealChoices) {
-          res.json({
+          const donePayload = {
             fileName: prepared.resolvedFileName,
             questions: fastQuestions,
             mode: 'instant',
-          });
+          };
+          if (wantStream) {
+            sendSse({ type: 'done', ...donePayload });
+            res.end();
+          } else {
+            res.json(donePayload);
+          }
           return;
         }
       }
+
+      sendSse({
+        type: 'status',
+        stage: 'extracting',
+        message: 'Reading document layout & extracting exam questions...',
+      });
 
       const ai = getGeminiClient();
 
       const tosHint =
         Array.isArray(tosEntries) && tosEntries.length > 0
-          ? `\nUse this Table of Specifications (TOS) to map each item number to its matching learning competency:\n${JSON.stringify(
-              tosEntries
+          ? `\nMap item numbers to matching competency from this TOS:\n${JSON.stringify(
+              tosEntries.map((t) => ({
+                code: t.competencyCode || '',
+                comp: t.competency,
+                items: t.itemNumbers,
+              }))
             )}`
           : '';
 
-      const promptText = `You are an academic assessment extractor for Barobo National High School (SUKOD Portal).
-Extract and generate ALL numbered exam questions from the provided Test Questionnaire for subject "${
+      const promptText = `Extract ALL exam questions from this Test Questionnaire for "${
         subjectHeader || 'General Subject'
-      }".
+      }" as compact JSON.
 Rules:
-- Preserve every numbered item in order (1, 2, 3, ...).
-- Each question must have 4 options: choiceA, choiceB, choiceC, choiceD. If an item in the source is True/False or Identification, convert cleanly or supply sensible choices while keeping the exact source wording.
-- Determine the correctAnswer ("A", "B", "C", or "D") from the answer key in the document, or by solving the question accurately if no answer key is attached.
-- Assign the matching learning competency string (use the provided TOS mapping if itemNumber matches, otherwise infer a concise DepEd learning competency).${tosHint}
-${prepared.extractedText ? `\n--- TEST QUESTIONNAIRE CONTENT ---\n${prepared.extractedText.slice(0, 45000)}` : ''}`;
+- Keep every numbered item in exact order (n = item number 1, 2, 3...).
+- Output keys: n (int), q (question text), a, b, c, d (4 choices; for True/False or Identification keep exact wording and supply clean options), k (correct answer letter "A"|"B"|"C"|"D" from answer key or solved accurately), lc (short learning competency or empty string if none).${tosHint}
+${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.slice(0, 45000)}` : ''}`;
 
       const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> =
         [];
@@ -879,102 +1180,181 @@ ${prepared.extractedText ? `\n--- TEST QUESTIONNAIRE CONTENT ---\n${prepared.ext
       }
       parts.push({ text: promptText });
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              questions: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    itemNumber: { type: Type.INTEGER },
-                    questionText: { type: Type.STRING },
-                    choiceA: { type: Type.STRING },
-                    choiceB: { type: Type.STRING },
-                    choiceC: { type: Type.STRING },
-                    choiceD: { type: Type.STRING },
-                    correctAnswer: { type: Type.STRING },
-                    competency: { type: Type.STRING },
-                  },
-                  required: [
-                    'itemNumber',
-                    'questionText',
-                    'choiceA',
-                    'choiceB',
-                    'choiceC',
-                    'choiceD',
-                    'correctAnswer',
-                  ],
-                },
+      const questionSchema = {
+        type: Type.OBJECT,
+        properties: {
+          items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                n: { type: Type.INTEGER },
+                q: { type: Type.STRING },
+                a: { type: Type.STRING },
+                b: { type: Type.STRING },
+                c: { type: Type.STRING },
+                d: { type: Type.STRING },
+                k: { type: Type.STRING },
+                lc: { type: Type.STRING },
               },
+              required: ['n', 'q', 'a', 'b', 'c', 'd', 'k'],
             },
-            required: ['questions'],
           },
         },
-      });
+        required: ['items'],
+      };
+
+      const runFastAiExtraction = async (
+        model: 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen'
+      ): Promise<string> => {
+        const thinkingLevel =
+          model === 'gemini-3.1-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
+        const streamResp = await ai.models.generateContentStream({
+          model,
+          contents: { parts },
+          config: {
+            thinkingConfig: { thinkingLevel },
+            responseMimeType: 'application/json',
+            responseSchema: questionSchema,
+          },
+        });
+
+        let fullText = '';
+        let lastSentCount = 0;
+        let lastPingTs = Date.now();
+        for await (const chunk of streamResp) {
+          const piece = chunk.text || '';
+          if (!piece) continue;
+          fullText += piece;
+          if (wantStream) {
+            const countMatch = fullText.match(/"q"\s*:/g);
+            const extractedCount = countMatch ? countMatch.length : 0;
+            const now = Date.now();
+            if (extractedCount > lastSentCount || now - lastPingTs >= 450) {
+              lastSentCount = extractedCount;
+              lastPingTs = now;
+              sendSse({
+                type: 'progress',
+                count: extractedCount,
+                message:
+                  extractedCount > 0
+                    ? `Extracted ${extractedCount} question${extractedCount === 1 ? '' : 's'} so far...`
+                    : 'Scanning pages and reading questions...',
+              });
+            }
+          }
+        }
+        return fullText;
+      };
+
+      let rawJsonText = '';
+      try {
+        rawJsonText = await runFastAiExtraction('gemini-3.1-flash-lite');
+      } catch {
+        sendSse({
+          type: 'status',
+          stage: 'extracting',
+          message: 'Switching to secondary AI extractor for complex layout...',
+        });
+        rawJsonText = await runFastAiExtraction('gemini-4-hydrogen');
+      }
 
       const parsed = safeParseGeminiJson<{
-        questions?: Array<{
-          itemNumber: number;
-          questionText: string;
-          choiceA: string;
-          choiceB: string;
-          choiceC: string;
-          choiceD: string;
-          correctAnswer: string;
-          competency?: string;
+        items?: Array<{
+          n: number;
+          q: string;
+          a: string;
+          b: string;
+          c: string;
+          d: string;
+          k: string;
+          lc?: string;
         }>;
-      }>(response.text);
+      }>(rawJsonText);
 
-      const questions = (parsed.questions || []).map((q, idx) => {
-        const cleanAns = (q.correctAnswer || 'A').trim().toUpperCase().charAt(0);
+      const questions = (parsed.items || []).map((q, idx) => {
+        const cleanAns = (q.k || 'A').trim().toUpperCase().charAt(0);
         const validAns: 'A' | 'B' | 'C' | 'D' =
           cleanAns === 'B' || cleanAns === 'C' || cleanAns === 'D' ? cleanAns : 'A';
         return {
           id: `q-${Date.now()}-${idx}`,
-          itemNumber: Number(q.itemNumber) || idx + 1,
-          questionText: q.questionText,
+          itemNumber: Number(q.n) || idx + 1,
+          questionText: q.q,
           choices: {
-            A: q.choiceA,
-            B: q.choiceB,
-            C: q.choiceC,
-            D: q.choiceD,
+            A: q.a,
+            B: q.b,
+            C: q.c,
+            D: q.d,
           },
           correctAnswer: validAns,
-          competency: q.competency || '',
+          competency: q.lc || '',
         };
       });
 
-      res.json({
+      const donePayload = {
         fileName: prepared.resolvedFileName,
         questions,
-      });
+        mode: 'ai-fast',
+      };
+      if (wantStream) {
+        sendSse({ type: 'done', ...donePayload });
+        res.end();
+      } else {
+        res.json(donePayload);
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Failed to extract questions from Test Questionnaire.';
-      res.status(400).json({ error: message });
+      if (wantStream) {
+        sendSse({ type: 'error', error: message });
+        res.end();
+      } else {
+        res.status(400).json({ error: message });
+      }
     }
   });
 
   // 3. Parse uploaded Table of Specifications (TOS) (Local File or Google Link)
   app.post('/api/parse-tos', async (req: Request, res: Response) => {
-    try {
-      const { fileBase64, mimeType, fileName, textContent, googleUrl, subjectHeader } =
-        req.body as {
-          fileBase64?: string;
-          mimeType?: string;
-          fileName?: string;
-          textContent?: string;
-          googleUrl?: string;
-          subjectHeader?: string;
-        };
+    const {
+      fileBase64,
+      mimeType,
+      fileName,
+      textContent,
+      googleUrl,
+      subjectHeader,
+      stream: wantStream,
+    } = req.body as {
+      fileBase64?: string;
+      mimeType?: string;
+      fileName?: string;
+      textContent?: string;
+      googleUrl?: string;
+      subjectHeader?: string;
+      stream?: boolean;
+    };
 
+    const sendSse = (payload: Record<string, unknown>) => {
+      if (!wantStream || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    if (wantStream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+      sendSse({
+        type: 'status',
+        stage: 'reading',
+        message: googleUrl
+          ? 'Downloading TOS from Google link...'
+          : 'Reading uploaded TOS document...',
+      });
+    }
+
+    try {
       const prepared = await prepareDocumentForGemini({
         fileBase64,
         mimeType,
@@ -987,26 +1367,36 @@ ${prepared.extractedText ? `\n--- TEST QUESTIONNAIRE CONTENT ---\n${prepared.ext
       if (prepared.extractedText) {
         const fastEntries = parseTOSTextLocally(prepared.extractedText);
         if (fastEntries.length > 0) {
-          res.json({
+          const donePayload = {
             fileName: prepared.resolvedFileName,
             entries: fastEntries,
             mode: 'instant',
-          });
+          };
+          if (wantStream) {
+            sendSse({ type: 'done', ...donePayload });
+            res.end();
+          } else {
+            res.json(donePayload);
+          }
           return;
         }
       }
 
+      sendSse({
+        type: 'status',
+        stage: 'extracting',
+        message: 'Scanning TOS table and extracting competencies...',
+      });
+
       const ai = getGeminiClient();
 
-      const promptText = `You are an academic Table of Specifications (TOS) parser for Barobo National High School (SUKOD Portal).
-Extract all Learning Competencies and their assigned Item Placement numbers from this TOS document for subject "${
+      const promptText = `Extract all Learning Competencies and Item Placement numbers from this Table of Specifications (TOS) for "${
         subjectHeader || 'General Subject'
-      }".
+      }" as compact JSON.
 Rules:
-- Expand item ranges like "1-5" or "1, 2, 3" into an integer array of itemNumbers (e.g. [1, 2, 3, 4, 5]).
-- Include competencyCode if present (e.g. "EN7RC-I-a-7"), otherwise leave empty string.
-- Include cognitiveLevel if mentioned (e.g. "Remembering", "Understanding", "Applying", "Analyzing", "Evaluating", "Creating").
-${prepared.extractedText ? `\n--- TOS DOCUMENT CONTENT ---\n${prepared.extractedText.slice(0, 45000)}` : ''}`;
+- Expand item ranges like "1-5" or "1, 2, 3" into integer array nums (e.g. [1,2,3,4,5]).
+- Output keys: cd (competencyCode or ""), c (competency text), nums (integer[]), lv (cognitiveLevel e.g. "Remembering"|"Understanding"|"Applying"|"Analyzing"|"Evaluating"|"Creating").
+${prepared.extractedText ? `\n--- TOS DOCUMENT ---\n${prepared.extractedText.slice(0, 45000)}` : ''}`;
 
       const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> =
         [];
@@ -1015,68 +1405,127 @@ ${prepared.extractedText ? `\n--- TOS DOCUMENT CONTENT ---\n${prepared.extracted
       }
       parts.push({ text: promptText });
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              entries: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    competencyCode: { type: Type.STRING },
-                    competency: { type: Type.STRING },
-                    itemNumbers: {
-                      type: Type.ARRAY,
-                      items: { type: Type.INTEGER },
-                    },
-                    cognitiveLevel: { type: Type.STRING },
-                  },
-                  required: ['competency', 'itemNumbers'],
+      const tosSchema = {
+        type: Type.OBJECT,
+        properties: {
+          entries: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                cd: { type: Type.STRING },
+                c: { type: Type.STRING },
+                nums: {
+                  type: Type.ARRAY,
+                  items: { type: Type.INTEGER },
                 },
+                lv: { type: Type.STRING },
               },
+              required: ['c', 'nums'],
             },
-            required: ['entries'],
           },
         },
-      });
+        required: ['entries'],
+      };
+
+      const runFastTosExtraction = async (
+        model: 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen'
+      ): Promise<string> => {
+        const thinkingLevel =
+          model === 'gemini-3.1-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
+        const streamResp = await ai.models.generateContentStream({
+          model,
+          contents: { parts },
+          config: {
+            thinkingConfig: { thinkingLevel },
+            responseMimeType: 'application/json',
+            responseSchema: tosSchema,
+          },
+        });
+
+        let fullText = '';
+        let lastSentCount = 0;
+        let lastPingTs = Date.now();
+        for await (const chunk of streamResp) {
+          const piece = chunk.text || '';
+          if (!piece) continue;
+          fullText += piece;
+          if (wantStream) {
+            const countMatch = fullText.match(/"c"\s*:/g);
+            const extractedCount = countMatch ? countMatch.length : 0;
+            const now = Date.now();
+            if (extractedCount > lastSentCount || now - lastPingTs >= 450) {
+              lastSentCount = extractedCount;
+              lastPingTs = now;
+              sendSse({
+                type: 'progress',
+                count: extractedCount,
+                message:
+                  extractedCount > 0
+                    ? `Extracted ${extractedCount} competenc${extractedCount === 1 ? 'y' : 'ies'} so far...`
+                    : 'Reading TOS columns and item numbers...',
+              });
+            }
+          }
+        }
+        return fullText;
+      };
+
+      let rawJsonText = '';
+      try {
+        rawJsonText = await runFastTosExtraction('gemini-3.1-flash-lite');
+      } catch {
+        sendSse({
+          type: 'status',
+          stage: 'extracting',
+          message: 'Switching to secondary AI extractor for complex TOS layout...',
+        });
+        rawJsonText = await runFastTosExtraction('gemini-4-hydrogen');
+      }
 
       const parsed = safeParseGeminiJson<{
         entries?: Array<{
-          competencyCode?: string;
-          competency: string;
-          itemNumbers: number[];
-          cognitiveLevel?: string;
+          cd?: string;
+          c: string;
+          nums: number[];
+          lv?: string;
         }>;
-      }>(response.text);
+      }>(rawJsonText);
 
       const entries = (parsed.entries || []).map((e, idx) => ({
         id: `tos-${Date.now()}-${idx}`,
-        competencyCode: e.competencyCode || '',
-        competency: e.competency,
+        competencyCode: e.cd || '',
+        competency: e.c,
         itemNumbers: Array.from(
           new Set(
-            (e.itemNumbers || [])
+            (e.nums || [])
               .map((n) => Math.round(Number(n)))
               .filter((n) => Number.isFinite(n) && n > 0)
           )
         ).sort((a, b) => a - b),
-        cognitiveLevel: e.cognitiveLevel || 'Understanding',
+        cognitiveLevel: e.lv || 'Understanding',
       }));
 
-      res.json({
+      const donePayload = {
         fileName: prepared.resolvedFileName,
         entries,
-      });
+        mode: 'ai-fast',
+      };
+      if (wantStream) {
+        sendSse({ type: 'done', ...donePayload });
+        res.end();
+      } else {
+        res.json(donePayload);
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Failed to parse Table of Specifications (TOS).';
-      res.status(400).json({ error: message });
+      if (wantStream) {
+        sendSse({ type: 'error', error: message });
+        res.end();
+      } else {
+        res.status(400).json({ error: message });
+      }
     }
   });
 
