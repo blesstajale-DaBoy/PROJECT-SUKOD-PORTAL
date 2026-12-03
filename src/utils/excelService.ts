@@ -1262,24 +1262,78 @@ export function downloadOfficialTemplate(): void {
   exportSubjectToExcel('ENGLISH - 7', 'Term 1', 'SY 2026–2027', [sampleRecord], false);
 }
 
-export function downloadTOSTemplate(): void {
+function triggerTextDownload(content: string, fileName: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function sanitizeFileSlug(label?: string): string {
+  const clean = (label || '')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  return clean || 'BAROBO_NHS';
+}
+
+export function downloadTOSTemplate(subjectHeader?: string): void {
   const wb = XLSX.utils.book_new();
   const rows = [
     ['Competency Code', 'Learning Competency', 'Item Placement', 'Cognitive Level'],
-    ['EN7RC-I-a-7', 'Use appropriate reading strategies to meet reading goals', '1-2', 'Understanding'],
-    ['EN7V-I-a-22', 'Distinguish between slang and colloquial expressions in conversations', '3-4', 'Analyzing'],
-    ['EN7G-I-a-11', 'Observe correct subject-verb agreement in sentences', '5-6', 'Applying'],
-    ['EN7LT-I-a-1', 'Discover literature as a means of connecting to a significant past', '7-8', 'Understanding'],
-    ['EN7WC-I-a-4', 'Distinguish between oral and written language use', '9-10', 'Evaluating'],
+    ['EN7RC-I-a-7', 'Use appropriate reading strategies to meet reading goals', '1-5', 'Understanding'],
+    ['EN7V-I-a-22', 'Distinguish between slang and colloquial expressions in conversations', '6-10', 'Analyzing'],
+    ['EN7G-I-a-11', 'Observe correct subject-verb agreement in sentences', '11-20', 'Applying'],
+    ['EN7LT-I-a-1', 'Discover literature as a means of connecting to a significant past', '21-35', 'Understanding'],
+    ['EN7WC-I-a-4', 'Distinguish between oral and written language use', '36-50', 'Evaluating'],
   ];
   const ws = XLSX.utils.aoa_to_sheet(rows);
+  ws['!cols'] = [{ wch: 18 }, { wch: 62 }, { wch: 18 }, { wch: 18 }];
   XLSX.utils.book_append_sheet(wb, ws, 'TOS Template');
-  XLSX.writeFile(wb, 'BAROBO_NHS_TOS_Template.xlsx');
+
+  const guideRows = [
+    ['SUKOD Portal — Instant Table of Specifications (TOS) Template Guide'],
+    ['1. Keep the header row on Row 1: Competency Code | Learning Competency | Item Placement | Cognitive Level.'],
+    ['2. Enter item numbers as ranges (e.g., 1-5) or comma-separated lists (e.g., 1, 2, 3, 14, 15).'],
+    ['3. Upload this .xlsx file locally OR upload to Google Sheets (Share: Anyone with the link) and paste the link.'],
+    ['4. SUKOD parses this template directly in under 1 second with 100% accuracy.'],
+  ];
+  const guideWs = XLSX.utils.aoa_to_sheet(guideRows);
+  guideWs['!cols'] = [{ wch: 95 }];
+  XLSX.utils.book_append_sheet(wb, guideWs, 'Guide');
+
+  XLSX.writeFile(wb, `${sanitizeFileSlug(subjectHeader)}_TOS_Template.xlsx`);
 }
 
-export function downloadQuestionnaireTemplate(): void {
+export function downloadTOSTextTemplate(subjectHeader?: string): void {
+  const title = subjectHeader || 'SUBJECT - GRADE';
+  const content = [
+    `BAROBO NATIONAL HIGH SCHOOL — TABLE OF SPECIFICATIONS (TOS)`,
+    `Subject: ${title}`,
+    `Tip: Copy into Microsoft Word (.docx) or Google Docs, edit rows below, then upload for instant generation.`,
+    ``,
+    `Competency Code\tLearning Competency\tItem Placement\tCognitive Level`,
+    `LC-01\tUse appropriate reading strategies to meet reading goals\t1-10\tUnderstanding`,
+    `LC-02\tObserve correct subject-verb agreement in sentences\t11-20\tApplying`,
+    `LC-03\tAnalyze key concepts and supporting details in passages\t21-35\tAnalyzing`,
+    `LC-04\tEvaluate arguments and synthesize main ideas\t36-50\tEvaluating`,
+    ``,
+  ].join('\n');
+  triggerTextDownload(content, `${sanitizeFileSlug(subjectHeader)}_TOS_Doc_Template.txt`);
+}
+
+export function downloadQuestionnaireTemplate(
+  subjectHeader?: string,
+  targetItemCount: number = 50
+): void {
   const wb = XLSX.utils.book_new();
-  const rows = [
+  const safeCount = Math.max(10, Math.min(100, Math.round(targetItemCount) || 50));
+  const rows: Array<Array<string | number>> = [
     ['Item #', 'Question', 'Choice A', 'Choice B', 'Choice C', 'Choice D', 'Answer', 'Competency'],
     [
       1,
@@ -1301,8 +1355,88 @@ export function downloadQuestionnaireTemplate(): void {
       'C',
       'Observe correct subject-verb agreement in sentences',
     ],
+    [
+      3,
+      'What is the main purpose of a Table of Specifications (TOS) in exam preparation?',
+      'To randomly pick test items',
+      'To align test items with learning competencies and cognitive levels',
+      'To replace classroom instruction',
+      'To grade attendance automatically',
+      'B',
+      'Align assessment items with learning competencies',
+    ],
   ];
+
+  // Pre-number blank template rows so teachers can immediately paste/type items up to targetItemCount
+  for (let i = 4; i <= safeCount; i++) {
+    rows.push([i, '', '', '', '', '', '', '']);
+  }
+
   const ws = XLSX.utils.aoa_to_sheet(rows);
+  ws['!cols'] = [
+    { wch: 8 },
+    { wch: 56 },
+    { wch: 24 },
+    { wch: 24 },
+    { wch: 24 },
+    { wch: 24 },
+    { wch: 10 },
+    { wch: 42 },
+  ];
   XLSX.utils.book_append_sheet(wb, ws, 'Test Questionnaire');
-  XLSX.writeFile(wb, 'BAROBO_NHS_Questionnaire_Template.xlsx');
+
+  const guideRows = [
+    ['SUKOD Portal — Instant Test Questionnaire Template Guide'],
+    ['1. Keep the header row on Row 1: Item # | Question | Choice A | Choice B | Choice C | Choice D | Answer | Competency.'],
+    ['2. Replace the 3 sample rows and fill in your exam items (blank rows are automatically ignored during upload).'],
+    ['3. Put only A, B, C, or D in the Answer column. Competency is optional if you already uploaded a TOS.'],
+    ['4. Upload locally as .xlsx OR paste into Google Sheets (Share: Anyone with the link) for instant (< 1 second) generation!'],
+  ];
+  const guideWs = XLSX.utils.aoa_to_sheet(guideRows);
+  guideWs['!cols'] = [{ wch: 100 }];
+  XLSX.utils.book_append_sheet(wb, guideWs, 'Guide');
+
+  XLSX.writeFile(wb, `${sanitizeFileSlug(subjectHeader)}_Questionnaire_Template.xlsx`);
 }
+
+export function downloadQuestionnaireTextTemplate(
+  subjectHeader?: string,
+  targetItemCount: number = 50
+): void {
+  const title = subjectHeader || 'SUBJECT - GRADE';
+  const content = [
+    `BAROBO NATIONAL HIGH SCHOOL — TEST QUESTIONNAIRE (${title})`,
+    `Target Items: ${targetItemCount} | Compatible with Microsoft Word (.docx), Google Docs, or .txt upload (Instant Generation)`,
+    ``,
+    `1. Which reading strategy is best used when looking for a specific date or name in a passage?`,
+    `A. Skimming`,
+    `B. Scanning`,
+    `C. Extensive reading`,
+    `D. Paraphrasing`,
+    `Answer: B`,
+    `Competency: Use appropriate reading strategies to meet reading goals`,
+    ``,
+    `2. Which sentence observes correct subject-verb agreement?`,
+    `A. The students studies hard every day.`,
+    `B. Each of the books are on the shelf.`,
+    `C. Neither the teacher nor the learners were late.`,
+    `D. The bouquet of roses smell sweet.`,
+    `Answer: C`,
+    `Competency: Observe correct subject-verb agreement in sentences`,
+    ``,
+    `3. What is the main purpose of a Table of Specifications (TOS)?`,
+    `A. To randomly pick test items`,
+    `B. To align test items with learning competencies and cognitive levels`,
+    `C. To replace classroom instruction`,
+    `D. To grade attendance automatically`,
+    `Answer: B`,
+    `Competency: Align assessment items with learning competencies`,
+    ``,
+    `--- Optional: You may also omit inline "Answer:" lines and place an Answer Key section at the bottom: ---`,
+    `ANSWER KEY`,
+    `1. B   2. C   3. B`,
+    ``,
+  ].join('\n');
+  triggerTextDownload(content, `${sanitizeFileSlug(subjectHeader)}_Questionnaire_Doc_Template.txt`);
+}
+

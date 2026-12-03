@@ -1064,7 +1064,96 @@ async function createServer() {
     }
   });
 
-  // 2. Parse uploaded Test Questionnaire (Local File or Google Link) -> Auto-generate Exam Questions
+  // Server-side LRU extraction cache (keyed by content hash or normalized Google File ID)
+  interface ServerExtractionCacheEntry {
+    payload: Record<string, unknown>;
+    cachedAt: number;
+  }
+  const MAX_EXTRACTION_CACHE = 40;
+  const EXTRACTION_CACHE_TTL_MS = 1000 * 60 * 30; // 30 minutes
+  const serverExtractionCache = new Map<string, ServerExtractionCacheEntry>();
+
+  const normalizeGoogleCacheSignature = (rawUrl: string): string => {
+    const trimmed = rawUrl.trim();
+    const idMatch =
+      trimmed.match(/\/d\/([a-zA-Z0-9_-]{15,})/) ||
+      trimmed.match(/[?&]id=([a-zA-Z0-9_-]{15,})/);
+    const gidMatch = trimmed.match(/[?#&]gid=(\d+)/);
+    if (idMatch?.[1]) {
+      return `glink:${idMatch[1]}${gidMatch?.[1] ? `:gid=${gidMatch[1]}` : ''}`;
+    }
+    return `url:${trimmed.toLowerCase()}`;
+  };
+
+  const buildExtractionCacheKey = (params: {
+    kind: 'questionnaire' | 'tos';
+    googleUrl?: string;
+    fileBase64?: string;
+    textContent?: string;
+    inlineImages?: Array<{ mimeType: string; data: string }>;
+    pageRangeLabel?: string;
+  }): string | null => {
+    const hasher = crypto.createHash('sha256');
+    hasher.update(params.kind);
+    hasher.update('|');
+    if (params.googleUrl && params.googleUrl.trim()) {
+      hasher.update(normalizeGoogleCacheSignature(params.googleUrl));
+      return hasher.digest('hex');
+    }
+    if (Array.isArray(params.inlineImages) && params.inlineImages.length > 0) {
+      hasher.update(`imgs:${params.inlineImages.length}:${params.pageRangeLabel || ''}|`);
+      for (const img of params.inlineImages) {
+        hasher.update(img.mimeType || 'image/jpeg');
+        hasher.update(':');
+        hasher.update(img.data || '');
+        hasher.update('|');
+      }
+      return hasher.digest('hex');
+    }
+    if (params.textContent && params.textContent.trim()) {
+      hasher.update('text:');
+      hasher.update(params.textContent.trim());
+      return hasher.digest('hex');
+    }
+    if (params.fileBase64 && params.fileBase64.trim()) {
+      hasher.update('b64:');
+      hasher.update(params.fileBase64);
+      return hasher.digest('hex');
+    }
+    return null;
+  };
+
+  const getCachedServerExtraction = (key: string | null): Record<string, unknown> | null => {
+    if (!key) return null;
+    const hit = serverExtractionCache.get(key);
+    if (!hit) return null;
+    if (Date.now() - hit.cachedAt > EXTRACTION_CACHE_TTL_MS) {
+      serverExtractionCache.delete(key);
+      return null;
+    }
+    // Refresh LRU order
+    serverExtractionCache.delete(key);
+    serverExtractionCache.set(key, hit);
+    return hit.payload;
+  };
+
+  const setCachedServerExtraction = (
+    key: string | null,
+    payload: Record<string, unknown>
+  ): void => {
+    if (!key) return;
+    if (serverExtractionCache.has(key)) {
+      serverExtractionCache.delete(key);
+    }
+    serverExtractionCache.set(key, { payload, cachedAt: Date.now() });
+    while (serverExtractionCache.size > MAX_EXTRACTION_CACHE) {
+      const oldestKey = serverExtractionCache.keys().next().value;
+      if (oldestKey !== undefined) serverExtractionCache.delete(oldestKey);
+      else break;
+    }
+  };
+
+  // 2. Parse uploaded Test Questionnaire (Local File, Parallel PDF Page Chunks, or Google Link) -> Auto-generate Exam Questions
   app.post('/api/parse-questionnaire', async (req: Request, res: Response) => {
     const {
       fileBase64,
@@ -1074,6 +1163,8 @@ async function createServer() {
       googleUrl,
       subjectHeader,
       tosEntries,
+      inlineImages,
+      pageRangeLabel,
       stream: wantStream,
     } = req.body as {
       fileBase64?: string;
@@ -1083,6 +1174,8 @@ async function createServer() {
       googleUrl?: string;
       subjectHeader?: string;
       tosEntries?: Array<{ competencyCode?: string; competency: string; itemNumbers: number[] }>;
+      inlineImages?: Array<{ mimeType: string; data: string }>;
+      pageRangeLabel?: string;
       stream?: boolean;
     };
 
@@ -1102,18 +1195,67 @@ async function createServer() {
         stage: 'reading',
         message: googleUrl
           ? 'Downloading file from Google link...'
+          : pageRangeLabel
+          ? `Scanning ${pageRangeLabel}...`
           : 'Reading uploaded document...',
       });
     }
 
     try {
-      const prepared = await prepareDocumentForGemini({
-        fileBase64,
-        mimeType,
-        fileName,
-        textContent,
+      const validInlineImages = Array.isArray(inlineImages)
+        ? inlineImages
+            .filter((img) => img && typeof img.data === 'string' && img.data.length > 0)
+            .slice(0, 6)
+            .map((img) => ({
+              mimeType:
+                typeof img.mimeType === 'string' && img.mimeType.startsWith('image/')
+                  ? img.mimeType
+                  : 'image/jpeg',
+              data: img.data,
+            }))
+        : [];
+
+      const cacheKey = buildExtractionCacheKey({
+        kind: 'questionnaire',
         googleUrl,
+        fileBase64,
+        textContent,
+        inlineImages: validInlineImages,
+        pageRangeLabel,
       });
+
+      const cached = getCachedServerExtraction(cacheKey);
+      if (cached) {
+        const donePayload = { ...cached, mode: 'cache' };
+        if (wantStream) {
+          sendSse({ type: 'done', ...donePayload });
+          res.end();
+        } else {
+          res.json(donePayload);
+        }
+        return;
+      }
+
+      let prepared: {
+        extractedText?: string;
+        inlinePart?: { inlineData: { mimeType: string; data: string } };
+        resolvedFileName: string;
+      };
+
+      if (validInlineImages.length > 0) {
+        prepared = {
+          extractedText: '',
+          resolvedFileName: fileName || 'Uploaded PDF',
+        };
+      } else {
+        prepared = await prepareDocumentForGemini({
+          fileBase64,
+          mimeType,
+          fileName,
+          textContent,
+          googleUrl,
+        });
+      }
 
       // Fast deterministic path for clean structured text (Google Docs, DOCX, XLSX, TXT) — responds in < 50ms
       if (prepared.extractedText) {
@@ -1136,6 +1278,7 @@ async function createServer() {
             questions: fastQuestions,
             mode: 'instant',
           };
+          setCachedServerExtraction(cacheKey, donePayload);
           if (wantStream) {
             sendSse({ type: 'done', ...donePayload });
             res.end();
@@ -1149,7 +1292,9 @@ async function createServer() {
       sendSse({
         type: 'status',
         stage: 'extracting',
-        message: 'Reading document layout & extracting exam questions...',
+        message: pageRangeLabel
+          ? `Extracting exam questions from ${pageRangeLabel}...`
+          : 'Reading document layout & extracting exam questions...',
       });
 
       const ai = getGeminiClient();
@@ -1165,17 +1310,25 @@ async function createServer() {
             )}`
           : '';
 
+      const pageRangeNote = pageRangeLabel
+        ? `\nScope: You are viewing ${pageRangeLabel} of a multi-page questionnaire. Extract ONLY the numbered questions visible on these pages and preserve their exact printed item numbers (do NOT renumber starting from 1 unless item 1 is printed here).`
+        : '';
+
       const promptText = `Extract ALL exam questions from this Test Questionnaire for "${
         subjectHeader || 'General Subject'
       }" as compact JSON.
 Rules:
-- Keep every numbered item in exact order (n = item number 1, 2, 3...).
-- Output keys: n (int), q (question text), a, b, c, d (4 choices; for True/False or Identification keep exact wording and supply clean options), k (correct answer letter "A"|"B"|"C"|"D" from answer key or solved accurately), lc (short learning competency or empty string if none).${tosHint}
+- Keep every numbered item in exact order (n = exact printed item number).
+- Output keys: n (int), q (question text), a, b, c, d (4 choices; for True/False or Identification keep exact wording and supply clean options), k (correct answer letter "A"|"B"|"C"|"D" from answer key or solved accurately), lc (short learning competency or empty string if none).${pageRangeNote}${tosHint}
 ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.slice(0, 45000)}` : ''}`;
 
       const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> =
         [];
-      if (prepared.inlinePart) {
+      if (validInlineImages.length > 0) {
+        for (const img of validInlineImages) {
+          parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+        }
+      } else if (prepared.inlinePart) {
         parts.push(prepared.inlinePart);
       }
       parts.push({ text: promptText });
@@ -1294,8 +1447,11 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
       const donePayload = {
         fileName: prepared.resolvedFileName,
         questions,
-        mode: 'ai-fast',
+        mode: validInlineImages.length > 0 ? 'ai-parallel' : 'ai-fast',
       };
+      if (questions.length > 0) {
+        setCachedServerExtraction(cacheKey, donePayload);
+      }
       if (wantStream) {
         sendSse({ type: 'done', ...donePayload });
         res.end();
@@ -1314,7 +1470,7 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
     }
   });
 
-  // 3. Parse uploaded Table of Specifications (TOS) (Local File or Google Link)
+  // 3. Parse uploaded Table of Specifications (TOS) (Local File, Parallel PDF Page Chunks, or Google Link)
   app.post('/api/parse-tos', async (req: Request, res: Response) => {
     const {
       fileBase64,
@@ -1323,6 +1479,8 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
       textContent,
       googleUrl,
       subjectHeader,
+      inlineImages,
+      pageRangeLabel,
       stream: wantStream,
     } = req.body as {
       fileBase64?: string;
@@ -1331,6 +1489,8 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
       textContent?: string;
       googleUrl?: string;
       subjectHeader?: string;
+      inlineImages?: Array<{ mimeType: string; data: string }>;
+      pageRangeLabel?: string;
       stream?: boolean;
     };
 
@@ -1350,18 +1510,67 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
         stage: 'reading',
         message: googleUrl
           ? 'Downloading TOS from Google link...'
+          : pageRangeLabel
+          ? `Scanning TOS ${pageRangeLabel}...`
           : 'Reading uploaded TOS document...',
       });
     }
 
     try {
-      const prepared = await prepareDocumentForGemini({
-        fileBase64,
-        mimeType,
-        fileName,
-        textContent,
+      const validInlineImages = Array.isArray(inlineImages)
+        ? inlineImages
+            .filter((img) => img && typeof img.data === 'string' && img.data.length > 0)
+            .slice(0, 6)
+            .map((img) => ({
+              mimeType:
+                typeof img.mimeType === 'string' && img.mimeType.startsWith('image/')
+                  ? img.mimeType
+                  : 'image/jpeg',
+              data: img.data,
+            }))
+        : [];
+
+      const cacheKey = buildExtractionCacheKey({
+        kind: 'tos',
         googleUrl,
+        fileBase64,
+        textContent,
+        inlineImages: validInlineImages,
+        pageRangeLabel,
       });
+
+      const cached = getCachedServerExtraction(cacheKey);
+      if (cached) {
+        const donePayload = { ...cached, mode: 'cache' };
+        if (wantStream) {
+          sendSse({ type: 'done', ...donePayload });
+          res.end();
+        } else {
+          res.json(donePayload);
+        }
+        return;
+      }
+
+      let prepared: {
+        extractedText?: string;
+        inlinePart?: { inlineData: { mimeType: string; data: string } };
+        resolvedFileName: string;
+      };
+
+      if (validInlineImages.length > 0) {
+        prepared = {
+          extractedText: '',
+          resolvedFileName: fileName || 'Uploaded TOS PDF',
+        };
+      } else {
+        prepared = await prepareDocumentForGemini({
+          fileBase64,
+          mimeType,
+          fileName,
+          textContent,
+          googleUrl,
+        });
+      }
 
       // Fast deterministic path for structured TOS text / spreadsheets — responds in < 50ms
       if (prepared.extractedText) {
@@ -1372,6 +1581,7 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
             entries: fastEntries,
             mode: 'instant',
           };
+          setCachedServerExtraction(cacheKey, donePayload);
           if (wantStream) {
             sendSse({ type: 'done', ...donePayload });
             res.end();
@@ -1385,22 +1595,32 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
       sendSse({
         type: 'status',
         stage: 'extracting',
-        message: 'Scanning TOS table and extracting competencies...',
+        message: pageRangeLabel
+          ? `Scanning TOS competencies on ${pageRangeLabel}...`
+          : 'Scanning TOS table and extracting competencies...',
       });
 
       const ai = getGeminiClient();
+
+      const pageRangeNote = pageRangeLabel
+        ? `\nScope: You are viewing ${pageRangeLabel} of a multi-page TOS document. Extract all competency rows and item placement numbers visible on these pages.`
+        : '';
 
       const promptText = `Extract all Learning Competencies and Item Placement numbers from this Table of Specifications (TOS) for "${
         subjectHeader || 'General Subject'
       }" as compact JSON.
 Rules:
 - Expand item ranges like "1-5" or "1, 2, 3" into integer array nums (e.g. [1,2,3,4,5]).
-- Output keys: cd (competencyCode or ""), c (competency text), nums (integer[]), lv (cognitiveLevel e.g. "Remembering"|"Understanding"|"Applying"|"Analyzing"|"Evaluating"|"Creating").
+- Output keys: cd (competencyCode or ""), c (competency text), nums (integer[]), lv (cognitiveLevel e.g. "Remembering"|"Understanding"|"Applying"|"Analyzing"|"Evaluating"|"Creating").${pageRangeNote}
 ${prepared.extractedText ? `\n--- TOS DOCUMENT ---\n${prepared.extractedText.slice(0, 45000)}` : ''}`;
 
       const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> =
         [];
-      if (prepared.inlinePart) {
+      if (validInlineImages.length > 0) {
+        for (const img of validInlineImages) {
+          parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+        }
+      } else if (prepared.inlinePart) {
         parts.push(prepared.inlinePart);
       }
       parts.push({ text: promptText });
@@ -1509,8 +1729,11 @@ ${prepared.extractedText ? `\n--- TOS DOCUMENT ---\n${prepared.extractedText.sli
       const donePayload = {
         fileName: prepared.resolvedFileName,
         entries,
-        mode: 'ai-fast',
+        mode: validInlineImages.length > 0 ? 'ai-parallel' : 'ai-fast',
       };
+      if (entries.length > 0) {
+        setCachedServerExtraction(cacheKey, donePayload);
+      }
       if (wantStream) {
         sendSse({ type: 'done', ...donePayload });
         res.end();

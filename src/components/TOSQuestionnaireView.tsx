@@ -27,7 +27,9 @@ import {
 } from '../types/assessment';
 import {
   downloadQuestionnaireTemplate,
+  downloadQuestionnaireTextTemplate,
   downloadTOSTemplate,
+  downloadTOSTextTemplate,
   extractSpreadsheetAsText,
   parseItemNumberList,
   parseQuestionnaireSpreadsheetBuffer,
@@ -46,7 +48,20 @@ import {
   parseTOSTextLocally,
   safeParseJsonResponse,
 } from '../utils/documentParsers';
-import { extractPdfTextInBrowser } from '../utils/browserPdfExtractor';
+import {
+  extractPdfTextInBrowser,
+  inspectPdfPageCount,
+  renderPdfPagesToJpegChunks,
+} from '../utils/browserPdfExtractor';
+import {
+  buildFileCacheKey,
+  buildGoogleLinkCacheKey,
+  getCachedQuestionnaire,
+  getCachedTOS,
+  hashArrayBuffer,
+  setCachedQuestionnaire,
+  setCachedTOS,
+} from '../utils/extractionCache';
 
 interface TOSQuestionnaireViewProps {
   initialSubTab?: 'manual' | 'upload';
@@ -101,6 +116,258 @@ interface StreamResult<T> {
   status: number;
   data: T | null;
   errorText: string;
+}
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+
+  const runner = async () => {
+    while (nextIdx < items.length) {
+      const current = nextIdx++;
+      results[current] = await worker(items[current], current);
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runner()));
+  return results;
+}
+
+function mergeParallelQuestions(batches: ExamQuestion[][]): ExamQuestion[] {
+  const byNumber = new Map<number, ExamQuestion>();
+  const seenText = new Set<string>();
+  const overflow: ExamQuestion[] = [];
+
+  for (const batch of batches) {
+    for (const q of batch) {
+      const cleanText = (q.questionText || '').trim();
+      if (!cleanText) continue;
+      const normKey = cleanText.toLowerCase().replace(/\s+/g, ' ').slice(0, 120);
+      const itemNum = Number(q.itemNumber);
+
+      if (Number.isFinite(itemNum) && itemNum > 0) {
+        const existing = byNumber.get(itemNum);
+        if (!existing || cleanText.length > existing.questionText.length) {
+          byNumber.set(itemNum, q);
+          seenText.add(normKey);
+        }
+      } else if (!seenText.has(normKey)) {
+        seenText.add(normKey);
+        overflow.push(q);
+      }
+    }
+  }
+
+  const ordered = Array.from(byNumber.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, q]) => q);
+
+  let nextNumber =
+    ordered.length > 0 ? Math.max(...ordered.map((q) => q.itemNumber)) + 1 : 1;
+  for (const extra of overflow) {
+    ordered.push({ ...extra, itemNumber: nextNumber++ });
+  }
+
+  const stamp = Date.now();
+  return ordered.map((q, idx) => ({
+    ...q,
+    id: `q-par-${stamp}-${idx}`,
+  }));
+}
+
+function mergeParallelTosEntries(batches: TOSEntry[][]): TOSEntry[] {
+  const map = new Map<string, TOSEntry>();
+  for (const batch of batches) {
+    for (const entry of batch) {
+      const comp = (entry.competency || '').trim();
+      if (!comp || !Array.isArray(entry.itemNumbers) || entry.itemNumbers.length === 0) continue;
+      const key =
+        (entry.competencyCode || '').trim().toLowerCase() ||
+        comp.toLowerCase().replace(/\s+/g, ' ').slice(0, 96);
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          ...entry,
+          itemNumbers: [...entry.itemNumbers],
+        });
+      } else {
+        const mergedNums = Array.from(
+          new Set([...existing.itemNumbers, ...entry.itemNumbers])
+        ).sort((a, b) => a - b);
+        map.set(key, {
+          ...existing,
+          competencyCode: existing.competencyCode || entry.competencyCode,
+          competency:
+            entry.competency.length > existing.competency.length
+              ? entry.competency
+              : existing.competency,
+          itemNumbers: mergedNums,
+        });
+      }
+    }
+  }
+
+  const stamp = Date.now();
+  return Array.from(map.values())
+    .sort((a, b) => (a.itemNumbers[0] ?? 9999) - (b.itemNumbers[0] ?? 9999))
+    .map((entry, idx) => ({
+      ...entry,
+      id: `tos-par-${stamp}-${idx}`,
+    }));
+}
+
+async function extractScannedPdfQuestionsInParallel(params: {
+  buffer: ArrayBuffer;
+  fileName: string;
+  subjectHeader: string;
+  tosEntries: TOSEntry[];
+  onProgress: (update: ExtractionProgress) => void;
+}): Promise<ExamQuestion[] | null> {
+  const { buffer, fileName, subjectHeader, tosEntries, onProgress } = params;
+  const pageCount = await inspectPdfPageCount(buffer).catch(() => 0);
+  if (pageCount <= 2) return null;
+
+  onProgress({
+    message: `Preparing ${pageCount} PDF pages for parallel extraction...`,
+    count: 0,
+  });
+
+  const rendered = await renderPdfPagesToJpegChunks(buffer, {
+    pagesPerChunk: 2,
+    maxPages: 24,
+    maxWidth: 1150,
+    quality: 0.78,
+    onPageRendered: (done, total) => {
+      onProgress({
+        message: `Rendering PDF pages (${done}/${total}) for parallel AI scan...`,
+        count: 0,
+      });
+    },
+  });
+
+  if (rendered.chunks.length <= 1) return null;
+
+  let completedBatches = 0;
+  let runningItemCount = 0;
+  const totalBatches = rendered.chunks.length;
+
+  onProgress({
+    message: `Running ${totalBatches} parallel AI page batches...`,
+    count: 0,
+  });
+
+  const batchResults = await runWithConcurrency(rendered.chunks, 3, async (chunk) => {
+    const pageRangeLabel =
+      chunk.pageStart === chunk.pageEnd
+        ? `Page ${chunk.pageStart}`
+        : `Pages ${chunk.pageStart}-${chunk.pageEnd}`;
+
+    const res = await fetch('/api/parse-questionnaire', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        inlineImages: chunk.images,
+        pageRangeLabel,
+        fileName,
+        subjectHeader,
+        tosEntries,
+        stream: false,
+      }),
+    });
+
+    const parsed = await safeParseJsonResponse<{
+      questions?: ExamQuestion[];
+      error?: string;
+    }>(res);
+
+    completedBatches += 1;
+    const found = parsed.ok && Array.isArray(parsed.data?.questions) ? parsed.data.questions : [];
+    runningItemCount += found.length;
+    onProgress({
+      message: `Parallel batch ${completedBatches}/${totalBatches} done · ${runningItemCount} questions found...`,
+      count: runningItemCount,
+    });
+    return found;
+  });
+
+  const merged = mergeParallelQuestions(batchResults);
+  return merged.length > 0 ? merged : null;
+}
+
+async function extractScannedPdfTosInParallel(params: {
+  buffer: ArrayBuffer;
+  fileName: string;
+  subjectHeader: string;
+  onProgress: (update: ExtractionProgress) => void;
+}): Promise<TOSEntry[] | null> {
+  const { buffer, fileName, subjectHeader, onProgress } = params;
+  const pageCount = await inspectPdfPageCount(buffer).catch(() => 0);
+  if (pageCount <= 2) return null;
+
+  onProgress({
+    message: `Preparing ${pageCount} TOS pages for parallel scan...`,
+    count: 0,
+  });
+
+  const rendered = await renderPdfPagesToJpegChunks(buffer, {
+    pagesPerChunk: 2,
+    maxPages: 16,
+    maxWidth: 1150,
+    quality: 0.78,
+    onPageRendered: (done, total) => {
+      onProgress({
+        message: `Rendering TOS pages (${done}/${total}) for parallel scan...`,
+        count: 0,
+      });
+    },
+  });
+
+  if (rendered.chunks.length <= 1) return null;
+
+  let completedBatches = 0;
+  let runningCount = 0;
+  const totalBatches = rendered.chunks.length;
+
+  const batchResults = await runWithConcurrency(rendered.chunks, 3, async (chunk) => {
+    const pageRangeLabel =
+      chunk.pageStart === chunk.pageEnd
+        ? `Page ${chunk.pageStart}`
+        : `Pages ${chunk.pageStart}-${chunk.pageEnd}`;
+
+    const res = await fetch('/api/parse-tos', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        inlineImages: chunk.images,
+        pageRangeLabel,
+        fileName,
+        subjectHeader,
+        stream: false,
+      }),
+    });
+
+    const parsed = await safeParseJsonResponse<{
+      entries?: TOSEntry[];
+      error?: string;
+    }>(res);
+
+    completedBatches += 1;
+    const found = parsed.ok && Array.isArray(parsed.data?.entries) ? parsed.data.entries : [];
+    runningCount += found.length;
+    onProgress({
+      message: `Parallel TOS batch ${completedBatches}/${totalBatches} done · ${runningCount} competencies found...`,
+      count: runningCount,
+    });
+    return found;
+  });
+
+  const merged = mergeParallelTosEntries(batchResults);
+  return merged.length > 0 ? merged : null;
 }
 
 /**
@@ -409,25 +676,37 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     setTosProgress({ message: `Reading ${file.name}...`, count: 0 });
     try {
       const lower = file.name.toLowerCase();
+      const isPdf = lower.endsWith('.pdf') || file.type === 'application/pdf';
+      const fileBuffer = await file.arrayBuffer();
+      const fileHash = await hashArrayBuffer(fileBuffer);
+      const cacheKey = buildFileCacheKey('tos', fileHash);
+
+      // 0. Instant cache hit for previously uploaded TOS files (< 5ms)
+      const cachedTos = getCachedTOS(cacheKey);
+      if (cachedTos && cachedTos.entries.length > 0) {
+        upsertPackage({ tosEntries: cachedTos.entries, tosSourceName: file.name });
+        setTosSuccess(
+          `Loaded ${cachedTos.entries.length} TOS competencies from ${file.name} instantly (cached).`
+        );
+        return;
+      }
+
       let extractedText = '';
 
       // 1. Instant browser spreadsheet parser (< 25ms)
       if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
-        const buffer = await file.arrayBuffer();
-        const entries = parseTOSSpreadsheetBuffer(buffer);
+        const entries = parseTOSSpreadsheetBuffer(fileBuffer);
         if (entries.length > 0) {
+          setCachedTOS(cacheKey, entries, file.name);
           upsertPackage({ tosEntries: entries, tosSourceName: file.name });
           setTosSuccess(`Auto-generated ${entries.length} TOS competencies from ${file.name}.`);
-          setTosLoading(false);
-          setTosProgress(null);
           return;
         }
-        extractedText = extractSpreadsheetAsText(buffer);
-      } else if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
-        // 2. Browser-native PDF text extraction via pdfjs-dist
-        setTosProgress({ message: 'Extracting text from PDF pages...', count: 0 });
-        const buffer = await file.arrayBuffer();
-        extractedText = await extractPdfTextInBrowser(buffer).catch(() => '');
+        extractedText = extractSpreadsheetAsText(fileBuffer);
+      } else if (isPdf) {
+        // 2. Parallel browser-native PDF text extraction via pdfjs-dist
+        setTosProgress({ message: 'Extracting text from PDF pages in parallel...', count: 0 });
+        extractedText = await extractPdfTextInBrowser(fileBuffer).catch(() => '');
       } else {
         // 3. Instant browser DOCX (with Word auto-numbering) / TXT / MD extractor
         extractedText = await extractTextFromLocalFile(file).catch(() => '');
@@ -436,17 +715,35 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       if (extractedText) {
         const instantEntries = parseTOSTextLocally(extractedText);
         if (instantEntries.length > 0) {
+          setCachedTOS(cacheKey, instantEntries, file.name);
           upsertPackage({ tosEntries: instantEntries, tosSourceName: file.name });
           setTosSuccess(
             `Auto-generated ${instantEntries.length} TOS learning competencies from ${file.name}.`
           );
-          setTosLoading(false);
-          setTosProgress(null);
           return;
         }
       }
 
-      // 4. Fast streaming server-side AI extraction (scanned PDFs, Images, or complex layouts)
+      // 4. Parallel 2-page PDF chunked AI extraction for multi-page scanned/complex TOS PDFs
+      if (isPdf) {
+        const parallelEntries = await extractScannedPdfTosInParallel({
+          buffer: fileBuffer,
+          fileName: file.name,
+          subjectHeader,
+          onProgress: (update) => setTosProgress(update),
+        }).catch(() => null);
+
+        if (parallelEntries && parallelEntries.length > 0) {
+          setCachedTOS(cacheKey, parallelEntries, file.name);
+          upsertPackage({ tosEntries: parallelEntries, tosSourceName: file.name });
+          setTosSuccess(
+            `Auto-generated ${parallelEntries.length} learning competencies from ${file.name} via parallel PDF extraction.`
+          );
+          return;
+        }
+      }
+
+      // 5. Fast streaming server-side AI extraction (single/2-page scanned PDFs, Images, or complex layouts)
       setTosProgress({ message: 'Scanning TOS layout with fast AI...', count: 0 });
       const fileBase64 = extractedText ? undefined : await fileToBase64(file);
       const res = await fetch('/api/parse-tos', {
@@ -468,9 +765,11 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       }>(res, (update) => setTosProgress(update));
 
       if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
+        const resolvedName = parsed.data.fileName || file.name;
+        setCachedTOS(cacheKey, parsed.data.entries, resolvedName);
         upsertPackage({
           tosEntries: parsed.data.entries,
-          tosSourceName: parsed.data.fileName || file.name,
+          tosSourceName: resolvedName,
         });
         setTosSuccess(
           `Auto-generated ${parsed.data.entries.length} learning competencies from ${file.name}.`
@@ -501,6 +800,20 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     setTosLoading(true);
     setTosProgress({ message: 'Connecting to Google link...', count: 0 });
     try {
+      const googleCacheKey = buildGoogleLinkCacheKey('tos', cleanUrl);
+      const cachedGoogleTos = getCachedTOS(googleCacheKey);
+      if (cachedGoogleTos && cachedGoogleTos.entries.length > 0) {
+        upsertPackage({
+          tosEntries: cachedGoogleTos.entries,
+          tosSourceName: cachedGoogleTos.sourceName || 'Google Link TOS',
+        });
+        setTosSuccess(
+          `Loaded ${cachedGoogleTos.entries.length} TOS competencies from Google link instantly (cached).`
+        );
+        setTosGoogleUrl('');
+        return;
+      }
+
       // 1. Fast streaming server-side extraction (handles Docs, Sheets, Slides, Drive & AI fallback)
       try {
         if (cleanUrl.includes('/spreadsheets/')) {
@@ -519,16 +832,16 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
             const buffer = base64ToArrayBuffer(fetchedParsed.data.fileBase64);
             const entries = parseTOSSpreadsheetBuffer(buffer);
             if (entries.length > 0) {
+              const sourceName = fetchedParsed.data.fileName || 'Google Sheet TOS';
+              setCachedTOS(googleCacheKey, entries, sourceName);
               upsertPackage({
                 tosEntries: entries,
-                tosSourceName: fetchedParsed.data.fileName || 'Google Sheet TOS',
+                tosSourceName: sourceName,
               });
               setTosSuccess(
                 `Auto-generated ${entries.length} TOS competencies from Google Sheets.`
               );
               setTosGoogleUrl('');
-              setTosLoading(false);
-              setTosProgress(null);
               return;
             }
           }
@@ -549,9 +862,11 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           error?: string;
         }>(res, (update) => setTosProgress(update));
         if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
+          const sourceName = parsed.data.fileName || 'Google Link TOS';
+          setCachedTOS(googleCacheKey, parsed.data.entries, sourceName);
           upsertPackage({
             tosEntries: parsed.data.entries,
-            tosSourceName: parsed.data.fileName || 'Google Link TOS',
+            tosSourceName: sourceName,
           });
           setTosSuccess(
             `Auto-generated ${parsed.data.entries.length} TOS competencies from Google link.`
@@ -598,15 +913,29 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         }
       }
 
+      if (directEntries.length === 0 && direct.kind === 'pdf' && direct.buffer) {
+        const parallelEntries = await extractScannedPdfTosInParallel({
+          buffer: direct.buffer,
+          fileName: direct.fileName || 'Google Drive TOS.pdf',
+          subjectHeader,
+          onProgress: (update) => setTosProgress(update),
+        }).catch(() => null);
+        if (parallelEntries && parallelEntries.length > 0) {
+          directEntries = parallelEntries;
+        }
+      }
+
       if (directEntries.length === 0) {
         throw new Error(
           'Connected to that Google link, but no TOS competencies and item placement numbers were detected. Please check that the TOS includes Learning Competency and Item Placement columns.'
         );
       }
 
+      const sourceName = direct.fileName || 'Google Link TOS';
+      setCachedTOS(googleCacheKey, directEntries, sourceName);
       upsertPackage({
         tosEntries: directEntries,
-        tosSourceName: direct.fileName || 'Google Link TOS',
+        tosSourceName: sourceName,
       });
       setTosSuccess(
         `Auto-generated ${directEntries.length} TOS competencies from Google link.`
@@ -628,13 +957,20 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     setQProgress({ message: `Reading ${file.name}...`, count: 0 });
     try {
       const lower = file.name.toLowerCase();
+      const isPdf = lower.endsWith('.pdf') || file.type === 'application/pdf';
+      const fileBuffer = await file.arrayBuffer();
+      const fileHash = await hashArrayBuffer(fileBuffer);
+      const cacheKey = buildFileCacheKey('questionnaire', fileHash);
+
       let extractedText = '';
       let fallbackQuestions: ExamQuestion[] = [];
 
       const applyGeneratedQuestions = (
         questions: ExamQuestion[],
-        sourceName: string
+        sourceName: string,
+        noteSuffix?: string
       ) => {
+        setCachedQuestionnaire(cacheKey, questions, sourceName);
         const autoTos =
           currentTos.length === 0
             ? buildTOSEntriesFromQuestions(questions, subjectHeader)
@@ -651,26 +987,33 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
             currentTos.length === 0 && autoTos.length > 0
               ? ` and ${autoTos.length} TOS competencies`
               : ''
-          } (original item sequence preserved for Item Analysis).`
+          }${noteSuffix ? ` ${noteSuffix}` : ' (original item sequence preserved for Item Analysis).'}`
         );
       };
 
+      // 0. Instant cache hit for repeated local file uploads (< 5ms)
+      const cached = getCachedQuestionnaire(cacheKey);
+      if (cached && cached.questions.length > 0) {
+        applyGeneratedQuestions(
+          cached.questions,
+          file.name,
+          'instantly from cache (original item sequence preserved).'
+        );
+        return;
+      }
+
       // 1. Instant browser spreadsheet parser (< 25ms)
       if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
-        const buffer = await file.arrayBuffer();
-        const questions = parseQuestionnaireSpreadsheetBuffer(buffer);
+        const questions = parseQuestionnaireSpreadsheetBuffer(fileBuffer);
         if (questions.length > 0) {
           applyGeneratedQuestions(questions, file.name);
-          setQLoading(false);
-          setQProgress(null);
           return;
         }
-        extractedText = extractSpreadsheetAsText(buffer);
-      } else if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
-        // 2. Browser-native PDF text extraction via pdfjs-dist
-        setQProgress({ message: 'Extracting text from PDF pages...', count: 0 });
-        const buffer = await file.arrayBuffer();
-        extractedText = await extractPdfTextInBrowser(buffer).catch(() => '');
+        extractedText = extractSpreadsheetAsText(fileBuffer);
+      } else if (isPdf) {
+        // 2. Parallel browser-native PDF text extraction via pdfjs-dist
+        setQProgress({ message: 'Extracting text from PDF pages in parallel...', count: 0 });
+        extractedText = await extractPdfTextInBrowser(fileBuffer).catch(() => '');
       } else {
         // 3. Instant browser DOCX (with Word auto-numbering) / TXT / MD extractor
         extractedText = await extractTextFromLocalFile(file).catch(() => '');
@@ -685,13 +1028,31 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         );
         if (instantQuestions.length >= 1 && hasRealChoices) {
           applyGeneratedQuestions(instantQuestions, file.name);
-          setQLoading(false);
-          setQProgress(null);
           return;
         }
       }
 
-      // 4. Fast streaming server-side AI extraction (scanned PDFs, Images, or non-standard layouts)
+      // 4. Parallel 2-page PDF chunked AI extraction for multi-page scanned/complex PDFs
+      if (isPdf) {
+        const parallelQuestions = await extractScannedPdfQuestionsInParallel({
+          buffer: fileBuffer,
+          fileName: file.name,
+          subjectHeader,
+          tosEntries: currentTos,
+          onProgress: (update) => setQProgress(update),
+        }).catch(() => null);
+
+        if (parallelQuestions && parallelQuestions.length > 0) {
+          applyGeneratedQuestions(
+            parallelQuestions,
+            file.name,
+            'via parallel PDF extraction (original item sequence preserved).'
+          );
+          return;
+        }
+      }
+
+      // 5. Fast streaming server-side AI extraction (single/2-page scanned PDFs, Images, or non-standard layouts)
       setQProgress({ message: 'Scanning document with fast AI...', count: 0 });
       try {
         const fileBase64 = extractedText ? undefined : await fileToBase64(file);
@@ -758,10 +1119,14 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     setQLoading(true);
     setQProgress({ message: 'Connecting to Google link...', count: 0 });
     try {
+      const googleCacheKey = buildGoogleLinkCacheKey('questionnaire', cleanUrl);
+
       const applyGoogleQuestions = (
         questions: ExamQuestion[],
-        sourceName: string
+        sourceName: string,
+        fromCache = false
       ) => {
+        setCachedQuestionnaire(googleCacheKey, questions, sourceName);
         const autoTos =
           currentTos.length === 0
             ? buildTOSEntriesFromQuestions(questions, subjectHeader)
@@ -774,14 +1139,25 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
             : {}),
         });
         setQSuccess(
-          `Auto-generated ${questions.length} exam questions from Google link${
+          `${fromCache ? 'Loaded' : 'Auto-generated'} ${questions.length} exam questions from Google link${
             currentTos.length === 0 && autoTos.length > 0
               ? ` and ${autoTos.length} TOS competencies`
               : ''
-          }.`
+          }${fromCache ? ' instantly (cached).' : '.'}`
         );
         setQGoogleUrl('');
       };
+
+      // 0. Instant cache hit for repeated Google links (< 5ms)
+      const cachedGoogle = getCachedQuestionnaire(googleCacheKey);
+      if (cachedGoogle && cachedGoogle.questions.length > 0) {
+        applyGoogleQuestions(
+          cachedGoogle.questions,
+          cachedGoogle.sourceName || 'Google Link Questionnaire',
+          true
+        );
+        return;
+      }
 
       // 1. Fast streaming server-side extraction (handles Google Docs, Sheets, Slides, Drive & AI extraction)
       try {
@@ -805,8 +1181,6 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                 questions,
                 fetchedParsed.data.fileName || 'Google Sheet Questionnaire'
               );
-              setQLoading(false);
-              setQProgress(null);
               return;
             }
           }
@@ -870,6 +1244,19 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         }
         if (directQuestions.length === 0) {
           directQuestions = parseQuestionnaireTextLocally(directText, currentTos);
+        }
+      }
+
+      if (directQuestions.length === 0 && direct.kind === 'pdf' && direct.buffer) {
+        const parallelQuestions = await extractScannedPdfQuestionsInParallel({
+          buffer: direct.buffer,
+          fileName: direct.fileName || 'Google Drive Questionnaire.pdf',
+          subjectHeader,
+          tosEntries: currentTos,
+          onProgress: (update) => setQProgress(update),
+        }).catch(() => null);
+        if (parallelQuestions && parallelQuestions.length > 0) {
+          directQuestions = parallelQuestions;
         }
       }
 
@@ -1360,14 +1747,26 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                   Basis for per-item Competency Mapping &amp; Item Analysis
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={downloadTOSTemplate}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white/10 hover:bg-white/20 text-white rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Download className="w-3 h-3" />
-                TOS Template
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => downloadTOSTemplate(subjectHeader)}
+                  title="Download Excel / Google Sheets TOS Template for instant (<1s) generation"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white/15 hover:bg-white/25 text-white rounded transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  Excel (.xlsx)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadTOSTextTemplate(subjectHeader)}
+                  title="Download Word / Google Docs compatible TOS Template"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white/10 hover:bg-white/20 text-white rounded transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  Doc (.txt)
+                </button>
+              </div>
             </div>
 
             <div className="p-4 sm:p-5 space-y-4">
@@ -1613,14 +2012,30 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                   Auto-generates interactive questions from local files or Google links
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={downloadQuestionnaireTemplate}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white/10 hover:bg-white/20 text-white rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Download className="w-3 h-3" />
-                Template
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadQuestionnaireTemplate(subjectHeader, effectiveTargetItemCount)
+                  }
+                  title="Download Excel / Google Sheets Questionnaire Template for instant (<1s) generation"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white/15 hover:bg-white/25 text-white rounded transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  Excel (.xlsx)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadQuestionnaireTextTemplate(subjectHeader, effectiveTargetItemCount)
+                  }
+                  title="Download Word / Google Docs compatible Questionnaire Template"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white/10 hover:bg-white/20 text-white rounded transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  Doc (.txt)
+                </button>
+              </div>
             </div>
 
             <div className="p-4 sm:p-5 space-y-4">
