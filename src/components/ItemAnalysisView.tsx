@@ -24,6 +24,7 @@ import {
 import { exportItemAnalysisToExcel } from '../utils/excelService';
 
 interface ItemAnalysisViewProps {
+  schoolName?: string;
   mode: 'teacher' | 'admin';
   term: TermOption;
   schoolYear: string;
@@ -70,6 +71,7 @@ function getIndicatorStyle(status: MasteryStatus): {
 }
 
 export const ItemAnalysisView: React.FC<ItemAnalysisViewProps> = ({
+  schoolName = 'Barobo National High School',
   mode,
   term,
   schoolYear,
@@ -302,7 +304,7 @@ export const ItemAnalysisView: React.FC<ItemAnalysisViewProps> = ({
         {/* Centered Maroon Institutional Header */}
         <div className="bg-[#661224] text-white px-4 sm:px-6 py-4 sm:py-5 text-center border-b-2 border-[#C99422]">
           <p className="text-[11px] sm:text-xs font-medium tracking-wider text-[#FBF1D6]">
-            Barobo National High School · SUKOD Assessment Portal
+            {schoolName} · SUKOD Assessment Portal
           </p>
           <h2 className="mt-1 text-base sm:text-xl font-bold tracking-tight text-white">
             {reportTitle}

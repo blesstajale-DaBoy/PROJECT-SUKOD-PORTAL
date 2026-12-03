@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   ClipboardEdit,
   Eye,
   FileSpreadsheet,
@@ -10,6 +11,7 @@ import {
   Printer,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   Department,
@@ -48,7 +50,9 @@ interface AdminConsolidatedViewProps {
   examPackages?: SubjectExamPackage[];
   term: TermOption;
   onChangeTerm?: (next: TermOption) => void;
+  schoolName?: string;
   schoolYear: string;
+  onChangeSchoolIdentity?: (nextSchoolName: string, nextSchoolYear: string) => void;
   onEditSection: (record: SectionAssessment) => void;
   onDeleteSection: (recordId: string) => void;
   onConductExam: (record: SectionAssessment) => void;
@@ -84,6 +88,7 @@ interface NineColumnConsolidatedTableProps {
   title: string;
   subtitle: string;
   firstColumnHeader: string;
+  schoolName?: string;
   selectedTerm: TermOption;
   onSelectTerm: (t: TermOption) => void;
   rows: ConsolidatedLearningAreaRow[];
@@ -97,6 +102,7 @@ const NineColumnConsolidatedTable: React.FC<NineColumnConsolidatedTableProps> = 
   title,
   subtitle,
   firstColumnHeader,
+  schoolName = 'Barobo National High School',
   selectedTerm,
   onSelectTerm,
   rows,
@@ -110,7 +116,7 @@ const NineColumnConsolidatedTable: React.FC<NineColumnConsolidatedTableProps> = 
         <div className="bg-[#661224] text-white px-4 sm:px-6 py-4 border-b-2 border-[#C99422] flex flex-wrap items-center justify-between gap-3">
           <div>
             <p className="text-[11px] font-medium tracking-wider text-[#FBF1D6]">
-              Barobo National High School · {selectedTerm}
+              {schoolName} · {selectedTerm}
             </p>
             <h3 className="mt-0.5 text-sm sm:text-lg font-bold tracking-tight text-white">
               {title}
@@ -282,7 +288,9 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
   examPackages = [],
   term,
   onChangeTerm,
+  schoolName = 'Barobo National High School',
   schoolYear,
+  onChangeSchoolIdentity,
   onEditSection,
   onDeleteSection,
   onConductExam,
@@ -293,6 +301,9 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
   const [shsCoreTerm, setShsCoreTerm] = useState<TermOption>(term);
   const [shsCoreOnly, setShsCoreOnly] = useState<boolean>(true);
   const [gradeLevelTerm, setGradeLevelTerm] = useState<TermOption>(term);
+  const [isEditingIdentity, setIsEditingIdentity] = useState(false);
+  const [draftSchoolName, setDraftSchoolName] = useState(schoolName);
+  const [draftSchoolYear, setDraftSchoolYear] = useState(schoolYear);
 
   useEffect(() => {
     setConsolidatedTerm(term);
@@ -300,6 +311,22 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
     setShsCoreTerm(term);
     setGradeLevelTerm(term);
   }, [term]);
+
+  useEffect(() => {
+    if (!isEditingIdentity) {
+      setDraftSchoolName(schoolName);
+      setDraftSchoolYear(schoolYear);
+    }
+  }, [schoolName, schoolYear, isEditingIdentity]);
+
+  const handleSaveSchoolIdentity = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onChangeSchoolIdentity) return;
+    const nextName = draftSchoolName.trim() || schoolName;
+    const nextYear = draftSchoolYear.trim() || schoolYear;
+    onChangeSchoolIdentity(nextName, nextYear);
+    setIsEditingIdentity(false);
+  };
 
   const [searchQuery, setSearchQuery] = useState('');
   const [departmentFilter, setDepartmentFilter] = useState<'ALL' | Department>('ALL');
@@ -464,6 +491,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
         <OfficialAssessmentTable
           subjectHeader={detailTarget.subjectHeader}
           term={consolidatedTerm === 'ALL' ? term : consolidatedTerm}
+          schoolName={schoolName}
           schoolYear={schoolYear}
           records={detailRecords}
           examPackages={examPackages}
@@ -558,7 +586,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
           {/* Centered Maroon Banner */}
           <div className="bg-[#661224] text-white px-4 sm:px-6 py-4 sm:py-5 text-center border-b-2 border-[#C99422]">
             <p className="text-[11px] sm:text-xs font-medium tracking-wider text-[#FBF1D6]">
-              Barobo National High School · Office of the Principal
+              {schoolName} · Office of the Principal
             </p>
             <h2 className="mt-1 text-base sm:text-xl font-bold tracking-tight text-white">
               SUKOD PORTAL — CONSOLIDATED ASSESSMENT RESULTS
@@ -569,7 +597,64 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
               <span>{schoolYear}</span>
               <span aria-hidden="true">·</span>
               <span>Unified Teacher &amp; Admin Official Assessment Sheet</span>
+              {onChangeSchoolIdentity && !isEditingIdentity && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftSchoolName(schoolName);
+                    setDraftSchoolYear(schoolYear);
+                    setIsEditingIdentity(true);
+                  }}
+                  title="Edit School Name & School Year"
+                  className="no-print inline-flex items-center gap-1 ml-1 px-2 py-0.5 rounded bg-white/15 hover:bg-white/25 text-[10px] font-semibold text-[#FBF1D6] transition-colors cursor-pointer"
+                >
+                  <Pencil className="w-2.5 h-2.5" />
+                  Edit School / SY
+                </button>
+              )}
             </div>
+            {onChangeSchoolIdentity && isEditingIdentity && (
+              <form
+                onSubmit={handleSaveSchoolIdentity}
+                className="no-print mt-3 max-w-2xl mx-auto flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2 bg-black/25 border border-white/20 rounded-md p-2.5 text-left"
+              >
+                <input
+                  type="text"
+                  value={draftSchoolName}
+                  onChange={(e) => setDraftSchoolName(e.target.value)}
+                  placeholder="School Name"
+                  aria-label="School Name"
+                  className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white text-stone-900 rounded border border-stone-300 focus:outline-none focus:border-[#C99422]"
+                  required
+                />
+                <input
+                  type="text"
+                  value={draftSchoolYear}
+                  onChange={(e) => setDraftSchoolYear(e.target.value)}
+                  placeholder="SY 2026–2027"
+                  aria-label="School Year"
+                  className="sm:w-36 px-2.5 py-1.5 text-xs bg-white text-stone-900 rounded border border-stone-300 focus:outline-none focus:border-[#C99422]"
+                  required
+                />
+                <div className="flex items-center justify-end gap-1.5">
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#C99422] hover:bg-[#B2811C] text-white text-xs font-semibold rounded transition-colors cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingIdentity(false)}
+                    className="inline-flex items-center gap-1 px-2 py-1.5 bg-white/15 hover:bg-white/25 text-white text-xs font-medium rounded transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
 
           {/* Filter & Export Bar */}
@@ -1435,9 +1520,27 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
       <section id="admin-overall-mps-term" className="space-y-4 scroll-mt-20">
         <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
           <div className="bg-[#661224] text-white px-4 sm:px-6 py-4 border-b-2 border-[#C99422]">
-            <p className="text-[11px] font-medium tracking-wider text-[#FBF1D6]">
-              Barobo National High School · {schoolYear}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-[11px] font-medium tracking-wider text-[#FBF1D6]">
+                {schoolName} · {schoolYear}
+              </p>
+              {onChangeSchoolIdentity && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftSchoolName(schoolName);
+                    setDraftSchoolYear(schoolYear);
+                    setIsEditingIdentity(true);
+                    document.getElementById('admin-consolidated-table')?.scrollIntoView({ behavior: 'smooth' });
+                  }}
+                  title="Edit School Name & School Year"
+                  className="no-print inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25 text-[10px] font-semibold text-[#FBF1D6] transition-colors cursor-pointer"
+                >
+                  <Pencil className="w-2.5 h-2.5" />
+                  Edit
+                </button>
+              )}
+            </div>
             <h3 className="mt-0.5 text-sm sm:text-lg font-bold tracking-tight text-white">
               Overall MPS for JHS, SHS by Term
             </h3>
@@ -1537,6 +1640,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
         title="Over-all Consolidated Data According to JHS Learning Areas"
         subtitle={`Junior High School (Grades 7–10) · ${schoolYear}`}
         firstColumnHeader="Learning Areas / Subject"
+        schoolName={schoolName}
         selectedTerm={jhsAreaTerm}
         onSelectTerm={setJhsAreaTerm}
         rows={jhsLearningAreaTable.rows}
@@ -1549,6 +1653,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
         title="Over-all Consolidated Data According to SHS CORE Learning Areas"
         subtitle={`Senior High School (Grades 11–12) · Based on subjects offered in ${shsCoreTerm} · ${schoolYear}`}
         firstColumnHeader="Learning Areas / Subject"
+        schoolName={schoolName}
         selectedTerm={shsCoreTerm}
         onSelectTerm={setShsCoreTerm}
         rows={shsCoreLearningAreaTable.rows}
@@ -1586,6 +1691,7 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
         title="Over-all Consolidated Assessment Data by Grade Levels (Grades 7–12)"
         subtitle={`School-Wide Consolidated Performance by Grade Level · ${schoolYear}`}
         firstColumnHeader="Grade Level"
+        schoolName={schoolName}
         selectedTerm={gradeLevelTerm}
         onSelectTerm={setGradeLevelTerm}
         rows={gradeLevelTable.rows}

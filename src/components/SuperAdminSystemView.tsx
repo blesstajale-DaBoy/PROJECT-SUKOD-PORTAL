@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Calendar,
@@ -30,6 +30,7 @@ import {
 export interface PortalBackupPayload {
   version: string;
   exportedAt: string;
+  schoolName?: string;
   schoolYear: string;
   accounts: UserAccount[];
   students: StudentRecord[];
@@ -41,7 +42,9 @@ export interface PortalBackupPayload {
 }
 
 interface SuperAdminSystemViewProps {
+  schoolName?: string;
   schoolYear: string;
+  onChangeSchoolIdentity?: (schoolName: string, schoolYear: string) => void;
   onChangeSchoolYear: (sy: string) => void;
   selectedTerm: TermOption;
   onChangeTerm: (term: TermOption) => void;
@@ -53,7 +56,9 @@ interface SuperAdminSystemViewProps {
 }
 
 export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
+  schoolName = 'Barobo National High School',
   schoolYear,
+  onChangeSchoolIdentity,
   onChangeSchoolYear,
   selectedTerm,
   onChangeTerm,
@@ -73,7 +78,16 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
   const [adviserGradeLevel, setAdviserGradeLevel] = useState<string>('Grade 7');
   const [adviserStrand, setAdviserStrand] = useState<string>('HUMSS 1');
   const [adviserSection, setAdviserSection] = useState('');
+  const [schoolNameDraft, setSchoolNameDraft] = useState(schoolName);
   const [syDraft, setSyDraft] = useState(schoolYear);
+
+  useEffect(() => {
+    setSchoolNameDraft(schoolName);
+  }, [schoolName]);
+
+  useEffect(() => {
+    setSyDraft(schoolYear);
+  }, [schoolYear]);
 
   const [statusMessage, setStatusMessage] = useState<{
     type: 'success' | 'error';
@@ -171,12 +185,17 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
 
   const handleSaveSchoolYear = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = syDraft.trim();
-    if (!cleaned) return;
-    onChangeSchoolYear(cleaned);
+    const cleanedName = schoolNameDraft.trim();
+    const cleanedSy = syDraft.trim();
+    if (!cleanedSy) return;
+    if (onChangeSchoolIdentity && cleanedName) {
+      onChangeSchoolIdentity(cleanedName, cleanedSy);
+    } else {
+      onChangeSchoolYear(cleanedSy);
+    }
     setStatusMessage({
       type: 'success',
-      text: `Updated active School Year to ${cleaned} (${selectedTerm}).`,
+      text: `Updated school header to ${cleanedName || schoolName} · ${cleanedSy} (${selectedTerm}).`,
     });
   };
 
@@ -282,10 +301,22 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
           <div className="px-5 py-3.5 bg-[#FAF8F8] border-b border-stone-200 flex items-center gap-2">
             <Calendar className="w-4 h-4 text-[#661224]" />
             <h2 className="text-sm font-bold text-stone-900">
-              School Year &amp; Active Examination Term
+              School Header, School Year &amp; Active Term
             </h2>
           </div>
           <form onSubmit={handleSaveSchoolYear} className="p-5 space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-stone-700 mb-1">
+                School Name
+              </label>
+              <input
+                type="text"
+                value={schoolNameDraft}
+                onChange={(e) => setSchoolNameDraft(e.target.value)}
+                placeholder="Barobo National High School"
+                className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+              />
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-medium text-stone-700 mb-1">
@@ -323,7 +354,7 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
                 className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2 sm:py-1.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
-                Save Academic Period
+                Save School &amp; Period
               </button>
             </div>
           </form>

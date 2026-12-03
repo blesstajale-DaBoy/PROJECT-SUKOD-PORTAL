@@ -814,44 +814,176 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         return;
       }
 
-      // 1. Fast streaming server-side extraction (handles Docs, Sheets, Slides, Drive & AI fallback)
-      try {
-        if (cleanUrl.includes('/spreadsheets/')) {
-          setTosProgress({ message: 'Downloading Google Sheet TOS...', count: 0 });
-          const fetchRes = await fetch('/api/fetch-google-file', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ googleUrl: cleanUrl }),
-          });
-          const fetchedParsed = await safeParseJsonResponse<{
-            fileBase64?: string;
-            fileName?: string;
-            error?: string;
-          }>(fetchRes);
-          if (fetchedParsed.ok && fetchedParsed.data?.fileBase64) {
-            const buffer = base64ToArrayBuffer(fetchedParsed.data.fileBase64);
-            const entries = parseTOSSpreadsheetBuffer(buffer);
-            if (entries.length > 0) {
-              const sourceName = fetchedParsed.data.fileName || 'Google Sheet TOS';
-              setCachedTOS(googleCacheKey, entries, sourceName);
-              upsertPackage({
-                tosEntries: entries,
-                tosSourceName: sourceName,
-              });
-              setTosSuccess(
-                `Auto-generated ${entries.length} TOS competencies from Google Sheets.`
-              );
-              setTosGoogleUrl('');
-              return;
-            }
+      const classifyDownloadedBuffer = (
+        buffer: ArrayBuffer,
+        mimeType: string,
+        fileName: string
+      ): 'xlsx' | 'docx' | 'pdf' | 'image' | 'text' => {
+        const bytes = new Uint8Array(buffer);
+        const lowerName = fileName.toLowerCase();
+        const lowerMime = mimeType.toLowerCase();
+        const isPdf =
+          (bytes.length >= 4 &&
+            bytes[0] === 0x25 &&
+            bytes[1] === 0x50 &&
+            bytes[2] === 0x44 &&
+            bytes[3] === 0x46) ||
+          lowerName.endsWith('.pdf') ||
+          lowerMime.includes('pdf');
+        if (isPdf) return 'pdf';
+
+        const isZip =
+          bytes.length >= 4 &&
+          bytes[0] === 0x50 &&
+          bytes[1] === 0x4b &&
+          bytes[2] === 0x03 &&
+          bytes[3] === 0x04;
+        if (isZip) {
+          const probe = new TextDecoder('latin1').decode(
+            bytes.subarray(0, Math.min(bytes.length, 65536))
+          );
+          if (probe.includes('word/') || lowerName.endsWith('.docx') || lowerMime.includes('wordprocessingml')) {
+            return 'docx';
           }
+          return 'xlsx';
         }
 
-        const res = await fetch('/api/parse-tos', {
+        const isOle =
+          bytes.length >= 4 &&
+          bytes[0] === 0xd0 &&
+          bytes[1] === 0xcf &&
+          bytes[2] === 0x11 &&
+          bytes[3] === 0xe0;
+        if (isOle || lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls') || lowerMime.includes('spreadsheet') || lowerMime.includes('excel')) {
+          return 'xlsx';
+        }
+
+        const isPng = bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+        const isJpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+        if (isPng || isJpeg || lowerMime.startsWith('image/')) {
+          return 'image';
+        }
+        return 'text';
+      };
+
+      // 1. Fetch Google file via server proxy (zero browser CORS issues, supports Viewer & Editor sharing)
+      let downloadedBuffer: ArrayBuffer | null = null;
+      let downloadedBase64 = '';
+      let downloadedMime = '';
+      let downloadedName = 'Google Link TOS';
+      let backendAvailable = true;
+
+      setTosProgress({ message: 'Downloading TOS from Google link...', count: 0 });
+      try {
+        const fetchRes = await fetch('/api/fetch-google-file', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             googleUrl: cleanUrl,
+            preferFormat: cleanUrl.includes('/spreadsheets/') ? 'excel' : 'raw',
+          }),
+        });
+        const fetchedParsed = await safeParseJsonResponse<{
+          fileBase64?: string;
+          mimeType?: string;
+          fileName?: string;
+          error?: string;
+        }>(fetchRes);
+
+        if (fetchedParsed.ok && fetchedParsed.data?.fileBase64) {
+          downloadedBase64 = fetchedParsed.data.fileBase64;
+          downloadedBuffer = base64ToArrayBuffer(fetchedParsed.data.fileBase64);
+          downloadedMime = fetchedParsed.data.mimeType || '';
+          downloadedName = fetchedParsed.data.fileName || 'Google Link TOS';
+        } else if (fetchedParsed.status === 404) {
+          backendAvailable = false;
+        } else if (fetchedParsed.status === 400 && (fetchedParsed.data?.error || fetchedParsed.errorText)) {
+          throw new Error(fetchedParsed.data?.error || fetchedParsed.errorText);
+        } else {
+          backendAvailable = false;
+        }
+      } catch (serverErr) {
+        if (
+          serverErr instanceof Error &&
+          /Google|Anyone with the link|Only links|file ID|limit|sign-in|restricted/i.test(
+            serverErr.message
+          )
+        ) {
+          throw serverErr;
+        }
+        backendAvailable = false;
+      }
+
+      // 2. Static-host fallback only if backend /api/* is unavailable
+      if (!downloadedBuffer && !backendAvailable) {
+        setTosProgress({ message: 'Reading public Google file directly...', count: 0 });
+        const direct = await fetchGoogleDocumentDirectlyInBrowser(cleanUrl);
+        downloadedName = direct.fileName || 'Google Link TOS';
+        if (direct.buffer) {
+          downloadedBuffer = direct.buffer;
+        } else if (direct.text) {
+          downloadedBuffer = new TextEncoder().encode(direct.text).buffer;
+          downloadedMime = 'text/plain';
+        }
+      }
+
+      if (!downloadedBuffer) {
+        throw new Error(
+          'Could not download the file from that Google link. Please verify link sharing is set to "Anyone with the link" (Viewer or Editor).'
+        );
+      }
+
+      // 3. Fast instant browser parsing (Excel, DOCX, parallel PDF text, CSV, TXT)
+      const fileKind = classifyDownloadedBuffer(downloadedBuffer, downloadedMime, downloadedName);
+      let entries: TOSEntry[] = [];
+      let extractedText = '';
+
+      if (fileKind === 'xlsx') {
+        entries = parseTOSSpreadsheetBuffer(downloadedBuffer);
+        if (entries.length === 0) {
+          extractedText = extractSpreadsheetAsText(downloadedBuffer);
+        }
+      } else if (fileKind === 'docx') {
+        setTosProgress({ message: 'Reading Word TOS document...', count: 0 });
+        extractedText = await extractDocxTextFromBuffer(downloadedBuffer).catch(() => '');
+      } else if (fileKind === 'pdf') {
+        setTosProgress({ message: 'Extracting text from Google PDF pages in parallel...', count: 0 });
+        extractedText = await extractPdfTextInBrowser(downloadedBuffer).catch(() => '');
+      } else if (fileKind === 'text') {
+        extractedText = new TextDecoder('utf-8').decode(new Uint8Array(downloadedBuffer)).trim();
+        if (downloadedName.toLowerCase().endsWith('.csv') || downloadedMime.includes('csv')) {
+          entries = parseTOSSpreadsheetBuffer(downloadedBuffer);
+        }
+      }
+
+      if (entries.length === 0 && extractedText) {
+        entries = parseTOSTextLocally(extractedText);
+      }
+
+      // 4. Parallel 2-page PDF AI scan for scanned/complex Google Drive PDFs
+      if (entries.length === 0 && fileKind === 'pdf' && backendAvailable) {
+        const parallelEntries = await extractScannedPdfTosInParallel({
+          buffer: downloadedBuffer,
+          fileName: downloadedName,
+          subjectHeader,
+          onProgress: (update) => setTosProgress(update),
+        }).catch(() => null);
+        if (parallelEntries && parallelEntries.length > 0) {
+          entries = parallelEntries;
+        }
+      }
+
+      // 5. Fast streaming server AI extraction for unstructured text / single-page scanned PDFs / images
+      if (entries.length === 0 && backendAvailable) {
+        setTosProgress({ message: 'Scanning Google TOS layout with fast AI...', count: 0 });
+        const res = await fetch('/api/parse-tos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileBase64: extractedText ? undefined : downloadedBase64 || undefined,
+            textContent: extractedText || undefined,
+            mimeType: downloadedMime || undefined,
+            fileName: downloadedName,
             subjectHeader,
             stream: true,
           }),
@@ -862,83 +994,26 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           error?: string;
         }>(res, (update) => setTosProgress(update));
         if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
-          const sourceName = parsed.data.fileName || 'Google Link TOS';
-          setCachedTOS(googleCacheKey, parsed.data.entries, sourceName);
-          upsertPackage({
-            tosEntries: parsed.data.entries,
-            tosSourceName: sourceName,
-          });
-          setTosSuccess(
-            `Auto-generated ${parsed.data.entries.length} TOS competencies from Google link.`
-          );
-          setTosGoogleUrl('');
-          return;
-        }
-        if (parsed.status === 400 && (parsed.data?.error || parsed.errorText)) {
+          entries = parsed.data.entries;
+          downloadedName = parsed.data.fileName || downloadedName;
+        } else if (parsed.data?.error || parsed.errorText) {
           throw new Error(parsed.data?.error || parsed.errorText);
         }
-      } catch (serverErr) {
-        if (
-          serverErr instanceof Error &&
-          /Anyone with the link|Only Google|valid Google/i.test(serverErr.message)
-        ) {
-          throw serverErr;
-        }
-        // Fall through to direct browser Google fetch when /api/* is unavailable or returns 404
       }
 
-      // 2. Direct browser fallback for public Google Sheets / Docs / Drive links
-      setTosProgress({ message: 'Reading public Google file directly...', count: 0 });
-      const direct = await fetchGoogleDocumentDirectlyInBrowser(cleanUrl);
-      let directEntries: TOSEntry[] = [];
-      let directText = direct.text || '';
-
-      if (direct.kind === 'xlsx' && direct.buffer) {
-        directEntries = parseTOSSpreadsheetBuffer(direct.buffer);
-        if (directEntries.length === 0) {
-          directText = extractSpreadsheetAsText(direct.buffer);
-        }
-      } else if (direct.kind === 'docx' && direct.buffer) {
-        directText = await extractDocxTextFromBuffer(direct.buffer).catch(() => '');
-      } else if (direct.kind === 'pdf' && direct.buffer) {
-        directText = await extractPdfTextInBrowser(direct.buffer).catch(() => '');
-      }
-
-      if (directEntries.length === 0 && directText) {
-        if (direct.fileName.endsWith('.csv') && direct.buffer) {
-          directEntries = parseTOSSpreadsheetBuffer(direct.buffer);
-        }
-        if (directEntries.length === 0) {
-          directEntries = parseTOSTextLocally(directText);
-        }
-      }
-
-      if (directEntries.length === 0 && direct.kind === 'pdf' && direct.buffer) {
-        const parallelEntries = await extractScannedPdfTosInParallel({
-          buffer: direct.buffer,
-          fileName: direct.fileName || 'Google Drive TOS.pdf',
-          subjectHeader,
-          onProgress: (update) => setTosProgress(update),
-        }).catch(() => null);
-        if (parallelEntries && parallelEntries.length > 0) {
-          directEntries = parallelEntries;
-        }
-      }
-
-      if (directEntries.length === 0) {
+      if (entries.length === 0) {
         throw new Error(
           'Connected to that Google link, but no TOS competencies and item placement numbers were detected. Please check that the TOS includes Learning Competency and Item Placement columns.'
         );
       }
 
-      const sourceName = direct.fileName || 'Google Link TOS';
-      setCachedTOS(googleCacheKey, directEntries, sourceName);
+      setCachedTOS(googleCacheKey, entries, downloadedName);
       upsertPackage({
-        tosEntries: directEntries,
-        tosSourceName: sourceName,
+        tosEntries: entries,
+        tosSourceName: downloadedName,
       });
       setTosSuccess(
-        `Auto-generated ${directEntries.length} TOS competencies from Google link.`
+        `Auto-generated ${entries.length} TOS competencies from Google link.`
       );
       setTosGoogleUrl('');
     } catch (err) {
@@ -1159,38 +1234,185 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         return;
       }
 
-      // 1. Fast streaming server-side extraction (handles Google Docs, Sheets, Slides, Drive & AI extraction)
-      try {
-        if (cleanUrl.includes('/spreadsheets/')) {
-          setQProgress({ message: 'Downloading Google Sheet questionnaire...', count: 0 });
-          const fetchRes = await fetch('/api/fetch-google-file', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ googleUrl: cleanUrl }),
-          });
-          const fetchedParsed = await safeParseJsonResponse<{
-            fileBase64?: string;
-            fileName?: string;
-            error?: string;
-          }>(fetchRes);
-          if (fetchedParsed.ok && fetchedParsed.data?.fileBase64) {
-            const buffer = base64ToArrayBuffer(fetchedParsed.data.fileBase64);
-            const questions = parseQuestionnaireSpreadsheetBuffer(buffer);
-            if (questions.length > 0) {
-              applyGoogleQuestions(
-                questions,
-                fetchedParsed.data.fileName || 'Google Sheet Questionnaire'
-              );
-              return;
-            }
+      const classifyDownloadedBuffer = (
+        buffer: ArrayBuffer,
+        mimeType: string,
+        fileName: string
+      ): 'xlsx' | 'docx' | 'pdf' | 'image' | 'text' => {
+        const bytes = new Uint8Array(buffer);
+        const lowerName = fileName.toLowerCase();
+        const lowerMime = mimeType.toLowerCase();
+        const isPdf =
+          (bytes.length >= 4 &&
+            bytes[0] === 0x25 &&
+            bytes[1] === 0x50 &&
+            bytes[2] === 0x44 &&
+            bytes[3] === 0x46) ||
+          lowerName.endsWith('.pdf') ||
+          lowerMime.includes('pdf');
+        if (isPdf) return 'pdf';
+
+        const isZip =
+          bytes.length >= 4 &&
+          bytes[0] === 0x50 &&
+          bytes[1] === 0x4b &&
+          bytes[2] === 0x03 &&
+          bytes[3] === 0x04;
+        if (isZip) {
+          const probe = new TextDecoder('latin1').decode(
+            bytes.subarray(0, Math.min(bytes.length, 65536))
+          );
+          if (probe.includes('word/') || lowerName.endsWith('.docx') || lowerMime.includes('wordprocessingml')) {
+            return 'docx';
           }
+          return 'xlsx';
         }
 
-        const res = await fetch('/api/parse-questionnaire', {
+        const isOle =
+          bytes.length >= 4 &&
+          bytes[0] === 0xd0 &&
+          bytes[1] === 0xcf &&
+          bytes[2] === 0x11 &&
+          bytes[3] === 0xe0;
+        if (isOle || lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls') || lowerMime.includes('spreadsheet') || lowerMime.includes('excel')) {
+          return 'xlsx';
+        }
+
+        const isPng = bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+        const isJpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+        if (isPng || isJpeg || lowerMime.startsWith('image/')) {
+          return 'image';
+        }
+        return 'text';
+      };
+
+      // 1. Download file via server proxy (zero browser CORS issues, works for Viewer & Editor sharing)
+      let downloadedBuffer: ArrayBuffer | null = null;
+      let downloadedBase64 = '';
+      let downloadedMime = '';
+      let downloadedName = 'Google Link Questionnaire';
+      let backendAvailable = true;
+
+      setQProgress({ message: 'Downloading questionnaire from Google link...', count: 0 });
+      try {
+        const fetchRes = await fetch('/api/fetch-google-file', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             googleUrl: cleanUrl,
+            preferFormat: cleanUrl.includes('/spreadsheets/') ? 'excel' : 'raw',
+          }),
+        });
+        const fetchedParsed = await safeParseJsonResponse<{
+          fileBase64?: string;
+          mimeType?: string;
+          fileName?: string;
+          error?: string;
+        }>(fetchRes);
+
+        if (fetchedParsed.ok && fetchedParsed.data?.fileBase64) {
+          downloadedBase64 = fetchedParsed.data.fileBase64;
+          downloadedBuffer = base64ToArrayBuffer(fetchedParsed.data.fileBase64);
+          downloadedMime = fetchedParsed.data.mimeType || '';
+          downloadedName = fetchedParsed.data.fileName || 'Google Link Questionnaire';
+        } else if (fetchedParsed.status === 404) {
+          backendAvailable = false;
+        } else if (fetchedParsed.status === 400 && (fetchedParsed.data?.error || fetchedParsed.errorText)) {
+          throw new Error(fetchedParsed.data?.error || fetchedParsed.errorText);
+        } else {
+          backendAvailable = false;
+        }
+      } catch (serverErr) {
+        if (
+          serverErr instanceof Error &&
+          /Google|Anyone with the link|Only links|file ID|limit|sign-in|restricted/i.test(
+            serverErr.message
+          )
+        ) {
+          throw serverErr;
+        }
+        backendAvailable = false;
+      }
+
+      // 2. Static-host fallback only when backend /api/* is unavailable
+      if (!downloadedBuffer && !backendAvailable) {
+        setQProgress({ message: 'Reading public Google file directly...', count: 0 });
+        const direct = await fetchGoogleDocumentDirectlyInBrowser(cleanUrl);
+        downloadedName = direct.fileName || 'Google Link Questionnaire';
+        if (direct.buffer) {
+          downloadedBuffer = direct.buffer;
+        } else if (direct.text) {
+          downloadedBuffer = new TextEncoder().encode(direct.text).buffer;
+          downloadedMime = 'text/plain';
+        }
+      }
+
+      if (!downloadedBuffer) {
+        throw new Error(
+          'Could not download the file from that Google link. Please verify link sharing is set to "Anyone with the link" (Viewer or Editor).'
+        );
+      }
+
+      // 3. Fast instant browser parsing (Excel, DOCX, parallel PDF text, CSV, TXT)
+      const fileKind = classifyDownloadedBuffer(downloadedBuffer, downloadedMime, downloadedName);
+      let questions: ExamQuestion[] = [];
+      let fallbackQuestions: ExamQuestion[] = [];
+      let extractedText = '';
+
+      if (fileKind === 'xlsx') {
+        questions = parseQuestionnaireSpreadsheetBuffer(downloadedBuffer);
+        if (questions.length === 0) {
+          extractedText = extractSpreadsheetAsText(downloadedBuffer);
+        }
+      } else if (fileKind === 'docx') {
+        setQProgress({ message: 'Reading Word questionnaire...', count: 0 });
+        extractedText = await extractDocxTextFromBuffer(downloadedBuffer).catch(() => '');
+      } else if (fileKind === 'pdf') {
+        setQProgress({ message: 'Extracting text from Google PDF pages in parallel...', count: 0 });
+        extractedText = await extractPdfTextInBrowser(downloadedBuffer).catch(() => '');
+      } else if (fileKind === 'text') {
+        extractedText = new TextDecoder('utf-8').decode(new Uint8Array(downloadedBuffer)).trim();
+        if (downloadedName.toLowerCase().endsWith('.csv') || downloadedMime.includes('csv')) {
+          questions = parseQuestionnaireSpreadsheetBuffer(downloadedBuffer);
+        }
+      }
+
+      if (questions.length === 0 && extractedText) {
+        const instantQuestions = parseQuestionnaireTextLocally(extractedText, currentTos);
+        fallbackQuestions = instantQuestions;
+        const hasRealChoices = instantQuestions.some(
+          (q) => q.choices.A !== 'Option A' && q.choices.B !== 'Option B'
+        );
+        if (instantQuestions.length >= 1 && hasRealChoices) {
+          questions = instantQuestions;
+        }
+      }
+
+      // 4. Parallel 2-page PDF AI scan for scanned/complex Google Drive PDFs
+      if (questions.length === 0 && fileKind === 'pdf' && backendAvailable) {
+        const parallelQuestions = await extractScannedPdfQuestionsInParallel({
+          buffer: downloadedBuffer,
+          fileName: downloadedName,
+          subjectHeader,
+          tosEntries: currentTos,
+          onProgress: (update) => setQProgress(update),
+        }).catch(() => null);
+        if (parallelQuestions && parallelQuestions.length > 0) {
+          questions = parallelQuestions;
+        }
+      }
+
+      // 5. Fast streaming server AI extraction for unstructured text / single-page scanned PDFs / images
+      if (questions.length === 0 && backendAvailable) {
+        setQProgress({ message: 'Scanning Google questionnaire with fast AI...', count: 0 });
+        const res = await fetch('/api/parse-questionnaire', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileBase64: extractedText ? undefined : downloadedBase64 || undefined,
+            textContent: extractedText || undefined,
+            mimeType: downloadedMime || undefined,
+            fileName: downloadedName,
             subjectHeader,
             tosEntries: currentTos,
             stream: true,
@@ -1201,75 +1423,28 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           fileName?: string;
           error?: string;
         }>(res, (update) => setQProgress(update));
+
         if (parsed.ok && parsed.data?.questions && parsed.data.questions.length > 0) {
-          applyGoogleQuestions(
-            parsed.data.questions,
-            parsed.data.fileName || 'Google Link Questionnaire'
-          );
-          return;
-        }
-        if (parsed.status === 400 && (parsed.data?.error || parsed.errorText)) {
+          questions = parsed.data.questions;
+          downloadedName = parsed.data.fileName || downloadedName;
+        } else if (fallbackQuestions.length > 0) {
+          questions = fallbackQuestions;
+        } else if (parsed.data?.error || parsed.errorText) {
           throw new Error(parsed.data?.error || parsed.errorText);
         }
-      } catch (serverErr) {
-        if (
-          serverErr instanceof Error &&
-          /Anyone with the link|Only Google|valid Google/i.test(serverErr.message)
-        ) {
-          throw serverErr;
-        }
-        // Fall through cleanly to direct browser Google fetch if /api/* returns 404 or is unavailable
       }
 
-      // 2. Direct browser fallback for public Google Sheets / Docs / Drive links
-      setQProgress({ message: 'Reading public Google file directly...', count: 0 });
-      const direct = await fetchGoogleDocumentDirectlyInBrowser(cleanUrl);
-      let directQuestions: ExamQuestion[] = [];
-      let directText = direct.text || '';
-
-      if (direct.kind === 'xlsx' && direct.buffer) {
-        directQuestions = parseQuestionnaireSpreadsheetBuffer(direct.buffer);
-        if (directQuestions.length === 0) {
-          directText = extractSpreadsheetAsText(direct.buffer);
-        }
-      } else if (direct.kind === 'docx' && direct.buffer) {
-        directText = await extractDocxTextFromBuffer(direct.buffer).catch(() => '');
-      } else if (direct.kind === 'pdf' && direct.buffer) {
-        directText = await extractPdfTextInBrowser(direct.buffer).catch(() => '');
+      if (questions.length === 0 && fallbackQuestions.length > 0) {
+        questions = fallbackQuestions;
       }
 
-      if (directQuestions.length === 0 && directText) {
-        if (direct.fileName.endsWith('.csv') && direct.buffer) {
-          directQuestions = parseQuestionnaireSpreadsheetBuffer(direct.buffer);
-        }
-        if (directQuestions.length === 0) {
-          directQuestions = parseQuestionnaireTextLocally(directText, currentTos);
-        }
-      }
-
-      if (directQuestions.length === 0 && direct.kind === 'pdf' && direct.buffer) {
-        const parallelQuestions = await extractScannedPdfQuestionsInParallel({
-          buffer: direct.buffer,
-          fileName: direct.fileName || 'Google Drive Questionnaire.pdf',
-          subjectHeader,
-          tosEntries: currentTos,
-          onProgress: (update) => setQProgress(update),
-        }).catch(() => null);
-        if (parallelQuestions && parallelQuestions.length > 0) {
-          directQuestions = parallelQuestions;
-        }
-      }
-
-      if (directQuestions.length === 0) {
+      if (questions.length === 0) {
         throw new Error(
           'Connected to that Google link, but no exam questions were detected. Make sure the document contains numbered items (1., 2., 3.) and choices (A., B., C., D.) or a spreadsheet table.'
         );
       }
 
-      applyGoogleQuestions(
-        directQuestions,
-        direct.fileName || 'Google Link Questionnaire'
-      );
+      applyGoogleQuestions(questions, downloadedName);
     } catch (err) {
       setQError(
         err instanceof Error ? err.message : 'Failed to extract questions from Google link.'

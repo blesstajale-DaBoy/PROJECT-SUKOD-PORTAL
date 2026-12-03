@@ -27,6 +27,7 @@ import {
 import { isHashedPassword, verifyPortalPassword } from '../utils/passwordAuth';
 
 interface StudentExamPortalViewProps {
+  schoolName?: string;
   schoolYear: string;
   students: StudentRecord[];
   schedules: ExamScheduleConfig[];
@@ -116,6 +117,7 @@ function formatScheduleWindow(start: string, end: string): string {
 }
 
 export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
+  schoolName = 'Barobo National High School',
   schoolYear,
   students,
   schedules,
@@ -837,7 +839,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
           <div className="px-4 sm:px-6 py-4 sm:py-5 bg-[#661224] text-white flex items-center gap-3 sm:gap-4">
             <img
               src="/assets/aistudio/BNHS_LOGO_29bb7e4c.jpg"
-              alt="Barobo National High School Seal"
+              alt={`${schoolName} Seal`}
               className="w-11 h-11 sm:w-12 sm:h-12 rounded-full object-cover border-2 border-[#FEFAEE]/40 bg-white shrink-0"
             />
             <div className="min-w-0">
@@ -845,7 +847,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
                 SUKOD Student Examination Portal
               </h1>
               <p className="text-[11px] sm:text-xs text-[#FBF1D6]">
-                Barobo National High School · {schoolYear} · Sign in with your 12-digit LRN &amp; Password
+                {schoolName} · {schoolYear} · Sign in with your 12-digit LRN &amp; Password
               </p>
             </div>
           </div>

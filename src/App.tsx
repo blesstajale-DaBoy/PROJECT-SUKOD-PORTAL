@@ -42,6 +42,7 @@ import {
   UserAccount,
 } from './types/assessment';
 import {
+  DEFAULT_SCHOOL_NAME,
   SCHOOL_YEAR,
   SEED_ACCOUNTS,
   SEED_ACTIVITY_LOGS,
@@ -117,6 +118,7 @@ import {
 import { isHashedPassword } from './utils/passwordAuth';
 
 const STORAGE_KEYS = {
+  schoolName: 'sukod_portal_school_name_v3',
   schoolYear: 'sukod_portal_sy_v3',
   accounts: 'sukod_portal_accounts_v3',
   students: 'sukod_portal_students_v3',
@@ -213,9 +215,15 @@ function normalizePortalAccounts(list: UserAccount[]): {
 }
 
 export default function App() {
+  const [schoolName, setSchoolName] = useState<string>(() =>
+    loadStoredString(STORAGE_KEYS.schoolName, DEFAULT_SCHOOL_NAME)
+  );
   const [schoolYear, setSchoolYear] = useState<string>(() =>
     loadStoredString(STORAGE_KEYS.schoolYear, SCHOOL_YEAR)
   );
+  const [editingSidebarSchool, setEditingSidebarSchool] = useState<boolean>(false);
+  const [sidebarSchoolNameDraft, setSidebarSchoolNameDraft] = useState<string>('');
+  const [sidebarSchoolYearDraft, setSidebarSchoolYearDraft] = useState<string>('');
   const [accounts, setAccounts] = useState<UserAccount[]>(() => {
     const loaded = loadStoredArray<UserAccount>(STORAGE_KEYS.accounts, SEED_ACCOUNTS);
     return normalizePortalAccounts(loaded).accounts;
@@ -283,6 +291,7 @@ export default function App() {
 
   // Latest local state ref for initial empty cloud seed
   const latestWorkspaceRef = useRef<FullWorkspacePayload>({
+    schoolName,
     schoolYear,
     accounts,
     students,
@@ -293,6 +302,7 @@ export default function App() {
     retakeRequests,
   });
   latestWorkspaceRef.current = {
+    schoolName,
     schoolYear,
     accounts,
     students,
@@ -332,6 +342,7 @@ export default function App() {
 
         unsubCloud = subscribeToCloudWorkspace(firebaseUser, {
           onHydrate: (partial) => {
+            if (partial.schoolName) setSchoolName(partial.schoolName);
             if (partial.schoolYear) setSchoolYear(partial.schoolYear);
             if (partial.accounts && partial.accounts.length > 0) {
               const normalized = normalizePortalAccounts(partial.accounts);
@@ -411,10 +422,12 @@ export default function App() {
 
   const readLocalStorageWorkspace = useCallback((): FullWorkspacePayload | null => {
     try {
+      const sName = loadStoredString(STORAGE_KEYS.schoolName, DEFAULT_SCHOOL_NAME);
       const sy = loadStoredString(STORAGE_KEYS.schoolYear, SCHOOL_YEAR);
       const accs = loadStoredArray<UserAccount>(STORAGE_KEYS.accounts, []);
       if (accs.length === 0) return null;
       return {
+        schoolName: sName,
         schoolYear: sy,
         accounts: normalizePortalAccounts(accs).accounts,
         students: loadStoredArray<StudentRecord>(STORAGE_KEYS.students, SEED_STUDENTS),
@@ -452,6 +465,7 @@ export default function App() {
           : SEED_ACCOUNTS;
 
       const normalizedPayload: FullWorkspacePayload = {
+        schoolName: payload.schoolName || DEFAULT_SCHOOL_NAME,
         schoolYear: payload.schoolYear || SCHOOL_YEAR,
         accounts: normalizedAccounts,
         students: Array.isArray(payload.students) ? payload.students : SEED_STUDENTS,
@@ -482,6 +496,7 @@ export default function App() {
         pushDebounceTimerRef.current = null;
       }
 
+      setSchoolName(normalizedPayload.schoolName || DEFAULT_SCHOOL_NAME);
       setSchoolYear(normalizedPayload.schoolYear);
       setAccounts(normalizedPayload.accounts);
       setStudents(normalizedPayload.students);
@@ -586,6 +601,7 @@ export default function App() {
   // Persist locally & auto-sync every preview/workspace change in real time
   useEffect(() => {
     const snapshot: FullWorkspacePayload = {
+      schoolName,
       schoolYear,
       accounts,
       students,
@@ -597,6 +613,7 @@ export default function App() {
     };
 
     try {
+      localStorage.setItem(STORAGE_KEYS.schoolName, schoolName);
       localStorage.setItem(STORAGE_KEYS.schoolYear, schoolYear);
       localStorage.setItem(STORAGE_KEYS.accounts, JSON.stringify(accounts));
       localStorage.setItem(STORAGE_KEYS.students, JSON.stringify(students));
@@ -667,6 +684,7 @@ export default function App() {
       }
     };
   }, [
+    schoolName,
     schoolYear,
     accounts,
     students,
@@ -997,8 +1015,18 @@ export default function App() {
 
   // ==================== HANDLERS ====================
   const handleChangeSchoolYear = (nextSy: string) => {
-    setSchoolYear(nextSy);
-    runCloudSync((user) => syncSchoolYearToCloud(nextSy, user));
+    const cleanSy = nextSy.trim() || SCHOOL_YEAR;
+    setSchoolYear(cleanSy);
+    runCloudSync((user) => syncSchoolYearToCloud(cleanSy, user));
+  };
+
+  const handleChangeSchoolIdentity = (nextSchoolName: string, nextSchoolYear: string) => {
+    const cleanName = nextSchoolName.trim() || DEFAULT_SCHOOL_NAME;
+    const cleanSy = nextSchoolYear.trim() || SCHOOL_YEAR;
+    setSchoolName(cleanName);
+    setSchoolYear(cleanSy);
+    runCloudSync((user) => syncSchoolYearToCloud(cleanSy, user));
+    setNotice(`Updated school header to ${cleanName} · ${cleanSy}.`);
   };
 
   const handleImportRecords = (
@@ -1740,6 +1768,7 @@ export default function App() {
   };
 
   const handleRestoreBackup = (payload: PortalBackupPayload) => {
+    setSchoolName(payload.schoolName || DEFAULT_SCHOOL_NAME);
     setSchoolYear(payload.schoolYear);
     setAccounts(payload.accounts);
     setStudents(payload.students);
@@ -1754,6 +1783,7 @@ export default function App() {
 
   const handleResetDemo = () => {
     Object.values(STORAGE_KEYS).forEach((k) => localStorage.removeItem(k));
+    setSchoolName(DEFAULT_SCHOOL_NAME);
     setSchoolYear(SCHOOL_YEAR);
     setAccounts(SEED_ACCOUNTS);
     setStudents(SEED_STUDENTS);
@@ -1766,6 +1796,7 @@ export default function App() {
     runCloudSync((user) =>
       pushFullWorkspaceToCloud(
         {
+          schoolName: DEFAULT_SCHOOL_NAME,
           schoolYear: SCHOOL_YEAR,
           accounts: SEED_ACCOUNTS,
           students: SEED_STUDENTS,
@@ -1921,7 +1952,9 @@ export default function App() {
   if (!isPortalUnlocked) {
     return (
       <GrenadeLoginScreen
+        schoolName={schoolName}
         schoolYear={schoolYear}
+        onUpdateSchoolIdentity={handleChangeSchoolIdentity}
         accounts={accounts}
         students={students}
         availableSubjects={allAvailableSubjects}
@@ -1972,31 +2005,106 @@ export default function App() {
         }`}
       >
         <div className="flex flex-col min-h-0 overflow-y-auto">
-          {/* Official Barobo NHS Seal & SUKOD Portal Brand */}
-          <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between">
-            <div className="flex items-center gap-3 min-w-0">
-              <img
-                src="/assets/aistudio/BNHS_LOGO_29bb7e4c.jpg"
-                alt="Barobo National High School Seal"
-                className="w-11 h-11 rounded-full object-cover shrink-0 border border-stone-200 bg-white"
-              />
-              <div className="min-w-0">
-                <div className="text-sm font-extrabold tracking-tight text-[#661224] leading-tight">
-                  SUKOD Portal
-                </div>
-                <div className="text-[11px] text-stone-500 truncate">
-                  Barobo NHS · {schoolYear}
+          {/* Official School Seal & SUKOD Portal Brand (Editable School Name & SY) */}
+          <div className="px-4 py-3.5 border-b border-stone-200 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <img
+                  src="/assets/aistudio/BNHS_LOGO_29bb7e4c.jpg"
+                  alt={`${schoolName} Seal`}
+                  className="w-10 h-10 rounded-full object-cover shrink-0 border border-stone-200 bg-white"
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-extrabold tracking-tight text-[#661224] leading-tight">
+                    SUKOD Portal
+                  </div>
+                  <div className="flex items-center gap-1 min-w-0 mt-0.5">
+                    <span
+                      className="text-[11px] text-stone-600 truncate"
+                      title={`${schoolName} · ${schoolYear}`}
+                    >
+                      {schoolName} · {schoolYear}
+                    </span>
+                    {!isStudentMode && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSidebarSchoolNameDraft(schoolName);
+                          setSidebarSchoolYearDraft(schoolYear);
+                          setEditingSidebarSchool((prev) => !prev);
+                        }}
+                        title="Edit School Name & School Year"
+                        aria-label="Edit School Name and School Year"
+                        className="p-0.5 text-stone-400 hover:text-[#661224] rounded shrink-0 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Close navigation"
+                className="lg:hidden p-1 text-stone-500 hover:text-stone-900 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(false)}
-              aria-label="Close navigation"
-              className="lg:hidden p-1 text-stone-500 hover:text-stone-900"
-            >
-              <X className="w-4 h-4" />
-            </button>
+
+            {editingSidebarSchool && !isStudentMode && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleChangeSchoolIdentity(sidebarSchoolNameDraft, sidebarSchoolYearDraft);
+                  setEditingSidebarSchool(false);
+                }}
+                className="p-2.5 bg-[#FAF8F8] border border-stone-200 rounded-md space-y-2"
+              >
+                <div>
+                  <label className="block text-[10px] font-semibold text-stone-600 mb-0.5">
+                    School Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={sidebarSchoolNameDraft}
+                    onChange={(e) => setSidebarSchoolNameDraft(e.target.value)}
+                    placeholder="Barobo National High School"
+                    className="w-full px-2 py-1 text-xs bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-stone-600 mb-0.5">
+                    School Year
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={sidebarSchoolYearDraft}
+                    onChange={(e) => setSidebarSchoolYearDraft(e.target.value)}
+                    placeholder="SY 2026–2027"
+                    className="w-full px-2 py-1 text-xs bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div className="flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditingSidebarSchool(false)}
+                    className="px-2 py-1 text-[11px] font-medium text-stone-600 bg-white border border-stone-300 rounded hover:bg-stone-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-2.5 py-1 text-[11px] font-semibold text-white bg-[#661224] rounded hover:bg-[#7B162C] cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
 
           {/* Logged-In Account Profile Card (Role-Locked for Teachers & Students; Inspect Switcher for Super Admin) */}
@@ -2701,6 +2809,7 @@ export default function App() {
           {/* ==================== STUDENT ROLE: LRN LOGIN & ANTI-CHEAT EXAM PORTAL ==================== */}
           {isStudentMode && (
             <StudentExamPortalView
+              schoolName={schoolName}
               schoolYear={schoolYear}
               students={students}
               schedules={schedules}
@@ -2858,6 +2967,7 @@ export default function App() {
               )}
 
               <OfficialAssessmentTable
+                schoolName={schoolName}
                 subjectHeader={selectedSubjectHeader}
                 term={selectedTerm}
                 schoolYear={activeSubjectMeta.schoolYear || schoolYear}
@@ -3000,6 +3110,7 @@ export default function App() {
           {/* ==================== ITEM ANALYSIS (TEACHER & SUPER ADMIN CONSOLIDATED) ==================== */}
           {!isStudentMode && activeTab === 'item_analysis' && (
             <ItemAnalysisView
+              schoolName={schoolName}
               mode={isSuperAdmin ? 'admin' : 'teacher'}
               term={selectedTerm}
               schoolYear={schoolYear}
@@ -3039,7 +3150,9 @@ export default function App() {
           {/* ==================== SUPER ADMIN: TEACHER ACCOUNTS & BACKUP ==================== */}
           {isSuperAdmin && activeTab === 'super_admin_system' && (
             <SuperAdminSystemView
+              schoolName={schoolName}
               schoolYear={schoolYear}
+              onChangeSchoolIdentity={handleChangeSchoolIdentity}
               onChangeSchoolYear={handleChangeSchoolYear}
               selectedTerm={selectedTerm}
               onChangeTerm={setSelectedTerm}
@@ -3047,6 +3160,7 @@ export default function App() {
               onAddTeacherAccount={handleAddTeacherAccount}
               onDeleteTeacherAccount={handleDeleteTeacherAccount}
               backupData={{
+                schoolName,
                 schoolYear,
                 accounts,
                 students,
@@ -3071,7 +3185,7 @@ export default function App() {
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-stone-500">
                     <span>{activeAccount.name}</span>
                     <span aria-hidden="true">·</span>
-                    <span>Barobo National High School (JHS &amp; SHS)</span>
+                    <span>{schoolName} (JHS &amp; SHS)</span>
                     <span aria-hidden="true">·</span>
                     <span>
                       {selectedTerm} ({schoolYear})
@@ -3081,6 +3195,8 @@ export default function App() {
               </div>
 
               <AdminConsolidatedView
+                schoolName={schoolName}
+                onChangeSchoolIdentity={handleChangeSchoolIdentity}
                 records={assessments}
                 examPackages={examPackages}
                 term={selectedTerm}
@@ -3130,6 +3246,7 @@ export default function App() {
               </div>
 
               <OfficialAssessmentTable
+                schoolName={schoolName}
                 subjectHeader={selectedSubjectHeader}
                 term={selectedTerm}
                 schoolYear={activeSubjectMeta.schoolYear || schoolYear}

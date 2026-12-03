@@ -905,6 +905,10 @@ export async function fetchGoogleDocumentDirectlyInBrowser(
     fileName: string;
   }> = [];
 
+  const resourceKey =
+    parsed.searchParams.get('resourcekey') || parsed.searchParams.get('resourceKey') || '';
+  const rkParam = resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : '';
+
   const sheetsMatch = parsed.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
   if (sheetsMatch) {
     const id = sheetsMatch[1];
@@ -915,12 +919,12 @@ export async function fetchGoogleDocumentDirectlyInBrowser(
     const gidParam = gid ? `&gid=${gid}` : '';
     candidates.push(
       {
-        url: `https://docs.google.com/spreadsheets/d/${id}/export?format=xlsx${gidParam}`,
+        url: `https://docs.google.com/spreadsheets/d/${id}/export?format=xlsx${gidParam}${rkParam}`,
         expectedKind: 'xlsx',
         fileName: 'Google_Sheet.xlsx',
       },
       {
-        url: `https://docs.google.com/spreadsheets/d/${id}/gviz/tq?tqx=out:csv${gidParam}`,
+        url: `https://docs.google.com/spreadsheets/d/${id}/gviz/tq?tqx=out:csv${gidParam}${rkParam}`,
         expectedKind: 'text',
         fileName: 'Google_Sheet.csv',
       }
@@ -932,12 +936,12 @@ export async function fetchGoogleDocumentDirectlyInBrowser(
     const id = docsMatch[1];
     candidates.push(
       {
-        url: `https://docs.google.com/document/d/${id}/export?format=txt`,
+        url: `https://docs.google.com/document/d/${id}/export?format=txt${rkParam}`,
         expectedKind: 'text',
         fileName: 'Google_Doc.txt',
       },
       {
-        url: `https://docs.google.com/document/d/${id}/export?format=docx`,
+        url: `https://docs.google.com/document/d/${id}/export?format=docx${rkParam}`,
         expectedKind: 'docx',
         fileName: 'Google_Doc.docx',
       }
@@ -961,22 +965,22 @@ export async function fetchGoogleDocumentDirectlyInBrowser(
     const id = driveMatch[1];
     candidates.push(
       {
-        url: `https://docs.google.com/spreadsheets/d/${id}/export?format=xlsx`,
+        url: `https://docs.google.com/spreadsheets/d/${id}/export?format=xlsx${rkParam}`,
         expectedKind: 'xlsx',
         fileName: 'Google_Drive_Sheet.xlsx',
       },
       {
-        url: `https://docs.google.com/spreadsheets/d/${id}/gviz/tq?tqx=out:csv`,
+        url: `https://docs.google.com/spreadsheets/d/${id}/gviz/tq?tqx=out:csv${rkParam}`,
         expectedKind: 'text',
         fileName: 'Google_Drive_Sheet.csv',
       },
       {
-        url: `https://docs.google.com/document/d/${id}/export?format=txt`,
+        url: `https://docs.google.com/document/d/${id}/export?format=txt${rkParam}`,
         expectedKind: 'text',
         fileName: 'Google_Drive_Doc.txt',
       },
       {
-        url: `https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t`,
+        url: `https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t${rkParam}`,
         expectedKind: 'text',
         fileName: 'Google_Drive_File',
       }
@@ -1038,6 +1042,6 @@ export async function fetchGoogleDocumentDirectlyInBrowser(
   }
 
   throw new Error(
-    'Could not read that Google link directly. Make sure sharing is set to "Anyone with the link (Viewer)" — or download it as .xlsx / .docx / .pdf and upload via Local File.'
+    'Could not read that Google link directly. Make sure sharing is set to "Anyone with the link" (Viewer or Editor) and external sharing is allowed — or download it as .xlsx / .docx / .pdf and upload via Local File.'
   );
 }

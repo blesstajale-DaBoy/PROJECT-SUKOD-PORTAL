@@ -7,6 +7,7 @@ import {
   GraduationCap,
   KeyRound,
   LogIn,
+  Pencil,
   Plus,
   RotateCcw,
   ShieldCheck,
@@ -53,7 +54,9 @@ export interface TeacherInitialAssignment {
 }
 
 interface GrenadeLoginScreenProps {
+  schoolName?: string;
   schoolYear: string;
+  onUpdateSchoolIdentity?: (schoolName: string, schoolYear: string) => void;
   accounts: UserAccount[];
   students: StudentRecord[];
   availableSubjects: string[];
@@ -207,7 +210,9 @@ function buildTeacherSubjectHeader(
 }
 
 export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
+  schoolName = 'Barobo National High School',
   schoolYear,
+  onUpdateSchoolIdentity,
   accounts,
   students,
   availableSubjects,
@@ -225,6 +230,26 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   const [isTensionDragging, setIsTensionDragging] = useState(false);
   const [isAutoPulling, setIsAutoPulling] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [editingSchoolBanner, setEditingSchoolBanner] = useState(false);
+  const [schoolNameDraft, setSchoolNameDraft] = useState(schoolName);
+  const [schoolYearDraft, setSchoolYearDraft] = useState(schoolYear);
+
+  useEffect(() => {
+    setSchoolNameDraft(schoolName);
+  }, [schoolName]);
+
+  useEffect(() => {
+    setSchoolYearDraft(schoolYear);
+  }, [schoolYear]);
+
+  const handleSaveSchoolBanner = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = schoolNameDraft.trim();
+    const cleanYear = schoolYearDraft.trim();
+    if (!cleanName || !cleanYear) return;
+    onUpdateSchoolIdentity?.(cleanName, cleanYear);
+    setEditingSchoolBanner(false);
+  };
 
   // Role Selector: Super Admin | Teacher | Students
   const [loginMode, setLoginMode] = useState<'super_admin' | 'teacher' | 'student'>(
@@ -940,15 +965,32 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
         <div className="flex items-center gap-3 min-w-0">
           <img
             src="/assets/aistudio/BNHS_LOGO_29bb7e4c.jpg"
-            alt="Barobo National High School Seal"
+            alt={`${schoolName} Seal`}
             className="w-10 h-10 rounded-full object-cover border border-[#C99422]/60 bg-white shrink-0"
           />
           <div className="min-w-0">
             <div className="text-sm font-extrabold tracking-tight text-white leading-tight">
               SUKOD Portal
             </div>
-            <div className="text-[11px] text-[#E6D3A3]/80 truncate">
-              Barobo National High School · {schoolYear}
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-[11px] text-[#E6D3A3]/85 truncate">
+                {schoolName} · {schoolYear}
+              </span>
+              {onUpdateSchoolIdentity && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSchoolNameDraft(schoolName);
+                    setSchoolYearDraft(schoolYear);
+                    setEditingSchoolBanner((prev) => !prev);
+                  }}
+                  title="Edit School Name & School Year"
+                  aria-label="Edit School Name and School Year"
+                  className="p-0.5 text-[#E6D3A3]/80 hover:text-white rounded hover:bg-white/10 transition-colors shrink-0 cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -965,10 +1007,61 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
         </div>
       </header>
 
+      {editingSchoolBanner && onUpdateSchoolIdentity && (
+        <div className="relative z-30 px-4 sm:px-8 pb-2">
+          <form
+            onSubmit={handleSaveSchoolBanner}
+            className="max-w-xl mx-auto p-3 rounded-lg bg-[#260910]/95 border border-[#C99422]/50 shadow-xl flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5"
+          >
+            <div className="flex-1 min-w-0">
+              <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#FBF1D6] mb-1">
+                School Name
+              </label>
+              <input
+                type="text"
+                required
+                value={schoolNameDraft}
+                onChange={(e) => setSchoolNameDraft(e.target.value)}
+                placeholder="Barobo National High School"
+                className="w-full px-2.5 py-1.5 text-xs bg-white text-stone-900 border border-stone-300 rounded focus:outline-none focus:border-[#C99422]"
+              />
+            </div>
+            <div className="sm:w-36">
+              <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#FBF1D6] mb-1">
+                School Year
+              </label>
+              <input
+                type="text"
+                required
+                value={schoolYearDraft}
+                onChange={(e) => setSchoolYearDraft(e.target.value)}
+                placeholder="SY 2026–2027"
+                className="w-full px-2.5 py-1.5 text-xs bg-white text-stone-900 border border-stone-300 rounded focus:outline-none focus:border-[#C99422]"
+              />
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setEditingSchoolBanner(false)}
+                className="px-2.5 py-1.5 text-xs font-medium text-stone-200 bg-white/10 hover:bg-white/20 rounded cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-3 py-1.5 text-xs font-bold text-[#240B12] bg-[#FBF1D6] hover:bg-white rounded cursor-pointer"
+              >
+                Save
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Centered Content Title Banner */}
       <div className="relative z-20 px-4 sm:px-8 pt-1 pb-2 text-center">
         <p className="max-w-3xl mx-auto text-xs sm:text-sm md:text-base font-semibold tracking-tight text-[#FBF1D6] leading-snug">
-          Development and Implementation of an Online Assessment and Academic Performance Monitoring Tool for The Three-Term Examinations at Barobo National High School
+          Development and Implementation of an Online Assessment and Academic Performance Monitoring Tool for The Three-Term Examinations at {schoolName}
         </p>
       </div>
 
@@ -1519,16 +1612,33 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                 <div className="flex items-center gap-3.5 min-w-0">
                   <img
                     src="/assets/aistudio/BNHS_LOGO_29bb7e4c.jpg"
-                    alt="Barobo National High School Seal"
+                    alt={`${schoolName} Seal`}
                     className="w-12 h-12 rounded-full object-cover border-2 border-[#FEFAEE]/45 bg-white shrink-0"
                   />
                   <div className="min-w-0">
                     <h1 className="text-base sm:text-lg font-extrabold tracking-tight leading-tight">
                       SUKOD Portal Sign In
                     </h1>
-                    <p className="text-[11px] sm:text-xs text-[#FBF1D6] truncate">
-                      Barobo National High School · {schoolYear}
-                    </p>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <p className="text-[11px] sm:text-xs text-[#FBF1D6] truncate">
+                        {schoolName} · {schoolYear}
+                      </p>
+                      {onUpdateSchoolIdentity && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSchoolNameDraft(schoolName);
+                            setSchoolYearDraft(schoolYear);
+                            setEditingSchoolBanner((prev) => !prev);
+                          }}
+                          title="Edit School Name & School Year"
+                          aria-label="Edit School Name and School Year"
+                          className="p-0.5 text-[#FBF1D6]/85 hover:text-white rounded hover:bg-white/15 transition-colors shrink-0 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -2595,7 +2705,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
       {/* Subtle Footer */}
       <footer className="relative z-20 px-4 py-3 text-center text-[11px] text-stone-400/80">
-        Barobo National High School · SUKOD (Student Understanding, Knowledge, Outcomes, and Data) Assessment and Academic Performance Monitoring Tool Developed by: Bless T. Tajale
+        {schoolName} · SUKOD (Student Understanding, Knowledge, Outcomes, and Data) Assessment and Academic Performance Monitoring Tool Developed by: Bless T. Tajale
       </footer>
 
       {/* Change Password Modal accessible directly from Login Form */}

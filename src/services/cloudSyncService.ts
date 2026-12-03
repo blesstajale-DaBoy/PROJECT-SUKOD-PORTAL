@@ -38,6 +38,7 @@ export type CloudSyncStatus =
   | 'error';
 
 export interface WorkspaceSnapshotData {
+  schoolName?: string;
   schoolYear?: string;
   accounts?: UserAccount[];
   students?: StudentRecord[];
@@ -49,6 +50,7 @@ export interface WorkspaceSnapshotData {
 }
 
 export interface FullWorkspacePayload {
+  schoolName?: string;
   schoolYear: string;
   accounts: UserAccount[];
   students: StudentRecord[];

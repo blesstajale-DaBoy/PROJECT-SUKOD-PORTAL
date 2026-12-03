@@ -186,7 +186,11 @@ const ALLOWED_GOOGLE_HOSTS = new Set([
   'docs.google.com',
   'drive.google.com',
   'drive.usercontent.google.com',
+  'sheets.google.com',
 ]);
+
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 function isAllowedGoogleRedirectHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
@@ -201,10 +205,73 @@ function normalizeGoogleInputUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^(?:docs|drive)\.google\.com\//i.test(trimmed)) {
+  if (/^(?:docs|drive|sheets)\.google\.com\//i.test(trimmed)) {
     return `https://${trimmed}`;
   }
   return trimmed;
+}
+
+function decodeHtmlEntitiesBasic(str: string): string {
+  return str
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    });
+}
+
+function extractReadableTextFromGoogleHtml(html: string): string {
+  const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  const body = bodyMatch ? bodyMatch[1] : html;
+  const cleaned = body
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
+    .replace(/<\/(td|th)>/gi, '\t')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|tr|li|h1|h2|h3|h4|h5|h6|section|article)>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+
+  const decoded = decodeHtmlEntitiesBasic(cleaned);
+  return decoded
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \f\v]+/g, ' ').replace(/\t+/g, '\t').trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+}
+
+function looksLikeGoogleSignInOrErrorHtml(html: string, finalUrl: string): boolean {
+  const lowerUrl = finalUrl.toLowerCase();
+  if (
+    lowerUrl.includes('accounts.google.com') ||
+    lowerUrl.includes('/servicelogin') ||
+    lowerUrl.includes('/v3/signin')
+  ) {
+    return true;
+  }
+  const lower = html.slice(0, 12000).toLowerCase();
+  if (
+    lower.includes('accounts.google.com/servicelogin') ||
+    lower.includes('name="identifier"') ||
+    lower.includes('request access') ||
+    lower.includes('you need access') ||
+    lower.includes('sign in to continue to google') ||
+    lower.includes('sorry, the file you have requested does not exist') ||
+    lower.includes('google drive - access denied')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function resolveGoogleDownloadUrl(
@@ -232,14 +299,43 @@ function resolveGoogleDownloadUrl(
   if (
     host !== 'docs.google.com' &&
     host !== 'drive.google.com' &&
-    host !== 'drive.usercontent.google.com'
+    host !== 'drive.usercontent.google.com' &&
+    host !== 'sheets.google.com'
   ) {
     throw new Error(
       'Only links from docs.google.com or drive.google.com are allowed.'
     );
   }
 
-  // Extract Google file ID safely (handles /d/ID, /u/0/d/ID, /file/d/ID, ?id=ID)
+  // Handle "Publish to the web" Google Sheets / Docs links (/d/e/2PACX-...)
+  const pubMatch = parsed.pathname.match(/\/(spreadsheets|document)\/d\/e\/([a-zA-Z0-9_-]+)/);
+  if (pubMatch) {
+    const docType = pubMatch[1];
+    const pubId = pubMatch[2];
+    const gid = parsed.searchParams.get('gid') || parsed.hash.match(/gid=(\d+)/)?.[1];
+    const gidSuffix = gid ? `&gid=${gid}` : '';
+    if (docType === 'spreadsheets') {
+      return {
+        downloadUrl: `https://docs.google.com/spreadsheets/d/e/${pubId}/pub?output=xlsx${gidSuffix}`,
+        fallbackUrls: [
+          `https://docs.google.com/spreadsheets/d/e/${pubId}/pub?output=csv${gidSuffix}`,
+          `https://docs.google.com/spreadsheets/d/e/${pubId}/pubhtml${gid ? `?gid=${gid}&single=true` : ''}`,
+        ],
+        fileId: pubId,
+        inferredName: `Google_Sheet_${pubId.slice(0, 8)}.xlsx`,
+        kind: 'sheets',
+      };
+    }
+    return {
+      downloadUrl: `https://docs.google.com/document/d/e/${pubId}/pub`,
+      fallbackUrls: [],
+      fileId: pubId,
+      inferredName: `Google_Doc_${pubId.slice(0, 8)}.txt`,
+      kind: 'docs',
+    };
+  }
+
+  // Extract Google file ID safely (handles /d/ID, /u/0/d/ID, /file/d/ID, /open?id=ID, ?id=ID)
   const pathMatch = parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]{10,120})/);
   const queryId = parsed.searchParams.get('id');
   const fileId =
@@ -252,26 +348,38 @@ function resolveGoogleDownloadUrl(
     );
   }
 
-  if (host === 'docs.google.com' && parsed.pathname.includes('/spreadsheets/')) {
-    const fmt = preferFormat === 'text' ? 'xlsx' : 'xlsx';
+  // Preserve Google Workspace resourcekey when present (required for older/Workspace shared files!)
+  const resourceKey = parsed.searchParams.get('resourcekey') || parsed.searchParams.get('resourceKey') || '';
+  const rkParam = resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : '';
+  const rkQuery = resourceKey ? `?resourcekey=${encodeURIComponent(resourceKey)}` : '';
+
+  if (
+    (host === 'docs.google.com' || host === 'sheets.google.com') &&
+    parsed.pathname.includes('/spreadsheets/')
+  ) {
     const gid = parsed.searchParams.get('gid') || parsed.hash.match(/gid=(\d+)/)?.[1];
     const gidSuffix = gid ? `&gid=${gid}` : '';
     return {
-      downloadUrl: `https://docs.google.com/spreadsheets/d/${fileId}/export?format=${fmt}${gidSuffix}`,
+      downloadUrl: `https://docs.google.com/spreadsheets/d/${fileId}/export?format=xlsx${gidSuffix}${rkParam}`,
       fallbackUrls: [
-        `https://docs.google.com/spreadsheets/d/${fileId}/export?format=csv${gidSuffix}`,
+        `https://docs.google.com/spreadsheets/d/${fileId}/export?format=csv${gidSuffix}${rkParam}`,
+        `https://docs.google.com/spreadsheets/d/${fileId}/gviz/tq?tqx=out:csv${gidSuffix}${rkParam}`,
+        `https://docs.google.com/spreadsheets/d/${fileId}/htmlview${rkQuery}`,
       ],
       fileId,
-      inferredName: `Google_Sheet_${fileId.slice(0, 8)}.${fmt}`,
+      inferredName: `Google_Sheet_${fileId.slice(0, 8)}.xlsx`,
       kind: 'sheets',
     };
   }
 
   if (host === 'docs.google.com' && parsed.pathname.includes('/document/')) {
     return {
-      downloadUrl: `https://docs.google.com/document/d/${fileId}/export?format=txt`,
+      downloadUrl: `https://docs.google.com/document/d/${fileId}/export?format=txt${rkParam}`,
       fallbackUrls: [
-        `https://docs.google.com/document/d/${fileId}/export?format=docx`,
+        `https://docs.google.com/document/d/${fileId}/export?format=docx${rkParam}`,
+        `https://docs.google.com/document/d/${fileId}/export?format=html${rkParam}`,
+        `https://docs.google.com/document/d/${fileId}/mobilebasic${rkQuery}`,
+        `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t${rkParam}`,
       ],
       fileId,
       inferredName: `Google_Doc_${fileId.slice(0, 8)}.txt`,
@@ -281,9 +389,9 @@ function resolveGoogleDownloadUrl(
 
   if (host === 'docs.google.com' && parsed.pathname.includes('/presentation/')) {
     return {
-      downloadUrl: `https://docs.google.com/presentation/d/${fileId}/export/txt`,
+      downloadUrl: `https://docs.google.com/presentation/d/${fileId}/export/txt${rkQuery}`,
       fallbackUrls: [
-        `https://docs.google.com/presentation/d/${fileId}/export/pdf`,
+        `https://docs.google.com/presentation/d/${fileId}/export/pdf${rkQuery}`,
       ],
       fileId,
       inferredName: `Google_Slides_${fileId.slice(0, 8)}.txt`,
@@ -291,50 +399,121 @@ function resolveGoogleDownloadUrl(
     };
   }
 
-  // Standard Google Drive file link:
-  // Use drive.usercontent.google.com with confirm=t to bypass virus-scan HTML interstitial,
-  // and provide native Google Docs / Sheets export fallbacks if the Drive file is a Docs/Sheets item!
+  // Standard Google Drive file link (supports PDF, DOCX, XLSX, images, and native Google Docs/Sheets):
+  const excelFirst = preferFormat === 'excel';
   return {
-    downloadUrl: `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`,
-    fallbackUrls: [
-      `https://drive.google.com/uc?export=download&confirm=t&id=${fileId}`,
-      `https://docs.google.com/document/d/${fileId}/export?format=txt`,
-      `https://docs.google.com/spreadsheets/d/${fileId}/export?format=xlsx`,
-    ],
+    downloadUrl: excelFirst
+      ? `https://docs.google.com/spreadsheets/d/${fileId}/export?format=xlsx${rkParam}`
+      : `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t${rkParam}`,
+    fallbackUrls: excelFirst
+      ? [
+          `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t${rkParam}`,
+          `https://drive.google.com/uc?export=download&confirm=t&id=${fileId}${rkParam}`,
+          `https://docs.google.com/spreadsheets/d/${fileId}/gviz/tq?tqx=out:csv${rkParam}`,
+        ]
+      : [
+          `https://drive.google.com/uc?export=download&confirm=t&id=${fileId}${rkParam}`,
+          `https://docs.google.com/document/d/${fileId}/export?format=txt${rkParam}`,
+          `https://docs.google.com/document/d/${fileId}/export?format=docx${rkParam}`,
+          `https://docs.google.com/document/d/${fileId}/mobilebasic${rkQuery}`,
+          `https://docs.google.com/spreadsheets/d/${fileId}/export?format=xlsx${rkParam}`,
+          `https://docs.google.com/spreadsheets/d/${fileId}/gviz/tq?tqx=out:csv${rkParam}`,
+          `https://docs.google.com/presentation/d/${fileId}/export/txt${rkQuery}`,
+        ],
     fileId,
     inferredName: `Google_Drive_${fileId.slice(0, 8)}`,
     kind: 'drive',
   };
 }
 
+function parseGoogleDriveConfirmUrl(htmlBody: string, baseUrl: string): string | null {
+  // Pattern 1: Form pointing to drive.usercontent.google.com/download or /download
+  const formMatch = htmlBody.match(/<form[^>]+action="([^"]*download[^"]*)"[^>]*>([\s\S]*?)<\/form>/i);
+  if (formMatch?.[1]) {
+    try {
+      const actionUrl = new URL(formMatch[1].replace(/&amp;/g, '&'), baseUrl);
+      const inputTags = formMatch[2].match(/<input\b[^>]*>/gi) || [];
+      for (const tag of inputTags) {
+        const nameMatch = tag.match(/\bname="([^"]+)"/i);
+        const valueMatch = tag.match(/\bvalue="([^"]*)"/i);
+        if (nameMatch?.[1]) {
+          actionUrl.searchParams.set(nameMatch[1], decodeHtmlEntitiesBasic(valueMatch?.[1] || ''));
+        }
+      }
+      return actionUrl.toString();
+    } catch {
+      // Continue to Pattern 2
+    }
+  }
+
+  // Pattern 2: Direct confirm download anchor link (uc-download-link or confirm=...)
+  const linkMatch =
+    htmlBody.match(/id="uc-download-link"[^>]+href="([^"]+)"/i) ||
+    htmlBody.match(/href="([^"]*(?:export=download|\/download\?)[^"]*confirm=[^"]+)"/i);
+  if (linkMatch?.[1]) {
+    try {
+      return new URL(linkMatch[1].replace(/&amp;/g, '&'), baseUrl).toString();
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 async function fetchSingleGoogleUrl(
   startUrl: string,
-  inferredName: string
+  inferredName: string,
+  depth = 0
 ): Promise<{ buffer: Buffer; mimeType: string; fileName: string }> {
+  if (depth > 2) {
+    throw new Error('Too many Google Drive confirmation redirects.');
+  }
   let currentUrl = startUrl;
   let response: globalThis.Response | null = null;
+  const cookieJar = new Map<string, string>();
 
-  for (let hop = 0; hop < 8; hop++) {
+  for (let hop = 0; hop < 10; hop++) {
     const checkUrl = new URL(currentUrl);
     if (checkUrl.protocol !== 'https:' || !isAllowedGoogleRedirectHost(checkUrl.hostname)) {
       throw new Error('Blocked redirect to a non-Google host.');
     }
 
+    const cookieHeader = Array.from(cookieJar.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 18000);
+    const timer = setTimeout(() => controller.abort(), 20000);
     try {
       response = await fetch(currentUrl, {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
         headers: {
-          'User-Agent':
-            'Mozilla/5.0 (compatible; SUKOD-Portal/1.0; +https://barobonhs.edu.ph)',
-          Accept: '*/*',
+          'User-Agent': BROWSER_USER_AGENT,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
         },
       });
     } finally {
       clearTimeout(timer);
+    }
+
+    // Collect Set-Cookie values across redirect hops (required for Google Drive confirm flows)
+    const setCookies =
+      typeof response.headers.getSetCookie === 'function'
+        ? response.headers.getSetCookie()
+        : response.headers.get('set-cookie')
+        ? [response.headers.get('set-cookie')!]
+        : [];
+    for (const rawCookie of setCookies) {
+      const pair = rawCookie.split(';')[0]?.trim();
+      const eqIdx = pair?.indexOf('=') ?? -1;
+      if (pair && eqIdx > 0) {
+        cookieJar.set(pair.slice(0, eqIdx).trim(), pair.slice(eqIdx + 1).trim());
+      }
     }
 
     if (response.status >= 300 && response.status < 400) {
@@ -342,7 +521,11 @@ async function fetchSingleGoogleUrl(
       if (!location) {
         throw new Error('Invalid redirect from Google Drive.');
       }
-      currentUrl = new URL(location, currentUrl).toString();
+      const nextUrl = new URL(location, currentUrl).toString();
+      if (nextUrl.toLowerCase().includes('accounts.google.com')) {
+        throw new Error('HTML_ACCESS_PAGE');
+      }
+      currentUrl = nextUrl;
       continue;
     }
 
@@ -350,25 +533,40 @@ async function fetchSingleGoogleUrl(
   }
 
   if (!response || !response.ok) {
-    throw new Error(
-      `HTTP ${response?.status ?? 'network error'}`
-    );
+    throw new Error(`HTTP ${response?.status ?? 'network error'}`);
   }
 
   const contentType = response.headers.get('content-type') || 'application/octet-stream';
-  if (contentType.includes('text/html')) {
+  if (contentType.toLowerCase().includes('text/html')) {
     const htmlBody = await response.text();
-    // Check for Google Drive virus-scan download confirm form
-    const actionMatch = htmlBody.match(/action="(https:\/\/drive\.usercontent\.google\.com\/download[^"]*)"/i);
-    if (actionMatch?.[1]) {
-      const confirmUrl = new URL(actionMatch[1].replace(/&amp;/g, '&'));
-      const hiddenRegex = /<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"/gi;
-      let hm: RegExpExecArray | null;
-      while ((hm = hiddenRegex.exec(htmlBody)) !== null) {
-        confirmUrl.searchParams.set(hm[1], hm[2]);
-      }
-      return fetchSingleGoogleUrl(confirmUrl.toString(), inferredName);
+    // 1. Check for Google Drive virus-scan / large-file confirmation page
+    const confirmUrl = parseGoogleDriveConfirmUrl(htmlBody, currentUrl);
+    if (confirmUrl) {
+      return fetchSingleGoogleUrl(confirmUrl, inferredName, depth + 1);
     }
+
+    // 2. Reject actual Google sign-in / access-denied / not-found pages
+    if (looksLikeGoogleSignInOrErrorHtml(htmlBody, currentUrl)) {
+      throw new Error('HTML_ACCESS_PAGE');
+    }
+
+    // 3. For Google Docs mobilebasic / export?format=html / pub / Sheets htmlview, extract clean text!
+    const isReadableGoogleHtml =
+      currentUrl.includes('/mobilebasic') ||
+      currentUrl.includes('format=html') ||
+      currentUrl.includes('/htmlview') ||
+      currentUrl.includes('/pub');
+    if (isReadableGoogleHtml) {
+      const readableText = extractReadableTextFromGoogleHtml(htmlBody);
+      if (readableText.length >= 25) {
+        return {
+          buffer: Buffer.from(readableText, 'utf-8'),
+          mimeType: 'text/plain',
+          fileName: inferredName.replace(/\.(xlsx|html)$/i, '.txt'),
+        };
+      }
+    }
+
     throw new Error('HTML_ACCESS_PAGE');
   }
 
@@ -416,11 +614,11 @@ async function fetchValidatedGoogleFile(
   const msg = lastError instanceof Error ? lastError.message : '';
   if (msg === 'HTML_ACCESS_PAGE') {
     throw new Error(
-      'Google returned a sign-in or access-denied page instead of the file. Please set the Google Drive / Docs / Sheets sharing permission to "Anyone with the link can view".'
+      'Google returned a sign-in or restricted-access page. If your Google account is managed by a school/DepEd domain, confirm that external sharing is allowed and "Anyone with the link" (Viewer or Editor) is enabled — or download the file and upload via Local File.'
     );
   }
   throw new Error(
-    `Could not download file from Google link (${msg || 'access denied'}). Make sure link sharing is set to "Anyone with the link can view".`
+    `Could not download file from Google link (${msg || 'access denied'}). Make sure link sharing is set to "Anyone with the link" (Viewer or Editor).`
   );
 }
 
@@ -671,6 +869,7 @@ async function createServer() {
     updatedByClientId: string;
     fingerprint: string;
     payload: {
+      schoolName?: string;
       schoolYear: string;
       accounts: unknown[];
       students: unknown[];
@@ -749,7 +948,12 @@ async function createServer() {
     ) {
       return null;
     }
+    const cleanSchoolName =
+      typeof obj.schoolName === 'string' && obj.schoolName.trim().length >= 2
+        ? obj.schoolName.trim().slice(0, 140)
+        : 'Barobo National High School';
     return {
+      schoolName: cleanSchoolName,
       schoolYear: obj.schoolYear.trim(),
       accounts: obj.accounts,
       students: obj.students,
@@ -1044,15 +1248,20 @@ async function createServer() {
     });
   });
 
-  // 1. Fetch a Google Sheets / Drive Excel file for Assessment Data import
+  // 1. Fetch any public Google Docs / Sheets / Slides / Drive file via server (bypasses browser CORS)
   app.post('/api/fetch-google-file', async (req: Request, res: Response) => {
     try {
-      const { googleUrl } = req.body as { googleUrl?: string };
+      const { googleUrl, preferFormat } = req.body as {
+        googleUrl?: string;
+        preferFormat?: 'excel' | 'text' | 'raw';
+      };
       if (!googleUrl || typeof googleUrl !== 'string') {
-        res.status(400).json({ error: 'Please provide a Google Drive or Google Sheets URL.' });
+        res.status(400).json({ error: 'Please provide a Google Drive, Docs, or Sheets URL.' });
         return;
       }
-      const fetched = await fetchValidatedGoogleFile(googleUrl, 'excel');
+      const mode: 'excel' | 'text' | 'raw' =
+        preferFormat === 'text' || preferFormat === 'raw' ? preferFormat : 'excel';
+      const fetched = await fetchValidatedGoogleFile(googleUrl, mode);
       res.json({
         fileBase64: fetched.buffer.toString('base64'),
         mimeType: fetched.mimeType,

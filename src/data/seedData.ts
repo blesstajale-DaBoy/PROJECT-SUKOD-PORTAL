@@ -9,6 +9,7 @@ import {
   UserAccount,
 } from '../types/assessment';
 
+export const DEFAULT_SCHOOL_NAME = 'Barobo National High School';
 export const SCHOOL_YEAR = 'SY 2026–2027';
 
 export const SEED_ACCOUNTS: UserAccount[] = [

@@ -33,6 +33,7 @@ import { exportSubjectToExcel } from '../utils/excelService';
 import { ConsolidatedAssessmentChart } from './AssessmentAnalyticsCharts';
 
 interface OfficialAssessmentTableProps {
+  schoolName?: string;
   subjectHeader: string;
   term: string;
   schoolYear: string;
@@ -51,6 +52,7 @@ interface OfficialAssessmentTableProps {
 }
 
 export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = ({
+  schoolName = 'Barobo National High School',
   subjectHeader,
   term,
   schoolYear,
@@ -108,7 +110,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
         {/* Centered Official Subject Header */}
         <div className="bg-[#661224] text-white px-4 sm:px-6 py-4 sm:py-5 text-center border-b-2 border-[#C99422]">
           <p className="text-[11px] sm:text-xs font-medium tracking-wider text-[#FBF1D6] opacity-90">
-            Barobo National High School · SUKOD Consolidated Assessment Results
+            {schoolName} · SUKOD Consolidated Assessment Results
           </p>
           <h2 className="mt-1 text-lg sm:text-2xl font-bold tracking-tight text-white">
             {formattedSubjectTitle}

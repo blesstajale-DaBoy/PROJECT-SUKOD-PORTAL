@@ -121,7 +121,7 @@ export const UploadExcelModal: React.FC<UploadExcelModalProps> = ({
         const res = await fetch('/api/fetch-google-file', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ googleUrl: googleUrl.trim() }),
+          body: JSON.stringify({ googleUrl: googleUrl.trim(), preferFormat: 'excel' }),
         });
         const parsed = await safeParseJsonResponse<{
           fileBase64?: string;
@@ -131,13 +131,15 @@ export const UploadExcelModal: React.FC<UploadExcelModalProps> = ({
         if (parsed.ok && parsed.data?.fileBase64) {
           buffer = base64ToArrayBuffer(parsed.data.fileBase64);
           resolvedName = parsed.data.fileName || resolvedName;
-        } else if (parsed.status === 400 && parsed.data?.error) {
-          throw new Error(parsed.data.error);
+        } else if (parsed.status === 400 && (parsed.data?.error || parsed.errorText)) {
+          throw new Error(parsed.data?.error || parsed.errorText);
         }
       } catch (serverErr) {
         if (
           serverErr instanceof Error &&
-          /Anyone with the link|Only Google|valid Google/i.test(serverErr.message)
+          /Google|Anyone with the link|Only links|file ID|limit|sign-in|restricted/i.test(
+            serverErr.message
+          )
         ) {
           throw serverErr;
         }
