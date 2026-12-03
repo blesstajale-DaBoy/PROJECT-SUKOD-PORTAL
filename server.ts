@@ -10,9 +10,10 @@ import nodemailer from 'nodemailer';
 import * as XLSX from 'xlsx';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
+  extractDocxTextFromBuffer,
   parseQuestionnaireTextLocally,
   parseTOSTextLocally,
-} from './src/utils/documentParsers';
+} from './src/utils/documentParsers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -582,8 +583,23 @@ async function prepareDocumentForGemini(payload: {
     }
   }
 
-  // DOCX extraction via mammoth
+  // DOCX extraction preserving Word auto-numbered lists (1., 2., 3. / A., B., C., D.) with mammoth fallback
   if (looksLikeDocx) {
+    try {
+      const ab = buffer.buffer.slice(
+        buffer.byteOffset,
+        buffer.byteOffset + buffer.byteLength
+      ) as ArrayBuffer;
+      const numberedText = await extractDocxTextFromBuffer(ab);
+      if (numberedText && numberedText.length > 20) {
+        return {
+          extractedText: numberedText,
+          resolvedFileName,
+        };
+      }
+    } catch {
+      // Fall back to mammoth below
+    }
     const { value } = await mammoth.extractRawText({ buffer });
     return {
       extractedText: value.trim(),

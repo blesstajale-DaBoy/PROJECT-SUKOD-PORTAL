@@ -24,6 +24,10 @@ import {
   ParsedExcelResult,
 } from '../utils/excelService';
 import { computeSectionMetrics, formatPct } from '../utils/calculations';
+import {
+  fetchGoogleDocumentDirectlyInBrowser,
+  safeParseJsonResponse,
+} from '../utils/documentParsers';
 import { SCHOOL_YEAR } from '../data/seedData';
 
 interface UploadExcelModalProps {
@@ -110,17 +114,45 @@ export const UploadExcelModal: React.FC<UploadExcelModalProps> = ({
     setErrorMsg(null);
     setIsParsing(true);
     try {
-      const res = await fetch('/api/fetch-google-file', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ googleUrl: googleUrl.trim() }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not fetch file from Google link.');
+      let buffer: ArrayBuffer | null = null;
+      let resolvedName = 'Google_Sheet_Assessment.xlsx';
+
+      try {
+        const res = await fetch('/api/fetch-google-file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ googleUrl: googleUrl.trim() }),
+        });
+        const parsed = await safeParseJsonResponse<{
+          fileBase64?: string;
+          fileName?: string;
+          error?: string;
+        }>(res);
+        if (parsed.ok && parsed.data?.fileBase64) {
+          buffer = base64ToArrayBuffer(parsed.data.fileBase64);
+          resolvedName = parsed.data.fileName || resolvedName;
+        } else if (parsed.status === 400 && parsed.data?.error) {
+          throw new Error(parsed.data.error);
+        }
+      } catch (serverErr) {
+        if (
+          serverErr instanceof Error &&
+          /Anyone with the link|Only Google|valid Google/i.test(serverErr.message)
+        ) {
+          throw serverErr;
+        }
       }
-      const buffer = base64ToArrayBuffer(data.fileBase64);
-      const resolvedName = data.fileName || 'Google_Sheet_Assessment.xlsx';
+
+      if (!buffer) {
+        const direct = await fetchGoogleDocumentDirectlyInBrowser(googleUrl.trim());
+        if (direct.buffer) {
+          buffer = direct.buffer;
+          resolvedName = direct.fileName || resolvedName;
+        } else {
+          throw new Error('Could not download spreadsheet data from that Google link.');
+        }
+      }
+
       setFileName(resolvedName);
       const result = parseAssessmentBuffer(buffer, resolvedName, parseOptions);
       if (result.records.length === 0) {
