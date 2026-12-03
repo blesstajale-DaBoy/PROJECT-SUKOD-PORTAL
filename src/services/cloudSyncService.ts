@@ -974,6 +974,15 @@ export async function syncScheduleToCloud(
   await upsertRecord(CLOUD_COLLECTIONS.schedules, docId, createData, updateData);
 }
 
+export async function deleteScheduleFromCloud(scheduleId: string): Promise<void> {
+  const docId = sanitizeFirestoreId(scheduleId, 'sch');
+  try {
+    await deleteDoc(doc(db, CLOUD_COLLECTIONS.schedules, docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `${CLOUD_COLLECTIONS.schedules}/${docId}`);
+  }
+}
+
 export async function syncActivityLogToCloud(
   log: ExamActivityLog,
   user: User

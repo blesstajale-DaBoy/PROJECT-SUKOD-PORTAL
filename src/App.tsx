@@ -80,6 +80,7 @@ import { auth } from './firebase';
 import {
   deleteAccountFromCloud,
   deleteAssessmentFromCloud,
+  deleteScheduleFromCloud,
   deleteStudentFromCloud,
   ensureUserProfile,
   FullWorkspacePayload,
@@ -811,6 +812,17 @@ export default function App() {
     return teacherAllTermRecords.filter((r) => r.term === selectedTerm);
   }, [termRecords, teacherAllTermRecords, selectedTerm, isTeacher]);
 
+  const teacherSchedules = useMemo(() => {
+    if (!isTeacher) return schedules;
+    const allowedSecIds = new Set(teacherAllTermRecords.map((r) => r.id));
+    const allowedSubjects = new Set(activeAccount.assignedSubjects);
+    return schedules.filter(
+      (sc) =>
+        allowedSecIds.has(sc.sectionAssessmentId) ||
+        allowedSubjects.has(sc.subjectHeader)
+    );
+  }, [isTeacher, schedules, teacherAllTermRecords, activeAccount.assignedSubjects]);
+
   const visibleSubjectHeaders = useMemo(() => {
     const source = isSuperAdmin ? assessments : teacherAllTermRecords;
     const set = new Set<string>();
@@ -1531,12 +1543,20 @@ export default function App() {
       id: sanitizeFirestoreId(schedule.id, 'sch'),
     };
     setSchedules((prev) => {
-      const idx = prev.findIndex(
-        (s) => s.sectionAssessmentId === normalized.sectionAssessmentId
-      );
-      if (idx >= 0) {
+      const byIdIdx = prev.findIndex((s) => s.id === normalized.id);
+      if (byIdIdx >= 0) {
         const copy = [...prev];
-        copy[idx] = normalized;
+        copy[byIdIdx] = normalized;
+        return copy;
+      }
+      const byTargetIdx = prev.findIndex(
+        (s) =>
+          s.sectionAssessmentId === normalized.sectionAssessmentId &&
+          s.term === normalized.term
+      );
+      if (byTargetIdx >= 0) {
+        const copy = [...prev];
+        copy[byTargetIdx] = normalized;
         return copy;
       }
       return [normalized, ...prev];
@@ -1545,6 +1565,115 @@ export default function App() {
     setNotice(
       `Saved Exam Schedule for ${normalized.subjectHeader} — ${normalized.section} (${normalized.term}).`
     );
+  };
+
+  const handleDeleteSchedule = (scheduleId: string) => {
+    const target = schedules.find((s) => s.id === scheduleId);
+    setSchedules((prev) => prev.filter((s) => s.id !== scheduleId));
+    runCloudSync(() => deleteScheduleFromCloud(scheduleId));
+    setNotice(
+      target
+        ? `Deleted Exam Schedule for ${target.subjectHeader} — ${target.section} (${target.term}).`
+        : 'Examination schedule deleted.'
+    );
+  };
+
+  const handleEnsureSectionForSchedule = (payload: {
+    subject: string;
+    subjectHeader: string;
+    department: Department;
+    gradeLevel: string;
+    shsCategory?: SHSSubjectCategory;
+    section: string;
+    term: TermOption;
+  }): SectionAssessment => {
+    const cleanSection = payload.section.trim().toUpperCase();
+    const cleanSubject = payload.subject.trim().toUpperCase();
+    const cleanHeader = payload.subjectHeader.trim().toUpperCase();
+
+    const existing = latestWorkspaceRef.current.assessments.find(
+      (r) =>
+        r.subjectHeader.toUpperCase() === cleanHeader &&
+        r.section.toUpperCase() === cleanSection &&
+        r.term === payload.term &&
+        (!isTeacher || r.teacherId === activeAccount.id)
+    );
+    if (existing) {
+      return existing;
+    }
+
+    const newRow: SectionAssessment = {
+      id: sanitizeFirestoreId(`sec-${Date.now()}-${Math.floor(Math.random() * 1000)}`, 'sec'),
+      subject: cleanSubject,
+      department: payload.department,
+      gradeLevel: payload.gradeLevel,
+      shsCategory: payload.department === 'SHS' ? payload.shsCategory : undefined,
+      subjectHeader: cleanHeader,
+      term: payload.term,
+      schoolYear,
+      section: cleanSection,
+      teacherId: activeAccount.id,
+      teacherProfile: activeAccount.profile
+        ? { ...activeAccount.profile }
+        : {
+            name: activeAccount.name,
+            age: '',
+            sex: 'Female',
+            civilStatus: 'Single',
+            educationalAttainment: '',
+            position: activeAccount.title || 'Subject Teacher',
+            ipcrfSchoolYear: 'SY 2025-2026',
+            ipcrfRating: 'Very Satisfactory',
+          },
+      examStatus: 'pending',
+      totalItems: 50,
+      actualTakers: 0,
+      minScore: 0,
+      maxScore: 0,
+      average: 0,
+      median: 0,
+      stdDeviation: 0,
+      mps: 0,
+      proficiency: {
+        highlyProficient: { male: 0, female: 0 },
+        proficient: { male: 0, female: 0 },
+        nearlyProficient: { male: 0, female: 0 },
+        lowProficient: { male: 0, female: 0 },
+        notProficient: { male: 0, female: 0 },
+      },
+      updatedAt: new Date().toISOString(),
+    };
+
+    setAssessments((prev) => [newRow, ...prev]);
+
+    let updatedTeacherAccount: UserAccount | null = null;
+    if (isTeacher && !activeAccount.assignedSubjects.includes(cleanHeader)) {
+      updatedTeacherAccount = {
+        ...activeAccount,
+        assignedSubjects: [...activeAccount.assignedSubjects, cleanHeader],
+        subjectMeta: {
+          ...(activeAccount.subjectMeta || {}),
+          [cleanHeader]: {
+            department: payload.department,
+            gradeLevel: payload.gradeLevel,
+            shsCategory: payload.department === 'SHS' ? payload.shsCategory : undefined,
+            schoolYear,
+          },
+        },
+      };
+      setAccounts((prev) =>
+        prev.map((a) => (a.id === activeAccount.id ? updatedTeacherAccount! : a))
+      );
+    }
+
+    runCloudSync(async (user) => {
+      await syncAssessmentToCloud(newRow, user);
+      if (updatedTeacherAccount) {
+        await syncAccountToCloud(updatedTeacherAccount, user);
+      }
+    });
+
+    return newRow;
   };
 
   const handleUpsertActivityLog = (log: ExamActivityLog) => {
@@ -3138,11 +3267,13 @@ export default function App() {
               activeAccount={activeAccount}
               term={selectedTerm}
               students={students}
-              sections={isSuperAdmin ? termRecords : teacherRecords}
-              schedules={schedules}
+              sections={isSuperAdmin ? assessments : teacherAllTermRecords}
+              schedules={isSuperAdmin ? schedules : teacherSchedules}
               onAddStudent={handleAddStudent}
               onDeleteStudent={handleDeleteStudent}
               onSaveSchedule={handleSaveSchedule}
+              onDeleteSchedule={handleDeleteSchedule}
+              onEnsureSectionForSchedule={handleEnsureSectionForSchedule}
             />
           )}
 
