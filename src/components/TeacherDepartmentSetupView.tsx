@@ -50,6 +50,7 @@ interface TeacherDepartmentSetupViewProps {
     }
   ) => void;
   onDeleteSubject: (subjectHeader: string) => void;
+  onEditSection?: (record: SectionAssessment) => void;
   onDeleteSection: (recordId: string) => void;
   onOpenSubjectSheet: (subjectHeader: string, term: TermOption) => void;
 }
@@ -62,6 +63,7 @@ export const TeacherDepartmentSetupView: React.FC<TeacherDepartmentSetupViewProp
   onSaveSubjectAndSection,
   onRenameSubject,
   onDeleteSubject,
+  onEditSection,
   onDeleteSection,
   onOpenSubjectSheet,
 }) => {
@@ -577,14 +579,25 @@ export const TeacherDepartmentSetupView: React.FC<TeacherDepartmentSetupViewProp
                             <td className="px-3 py-1.5 font-semibold text-[#661224]">
                               {r.section}
                             </td>
-                            <td className="px-3 py-1.5 text-right">
-                              <button
-                                type="button"
-                                onClick={() => onDeleteSection(r.id)}
-                                className="text-[11px] font-medium text-red-700 hover:underline cursor-pointer"
-                              >
-                                Remove Section
-                              </button>
+                            <td className="px-3 py-1.5 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-2">
+                                {onEditSection && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditSection(r)}
+                                    className="text-[11px] font-medium text-[#661224] hover:underline cursor-pointer"
+                                  >
+                                    Edit Profile
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteSection(r.id)}
+                                  className="text-[11px] font-medium text-red-700 hover:underline cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         ))}

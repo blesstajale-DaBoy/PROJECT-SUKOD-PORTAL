@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -175,7 +175,7 @@ async function sendPasswordChangedEmail(params: {
 }
 
 const PORT = Number(process.env.PORT) || 3000;
-const MAX_UPLOAD_BYTES = 12 * 1024 * 1024; // 12 MB
+const MAX_UPLOAD_BYTES = 18 * 1024 * 1024; // 18 MB
 const ALLOWED_GOOGLE_HOSTS = new Set([
   'docs.google.com',
   'drive.google.com',
@@ -340,6 +340,31 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+function safeParseGeminiJson<T>(rawText: string | undefined): T {
+  const cleaned = (rawText ?? '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!cleaned) {
+    throw new Error('The AI document parser returned an empty response. Please try again.');
+  }
+
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+    }
+    throw new Error(
+      'Could not structure the document content into valid JSON. Try uploading a .docx, .xlsx, or clear PDF file.'
+    );
+  }
+}
+
 async function prepareDocumentForGemini(payload: {
   fileBase64?: string;
   mimeType?: string;
@@ -433,7 +458,7 @@ async function prepareDocumentForGemini(payload: {
 async function createServer() {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '16mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   // 0. Client metadata for Exam Activity Logs (IP & User-Agent)
   app.get('/api/client-info', (req: Request, res: Response) => {
@@ -668,8 +693,7 @@ ${prepared.extractedText ? `\n--- TEST QUESTIONNAIRE CONTENT ---\n${prepared.ext
         },
       });
 
-      const rawJson = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(rawJson) as {
+      const parsed = safeParseGeminiJson<{
         questions?: Array<{
           itemNumber: number;
           questionText: string;
@@ -680,7 +704,7 @@ ${prepared.extractedText ? `\n--- TEST QUESTIONNAIRE CONTENT ---\n${prepared.ext
           correctAnswer: string;
           competency?: string;
         }>;
-      };
+      }>(response.text);
 
       const questions = (parsed.questions || []).map((q, idx) => {
         const cleanAns = (q.correctAnswer || 'A').trim().toUpperCase().charAt(0);
@@ -782,15 +806,14 @@ ${prepared.extractedText ? `\n--- TOS DOCUMENT CONTENT ---\n${prepared.extracted
         },
       });
 
-      const rawJson = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(rawJson) as {
+      const parsed = safeParseGeminiJson<{
         entries?: Array<{
           competencyCode?: string;
           competency: string;
           itemNumbers: number[];
           cognitiveLevel?: string;
         }>;
-      };
+      }>(response.text);
 
       const entries = (parsed.entries || []).map((e, idx) => ({
         id: `tos-${Date.now()}-${idx}`,
@@ -815,6 +838,43 @@ ${prepared.extractedText ? `\n--- TOS DOCUMENT CONTENT ---\n${prepared.extracted
         err instanceof Error ? err.message : 'Failed to parse Table of Specifications (TOS).';
       res.status(400).json({ error: message });
     }
+  });
+
+  // Always return JSON for unmatched /api/* routes (never fall through to HTML)
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Express JSON error middleware (e.g., 413 Payload Too Large or malformed JSON body)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api/')) {
+      next(err);
+      return;
+    }
+    const status =
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const type =
+      typeof err === 'object' &&
+      err !== null &&
+      'type' in err &&
+      typeof (err as { type?: unknown }).type === 'string'
+        ? (err as { type: string }).type
+        : '';
+    if (status === 413 || type === 'entity.too.large') {
+      res.status(413).json({
+        error:
+          'Uploaded file is too large (exceeds 18 MB limit). Please upload a smaller file or convert it to .docx / .xlsx.',
+      });
+      return;
+    }
+    const message =
+      err instanceof Error ? err.message : 'Unexpected server error while processing request.';
+    res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
   });
 
   // Serve Vite middlewares in development or static dist in production

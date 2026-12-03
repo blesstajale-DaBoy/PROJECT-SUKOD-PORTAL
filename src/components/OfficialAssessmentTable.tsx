@@ -111,9 +111,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
             Barobo National High School · SUKOD Consolidated Assessment Results
           </p>
           <h2 className="mt-1 text-lg sm:text-2xl font-bold tracking-tight text-white">
-            {resolvedDept === 'SHS' && resolvedShsCat
-              ? formattedSubjectTitle
-              : `SUBJECT: ${formattedSubjectTitle}`}
+            {formattedSubjectTitle}
           </h2>
           <p className="mt-1 text-xs sm:text-sm font-semibold text-[#FBF1D6]">
             {displayTermLabel} · {resolvedSchoolYear}
@@ -307,7 +305,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                       NAME OF SUBJECT TEACHERS
                     </th>
                     <th
-                      colSpan={8}
+                      colSpan={canEdit ? 9 : 8}
                       className="border border-[#8E2A3F] px-2 py-2 text-center font-bold bg-[#7B162C]"
                     >
                       PROFILE OF SUBJECT TEACHERS
@@ -426,6 +424,11 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                     <th rowSpan={2} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold min-w-[138px]">
                       IPCRF ADJECTIVAL RATING ({ipcrfSyHeader})
                     </th>
+                    {canEdit && (
+                      <th rowSpan={2} className="no-print border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold min-w-[84px]">
+                        EDIT / DELETE
+                      </th>
+                    )}
 
                     <th colSpan={4} className="border border-[#8E2A3F] px-2 py-1.5 text-center font-semibold">
                       Highly Proficient (100%–90%)
@@ -515,8 +518,42 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                             {rec.teacherProfile.position || '—'}
                           </td>
                           <td className="border border-stone-200 px-2.5 py-3 text-stone-700 whitespace-nowrap">
-                            {rec.teacherProfile.ipcrfRating || '—'}
+                            {rec.teacherProfile.ipcrfRating
+                              ? `${rec.teacherProfile.ipcrfRating}${
+                                  rec.teacherProfile.ipcrfSchoolYear
+                                    ? ` (${rec.teacherProfile.ipcrfSchoolYear})`
+                                    : ''
+                                }`
+                              : '—'}
                           </td>
+                          {canEdit && (
+                            <td className="no-print border border-stone-200 px-2 py-2 text-center whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                {onEditSection && (
+                                  <button
+                                    type="button"
+                                    title="Edit Teacher Profile"
+                                    onClick={() => onEditSection(rec)}
+                                    className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded hover:bg-[#661224] hover:text-white transition-colors cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    Edit
+                                  </button>
+                                )}
+                                {onDeleteSection && (
+                                  <button
+                                    type="button"
+                                    title="Delete Teacher Profile Row"
+                                    onClick={() => onDeleteSection(rec.id)}
+                                    className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-700 hover:text-white transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    Delete
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          )}
                           <td
                             colSpan={32}
                             className="border border-stone-200 px-4 py-3 text-left"
@@ -616,6 +653,34 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                               }`
                             : '—'}
                         </td>
+                        {canEdit && (
+                          <td className="no-print border border-stone-200 px-2 py-2 text-center whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {onEditSection && (
+                                <button
+                                  type="button"
+                                  title="Edit Teacher Profile"
+                                  onClick={() => onEditSection(rec)}
+                                  className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 rounded hover:bg-[#661224] hover:text-white transition-colors cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  Edit
+                                </button>
+                              )}
+                              {onDeleteSection && (
+                                <button
+                                  type="button"
+                                  title="Delete Teacher Profile Row"
+                                  onClick={() => onDeleteSection(rec.id)}
+                                  className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-700 hover:text-white transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  Delete
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        )}
 
                         {/* Exam Statistics */}
                         <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums font-semibold text-stone-900">
@@ -726,7 +791,7 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                         SUBJECT TOTAL
                       </td>
                       <td
-                        colSpan={10}
+                        colSpan={canEdit ? 11 : 10}
                         className="border border-[#8E2A3F] px-3 py-2.5 text-left font-normal text-rose-100 whitespace-nowrap"
                       >
                         {subjectSummary.completedSections} of {subjectSummary.totalSections} section
@@ -838,26 +903,83 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
 
               if (rec.examStatus === 'pending') {
                 return (
-                  <div key={rec.id} className="p-6 flex flex-wrap items-center justify-between gap-4 bg-[#FAF8F8]">
-                    <div>
-                      <h3 className="text-base font-bold text-[#661224]">
-                        {rec.section} · {rec.term}
-                      </h3>
-                      <p className="mt-1 text-xs text-stone-600 flex items-center gap-1.5">
-                        <Lock className="w-3.5 h-3.5 text-[#93640C]" />
-                        Exam pending — complete or upload exam results to reveal this section&apos;s proficiency table.
-                      </p>
+                  <div key={rec.id} className="p-6 space-y-4 bg-[#FAF8F8]">
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <h3 className="text-base font-bold text-[#661224]">
+                          {rec.section} · {rec.term}
+                        </h3>
+                        <p className="mt-1 text-xs text-stone-600 flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-[#93640C]" />
+                          Exam pending — complete or upload exam results to reveal this section&apos;s proficiency table.
+                        </p>
+                      </div>
+                      <div className="no-print flex flex-wrap items-center gap-2">
+                        {onConductExam && (
+                          <button
+                            type="button"
+                            onClick={() => onConductExam(rec)}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors cursor-pointer"
+                          >
+                            <PlayCircle className="w-4 h-4" />
+                            Take / Record Exam
+                          </button>
+                        )}
+                        {canEdit && onEditSection && (
+                          <button
+                            type="button"
+                            onClick={() => onEditSection(rec)}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#661224] bg-white border border-[#661224]/30 rounded-md hover:bg-[#FDF5F7] transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            Edit Profile
+                          </button>
+                        )}
+                        {canEdit && onDeleteSection && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteSection(rec.id)}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-red-700 bg-white border border-red-200 rounded-md hover:bg-red-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    {onConductExam && (
-                      <button
-                        type="button"
-                        onClick={() => onConductExam(rec)}
-                        className="no-print inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors cursor-pointer"
-                      >
-                        <PlayCircle className="w-4 h-4" />
-                        Take / Record Exam
-                      </button>
-                    )}
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-[#7B162C] text-white text-[11px]">
+                            <th className="border border-[#8E2A3F] px-2.5 py-1.5 text-left">TEACHER</th>
+                            <th className="border border-[#8E2A3F] px-2.5 py-1.5 text-left">SUBJECT</th>
+                            <th className="border border-[#8E2A3F] px-2.5 py-1.5 text-left">SECTION</th>
+                            <th className="border border-[#8E2A3F] px-2 py-1.5 text-center">AGE</th>
+                            <th className="border border-[#8E2A3F] px-2 py-1.5 text-center">SEX</th>
+                            <th className="border border-[#8E2A3F] px-2 py-1.5 text-center">CIVIL STATUS</th>
+                            <th className="border border-[#8E2A3F] px-2.5 py-1.5 text-left">EDUCATIONAL ATTAINMENT</th>
+                            <th className="border border-[#8E2A3F] px-2.5 py-1.5 text-left">POSITION</th>
+                            <th className="border border-[#8E2A3F] px-2.5 py-1.5 text-left">
+                              IPCRF RATING ({rec.teacherProfile.ipcrfSchoolYear || 'SY 2025-2026'})
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr className="bg-white">
+                            <td className="border border-stone-200 px-2.5 py-2 text-stone-800">{rec.teacherProfile.name || '—'}</td>
+                            <td className="border border-stone-200 px-2.5 py-2 font-medium text-stone-800">{recSubjectDisplay}</td>
+                            <td className="border border-stone-200 px-2.5 py-2 font-semibold text-[#661224]">{rec.section}</td>
+                            <td className="border border-stone-200 px-2 py-2 text-center font-mono tabular-nums">{rec.teacherProfile.age || '—'}</td>
+                            <td className="border border-stone-200 px-2 py-2 text-center">{rec.teacherProfile.sex || '—'}</td>
+                            <td className="border border-stone-200 px-2 py-2 text-center">{rec.teacherProfile.civilStatus || '—'}</td>
+                            <td className="border border-stone-200 px-2.5 py-2">{rec.teacherProfile.educationalAttainment || '—'}</td>
+                            <td className="border border-stone-200 px-2.5 py-2">{rec.teacherProfile.position || '—'}</td>
+                            <td className="border border-stone-200 px-2.5 py-2">{rec.teacherProfile.ipcrfRating || '—'}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 );
               }
@@ -908,7 +1030,17 @@ export const OfficialAssessmentTable: React.FC<OfficialAssessmentTableProps> = (
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#661224] rounded-md hover:bg-[#7B162C] transition-colors cursor-pointer"
                           >
                             <Pencil className="w-3.5 h-3.5" />
-                            Edit Row
+                            Edit Profile
+                          </button>
+                        )}
+                        {onDeleteSection && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteSection(rec.id)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-md hover:bg-red-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
                           </button>
                         )}
                       </div>

@@ -72,6 +72,8 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
     defaultSection ||
     `${resolvedGrade.replace(/\D/g, '') || '7'} SECTION`;
 
+  const [sectionInput, setSectionInput] = useState(resolvedSection);
+
   // Profile of Subject Teacher
   const [teacherName, setTeacherName] = useState(
     record?.teacherProfile.name || defaultTeacherProfile?.name || defaultTeacherName
@@ -116,7 +118,7 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
       subjectHeader: resolvedSubjectHeader,
       term: resolvedTerm,
       schoolYear: resolvedSchoolYear,
-      section: resolvedSection.trim().toUpperCase(),
+      section: (sectionInput.trim() || resolvedSection.trim()).toUpperCase(),
       teacherId: record?.teacherId || defaultTeacherId,
       teacherProfile: {
         name: teacherName.trim(),
@@ -185,7 +187,7 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
               Profile of Subject Teacher
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
-              <div className="sm:col-span-3">
+              <div className={isNew ? 'sm:col-span-3' : 'sm:col-span-2'}>
                 <label className="block text-xs font-medium text-stone-600 mb-1">
                   Name of Subject Teacher
                 </label>
@@ -197,6 +199,20 @@ export const EditSectionModal: React.FC<EditSectionModalProps> = ({
                   className="w-full px-2.5 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
                 />
               </div>
+              {!isNew && (
+                <div className="sm:col-span-1">
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Section
+                  </label>
+                  <input
+                    type="text"
+                    value={sectionInput}
+                    onChange={(e) => setSectionInput(e.target.value)}
+                    placeholder="e.g. 8 AVOCADO"
+                    className="w-full px-2.5 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+              )}
               <div className="sm:col-span-1">
                 <label className="block text-xs font-medium text-stone-600 mb-1">Age</label>
                 <input

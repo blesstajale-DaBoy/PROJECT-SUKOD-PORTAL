@@ -67,7 +67,10 @@ import {
 import { StudentExamPortalView } from './components/StudentExamPortalView';
 import { TeacherStudentScoresView } from './components/TeacherStudentScoresView';
 import { TeacherDepartmentSetupView } from './components/TeacherDepartmentSetupView';
-import { GrenadeLoginScreen } from './components/GrenadeLoginScreen';
+import {
+  GrenadeLoginScreen,
+  TeacherInitialAssignment,
+} from './components/GrenadeLoginScreen';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { auth } from './firebase';
 import {
@@ -543,23 +546,91 @@ export default function App() {
     setIsPortalUnlocked(false);
   };
 
-  const handleCreateAccountFromLogin = (acc: UserAccount) => {
+  const handleCreateAccountFromLogin = (
+    acc: UserAccount,
+    initialAssignments?: TeacherInitialAssignment[]
+  ) => {
     const normalized: UserAccount = {
       ...acc,
       id: sanitizeFirestoreId(acc.id, acc.role === 'super_admin' ? 'admin' : 'teacher'),
     };
+    const nowTs = Date.now();
+    const nowIso = new Date().toISOString();
+
+    const newTeacherRows: SectionAssessment[] =
+      normalized.role === 'teacher' &&
+      initialAssignments &&
+      initialAssignments.length > 0
+        ? initialAssignments.map((item, idx) => ({
+            id: sanitizeFirestoreId(`sec-${nowTs}-${idx}`, 'sec'),
+            subject: item.subject.trim().toUpperCase(),
+            department: item.department,
+            gradeLevel: item.gradeLevel,
+            shsCategory:
+              item.department === 'SHS' ? item.shsCategory : undefined,
+            subjectHeader: item.subjectHeader,
+            term: selectedTerm,
+            schoolYear,
+            section: item.section.trim().toUpperCase(),
+            teacherId: normalized.id,
+            teacherProfile: {
+              name: normalized.profile?.name || normalized.name,
+              age: normalized.profile?.age || '',
+              sex: normalized.profile?.sex || '',
+              civilStatus: normalized.profile?.civilStatus || 'Single',
+              educationalAttainment:
+                normalized.profile?.educationalAttainment || '',
+              position: normalized.profile?.position || '',
+              ipcrfSchoolYear:
+                normalized.profile?.ipcrfSchoolYear || 'SY 2025-2026',
+              ipcrfRating:
+                normalized.profile?.ipcrfRating || 'Very Satisfactory',
+            },
+            examStatus: 'pending',
+            totalItems: 50,
+            actualTakers: 0,
+            minScore: 0,
+            maxScore: 0,
+            average: 0,
+            median: 0,
+            stdDeviation: 0,
+            mps: 0,
+            proficiency: {
+              highlyProficient: { male: 0, female: 0 },
+              proficient: { male: 0, female: 0 },
+              nearlyProficient: { male: 0, female: 0 },
+              lowProficient: { male: 0, female: 0 },
+              notProficient: { male: 0, female: 0 },
+            },
+            updatedAt: nowIso,
+          }))
+        : [];
+
     setAccounts((prev) => [...prev, normalized]);
-    runCloudSync((user) => syncAccountToCloud(normalized, user));
+    if (newTeacherRows.length > 0) {
+      setAssessments((prev) => [...prev, ...newTeacherRows]);
+    }
+    runCloudSync(async (user) => {
+      await syncAccountToCloud(normalized, user);
+      for (const row of newTeacherRows) {
+        await syncAssessmentToCloud(row, user);
+      }
+    });
     setDirectStudentLogin(null);
     setAuthenticatedAccountId(normalized.id);
     setActiveAccountId(normalized.id);
     setActiveTab('results');
+    setSheetTermFilter(selectedTerm);
     if (normalized.role === 'teacher' && normalized.assignedSubjects.length > 0) {
       setSelectedSubjectHeader(normalized.assignedSubjects[0]);
     }
     setIsPortalUnlocked(true);
     setNotice(
-      `Account created for ${normalized.name} and signed in automatically.`
+      newTeacherRows.length > 0
+        ? `Account created for ${normalized.name} with ${newTeacherRows.length} Profile of Subject Teacher row${
+            newTeacherRows.length === 1 ? '' : 's'
+          } and signed in automatically.`
+        : `Account created for ${normalized.name} and signed in automatically.`
     );
   };
 
@@ -704,7 +775,25 @@ export default function App() {
       }
       return [...prev, normalized];
     });
-    runCloudSync((user) => syncAssessmentToCloud(normalized, user));
+    // Keep teacher's default profile synchronized when they edit their Profile of Subject Teacher row
+    if (
+      normalized.teacherId === activeAccount.id &&
+      activeAccount.role === 'teacher'
+    ) {
+      const updatedAcc: UserAccount = {
+        ...activeAccount,
+        profile: { ...normalized.teacherProfile },
+      };
+      setAccounts((prev) =>
+        prev.map((a) => (a.id === updatedAcc.id ? updatedAcc : a))
+      );
+      runCloudSync(async (user) => {
+        await syncAssessmentToCloud(normalized, user);
+        await syncAccountToCloud(updatedAcc, user);
+      });
+    } else {
+      runCloudSync((user) => syncAssessmentToCloud(normalized, user));
+    }
     setSelectedTerm(normalized.term);
     setSelectedSubjectHeader(normalized.subjectHeader);
     setActiveTab('results');
@@ -2331,6 +2420,9 @@ export default function App() {
               onSaveSubjectAndSection={handleTeacherSaveSubjectAndSection}
               onRenameSubject={handleRenameAssignedSubject}
               onDeleteSubject={handleDeleteAssignedSubject}
+              onEditSection={(rec) =>
+                setEditModalState({ open: true, record: rec, isNew: false })
+              }
               onDeleteSection={handleDeleteSection}
               onOpenSubjectSheet={(subjHeader, t) => {
                 setSelectedSubjectHeader(subjHeader);
@@ -2427,20 +2519,32 @@ export default function App() {
 
               {visibleSubjectHeaders.length > 1 && (
                 <div className="no-print flex items-center gap-1.5 border-b border-stone-200 pb-2 overflow-x-auto no-scrollbar">
-                  {visibleSubjectHeaders.map((subj) => (
-                    <button
-                      key={subj}
-                      type="button"
-                      onClick={() => setSelectedSubjectHeader(subj)}
-                      className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        selectedSubjectHeader === subj
-                          ? 'bg-[#661224] text-white'
-                          : 'text-stone-600 hover:bg-stone-200/70'
-                      }`}
-                    >
-                      {subj}
-                    </button>
-                  ))}
+                  {visibleSubjectHeaders.map((subj) => {
+                    const meta = activeAccount.subjectMeta?.[subj];
+                    const sample = teacherAllTermRecords.find(
+                      (r) => r.subjectHeader === subj
+                    );
+                    const dept = meta?.department || sample?.department;
+                    const cat = meta?.shsCategory || sample?.shsCategory;
+                    const label =
+                      dept === 'SHS' && cat
+                        ? formatSubjectDisplayTitle(subj, dept, cat)
+                        : subj;
+                    return (
+                      <button
+                        key={subj}
+                        type="button"
+                        onClick={() => setSelectedSubjectHeader(subj)}
+                        className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          selectedSubjectHeader === subj
+                            ? 'bg-[#661224] text-white'
+                            : 'text-stone-600 hover:bg-stone-200/70'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 

@@ -637,17 +637,28 @@ export function formatPct(value: number | null | undefined, decimals = 2): strin
 
 /**
  * Formats subject banner title with SHS Subject Category when applicable.
- * Example: "Core Subject: GENERAL MATHEMATICS - 11"
+ * Example: "Core Subject: UNDERSTANDING CULTURE, SOCIETY AND POLITICS - 12"
+ * Never produces duplicated prefixes like "SUBJECT: SUBJECT: ...".
  */
 export function formatSubjectDisplayTitle(
   subjectHeader: string,
   department?: Department,
   shsCategory?: SHSSubjectCategory
 ): string {
-  if (department === 'SHS' && shsCategory) {
-    return `${shsCategory}: ${subjectHeader}`;
+  const cleanHeader = (subjectHeader || '')
+    .trim()
+    .replace(/^(SUBJECT:\s*)+/i, '')
+    .trim();
+
+  if (shsCategory && (department === 'SHS' || department === undefined)) {
+    const escapedCat = shsCategory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const withoutDupCat = cleanHeader
+      .replace(new RegExp(`^(${escapedCat}:\\s*)+`, 'i'), '')
+      .trim();
+    return `${shsCategory}: ${withoutDupCat}`;
   }
-  return `SUBJECT: ${subjectHeader}`;
+
+  return `SUBJECT: ${cleanHeader}`;
 }
 
 /**

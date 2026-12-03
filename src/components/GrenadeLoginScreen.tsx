@@ -7,21 +7,29 @@ import {
   GraduationCap,
   KeyRound,
   LogIn,
+  Plus,
   RotateCcw,
   ShieldCheck,
+  Trash2,
   UserCheck,
   UserPlus,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import {
+  CIVIL_STATUS_OPTIONS,
   Department,
+  IPCRF_RATING_OPTIONS,
   JHS_GRADE_LEVELS,
   SHS_GRADE_LEVELS,
   SHS_STRAND_OPTIONS,
+  SHS_SUBJECT_CATEGORIES,
+  SHSSubjectCategory,
   StudentRecord,
+  TeacherProfile,
   UserAccount,
 } from '../types/assessment';
+import { formatSubjectDisplayTitle } from '../utils/calculations';
 import { ChangePasswordModal } from './ChangePasswordModal';
 import {
   hashPortalPassword,
@@ -35,6 +43,15 @@ export interface LoginSectionOption {
   department: Department;
 }
 
+export interface TeacherInitialAssignment {
+  department: Department;
+  shsCategory?: SHSSubjectCategory;
+  gradeLevel: string;
+  subject: string;
+  subjectHeader: string;
+  section: string;
+}
+
 interface GrenadeLoginScreenProps {
   schoolYear: string;
   accounts: UserAccount[];
@@ -43,7 +60,10 @@ interface GrenadeLoginScreenProps {
   availableSections: LoginSectionOption[];
   onEnterAsStaff: (accountId: string) => void;
   onEnterAsStudent: (student: StudentRecord) => void;
-  onCreateAccountAndLogin: (account: UserAccount) => void;
+  onCreateAccountAndLogin: (
+    account: UserAccount,
+    initialAssignments?: TeacherInitialAssignment[]
+  ) => void;
   onRegisterStudentAndLogin: (student: StudentRecord) => void;
   onUpdateAccountPassword: (
     accountId: string,
@@ -168,6 +188,24 @@ function findAccountByEmail(
   return undefined;
 }
 
+function buildTeacherSubjectHeader(
+  rawSubject: string,
+  gradeLevel: string,
+  department: Department
+): string {
+  const cleanSubject = rawSubject
+    .trim()
+    .replace(/^(SUBJECT|CORE\s+SUBJECTS?|APPLIED|SPECIALIZED|ACADEMIC\s+ELECTIVE\s+CLUSTERS|TECH\s*PRO(?:\s*\(TECHNICAL-PROFESSIONAL\))?\s+ELECTIVE\s+CLUSTERS)\s*:\s*/i, '')
+    .trim()
+    .toUpperCase();
+  if (!cleanSubject) return '';
+  const gradeNum =
+    gradeLevel.replace(/\D/g, '') || (department === 'SHS' ? '11' : '7');
+  return new RegExp(`\\b${gradeNum}\\b`).test(cleanSubject)
+    ? cleanSubject
+    : `${cleanSubject} - ${gradeNum}`;
+}
+
 export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   schoolYear,
   accounts,
@@ -206,11 +244,24 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newDepartment, setNewDepartment] = useState<Department>('JHS');
-  const [newSubjectsInput, setNewSubjectsInput] = useState(
-    availableSubjects[0] || 'ENGLISH - 7'
-  );
+  const [newShsCategory, setNewShsCategory] =
+    useState<SHSSubjectCategory>('Core Subject');
+  const [newTeachingGrade, setNewTeachingGrade] = useState<string>('Grade 7');
+  const [newSubjectName, setNewSubjectName] = useState<string>('');
+  const [newSectionInput, setNewSectionInput] = useState<string>('');
+  const [teacherAssignments, setTeacherAssignments] = useState<
+    TeacherInitialAssignment[]
+  >([]);
   const [newAdviserGrade, setNewAdviserGrade] = useState('Grade 7');
   const [newAdviserSection, setNewAdviserSection] = useState('');
+  // Profile of Subject Teacher fields
+  const [newAge, setNewAge] = useState('');
+  const [newSex, setNewSex] = useState<'Male' | 'Female'>('Female');
+  const [newCivilStatus, setNewCivilStatus] = useState<string>('Single');
+  const [newEducationalAttainment, setNewEducationalAttainment] = useState('');
+  const [newPosition, setNewPosition] = useState('');
+  const [newIpcrfSchoolYear, setNewIpcrfSchoolYear] = useState('SY 2025-2026');
+  const [newIpcrfRating, setNewIpcrfRating] = useState<string>('Very Satisfactory');
   const [newPassword, setNewPassword] = useState('');
   const [newConfirmPassword, setNewConfirmPassword] = useState('');
   const [addAccountSubmitting, setAddAccountSubmitting] = useState(false);
@@ -497,6 +548,87 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
     }
   };
 
+  const buildDraftTeacherAssignments = (): TeacherInitialAssignment[] => {
+    const cleanSubject = newSubjectName.trim();
+    const header = buildTeacherSubjectHeader(
+      cleanSubject,
+      newTeachingGrade,
+      newDepartment
+    );
+    if (!header) return [];
+    const parsedSections = newSectionInput
+      .split(/[;,\n]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (parsedSections.length === 0) return [];
+    return parsedSections.map((sec) => ({
+      department: newDepartment,
+      shsCategory: newDepartment === 'SHS' ? newShsCategory : undefined,
+      gradeLevel: newTeachingGrade,
+      subject: cleanSubject.toUpperCase(),
+      subjectHeader: header,
+      section: sec,
+    }));
+  };
+
+  const handleQueueTeacherAssignment = () => {
+    setAddAccountError(null);
+    const cleanSubject = newSubjectName.trim();
+    if (!cleanSubject) {
+      setAddAccountError(
+        'Please encode the Assigned Subject first before adding a Subject & Section row.'
+      );
+      return;
+    }
+    const draftRows = buildDraftTeacherAssignments();
+    if (draftRows.length === 0) {
+      setAddAccountError(
+        'Please encode at least one Section you teach (e.g., Grade 8 Avocado or 12 STEM-A).'
+      );
+      return;
+    }
+
+    setTeacherAssignments((prev) => {
+      const next = [...prev];
+      for (const row of draftRows) {
+        const exists = next.some(
+          (item) =>
+            item.subjectHeader === row.subjectHeader &&
+            item.gradeLevel === row.gradeLevel &&
+            item.section.toUpperCase() === row.section.toUpperCase()
+        );
+        if (!exists) {
+          next.push(row);
+        }
+      }
+      return next;
+    });
+    setNewSectionInput('');
+  };
+
+  const handleRemoveQueuedAssignment = (idx: number) => {
+    setTeacherAssignments((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const liveEncodedSubjectHeader = useMemo(
+    () =>
+      buildTeacherSubjectHeader(
+        newSubjectName,
+        newTeachingGrade,
+        newDepartment
+      ),
+    [newSubjectName, newTeachingGrade, newDepartment]
+  );
+
+  const liveEncodedSubjectTitle = useMemo(() => {
+    if (!liveEncodedSubjectHeader) return '';
+    return formatSubjectDisplayTitle(
+      liveEncodedSubjectHeader,
+      newDepartment,
+      newDepartment === 'SHS' ? newShsCategory : undefined
+    );
+  }, [liveEncodedSubjectHeader, newDepartment, newShsCategory]);
+
   const handleAddAccountSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAddAccountError(null);
@@ -528,19 +660,72 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
       return;
     }
 
-    const parsedSubjects =
-      targetRole === 'teacher'
-        ? newSubjectsInput
-            .split(',')
-            .map((s) => s.trim().toUpperCase())
-            .filter(Boolean)
-        : ['ALL'];
-    if (targetRole === 'teacher' && parsedSubjects.length === 0) {
-      setAddAccountError(
-        'Please enter at least one assigned subject (e.g., ENGLISH - 7).'
+    let finalAssignments: TeacherInitialAssignment[] = [];
+    let parsedSubjects: string[] = ['ALL'];
+
+    if (targetRole === 'teacher') {
+      const combined: TeacherInitialAssignment[] = [...teacherAssignments];
+      const draftRows = buildDraftTeacherAssignments();
+      for (const row of draftRows) {
+        const exists = combined.some(
+          (item) =>
+            item.subjectHeader === row.subjectHeader &&
+            item.gradeLevel === row.gradeLevel &&
+            item.section.toUpperCase() === row.section.toUpperCase()
+        );
+        if (!exists) {
+          combined.push(row);
+        }
+      }
+
+      if (combined.length === 0) {
+        if (!newSubjectName.trim()) {
+          setAddAccountError(
+            'Please encode your Assigned Subject (e.g., UNDERSTANDING CULTURE, SOCIETY AND POLITICS or ENGLISH).'
+          );
+          return;
+        }
+        setAddAccountError(
+          'Please encode at least one Section you teach in "Add Section (Encode Section You Teach)".'
+        );
+        return;
+      }
+
+      finalAssignments = combined;
+      parsedSubjects = Array.from(
+        new Set(finalAssignments.map((item) => item.subjectHeader))
       );
-      return;
     }
+
+    const teacherProfile: TeacherProfile | undefined =
+      targetRole === 'teacher'
+        ? {
+            name: cleanName,
+            age: newAge.trim(),
+            sex: newSex,
+            civilStatus: newCivilStatus || 'Single',
+            educationalAttainment: newEducationalAttainment.trim(),
+            position: newPosition.trim(),
+            ipcrfSchoolYear: newIpcrfSchoolYear.trim() || 'SY 2025-2026',
+            ipcrfRating: newIpcrfRating || 'Very Satisfactory',
+          }
+        : undefined;
+
+    const subjectMeta: UserAccount['subjectMeta'] =
+      targetRole === 'teacher'
+        ? Object.fromEntries(
+            finalAssignments.map((item) => [
+              item.subjectHeader,
+              {
+                department: item.department,
+                gradeLevel: item.gradeLevel,
+                shsCategory:
+                  item.department === 'SHS' ? item.shsCategory : undefined,
+                schoolYear,
+              },
+            ])
+          )
+        : undefined;
 
     setAddAccountSubmitting(true);
     try {
@@ -561,6 +746,8 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
               }`,
         email: cleanEmail,
         assignedSubjects: parsedSubjects,
+        subjectMeta,
+        profile: teacherProfile,
         adviserGradeLevel:
           targetRole === 'teacher' && newAdviserSection.trim()
             ? newAdviserGrade
@@ -573,7 +760,10 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
         passwordUpdatedAt: data.passwordUpdatedAt || new Date().toISOString(),
       };
 
-      onCreateAccountAndLogin(newAcc);
+      onCreateAccountAndLogin(
+        newAcc,
+        targetRole === 'teacher' ? finalAssignments : undefined
+      );
     } catch (err) {
       setAddAccountError(
         err instanceof Error
@@ -1318,7 +1508,11 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95 }}
               transition={{ duration: 0.42, ease: [0.16, 1, 0.3, 1] }}
-              className="w-full max-w-lg bg-white text-stone-900 rounded-xl shadow-2xl shadow-black/60 border border-[#C99422]/35 overflow-hidden"
+              className={`w-full ${
+                loginMode === 'teacher' && staffSubMode === 'add_account'
+                  ? 'max-w-2xl'
+                  : 'max-w-lg'
+              } bg-white text-stone-900 rounded-xl shadow-2xl shadow-black/60 border border-[#C99422]/35 overflow-hidden transition-[max-width] duration-200`}
             >
               {/* Maroon Institutional Header */}
               <div className="bg-[#661224] px-5 sm:px-6 py-4 sm:py-5 text-white flex items-center justify-between gap-3">
@@ -1629,79 +1823,345 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
                       {loginMode === 'teacher' && (
                         <>
-                          <div>
-                            <label className="block text-xs font-semibold text-stone-700 mb-1">
-                              Department
-                            </label>
-                            <select
-                              value={newDepartment}
-                              onChange={(e) =>
-                                setNewDepartment(e.target.value as Department)
-                              }
-                              className="w-full px-3 py-2 text-xs bg-[#FAF8F8] border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
-                            >
-                              <option value="JHS">Junior High School (JHS)</option>
-                              <option value="SHS">Senior High School (SHS)</option>
-                            </select>
-                          </div>
+                          {/* Department, SHS Category (auto-reveal), and Grade Level */}
+                          <div className="rounded-lg border border-stone-200 bg-[#FAF8F8] p-3.5 space-y-3">
+                            <p className="text-[11px] font-bold uppercase tracking-wider text-[#661224]">
+                              Department, Subject &amp; Section You Teach
+                            </p>
 
-                          <div>
-                            <label className="block text-xs font-semibold text-stone-700 mb-1">
-                              Assigned Subject(s) (comma-separated)
-                            </label>
-                            <input
-                              type="text"
-                              required
-                              value={newSubjectsInput}
-                              onChange={(e) => setNewSubjectsInput(e.target.value)}
-                              placeholder="e.g. ENGLISH - 7, MATHEMATICS - 8"
-                              className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                            />
-                            {availableSubjects.length > 0 && (
-                              <div className="mt-1.5 flex flex-wrap gap-1">
-                                {availableSubjects.slice(0, 5).map((subj) => (
-                                  <button
-                                    key={subj}
-                                    type="button"
-                                    onClick={() => setNewSubjectsInput(subj)}
-                                    className="px-2 py-0.5 text-[10px] font-medium text-[#661224] bg-[#FDF5F7] border border-[#661224]/20 rounded hover:bg-[#F8E8EC] cursor-pointer"
-                                  >
-                                    {subj}
-                                  </button>
-                                ))}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  Department
+                                </label>
+                                <select
+                                  value={newDepartment}
+                                  onChange={(e) => {
+                                    const nextDept = e.target.value as Department;
+                                    setNewDepartment(nextDept);
+                                    setNewTeachingGrade(
+                                      nextDept === 'SHS' ? 'Grade 11' : 'Grade 7'
+                                    );
+                                  }}
+                                  className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                                >
+                                  <option value="JHS">Junior High School (JHS)</option>
+                                  <option value="SHS">Senior High School (SHS)</option>
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  Grade Level Taught
+                                </label>
+                                <select
+                                  value={newTeachingGrade}
+                                  onChange={(e) => setNewTeachingGrade(e.target.value)}
+                                  className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                                >
+                                  {(newDepartment === 'SHS'
+                                    ? SHS_GRADE_LEVELS
+                                    : JHS_GRADE_LEVELS
+                                  ).map((gl) => (
+                                    <option key={gl} value={gl}>
+                                      {gl}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+
+                            {newDepartment === 'SHS' && (
+                              <div>
+                                <label className="block text-xs font-semibold text-[#661224] mb-1">
+                                  Subject&apos;s Category (Senior High School)
+                                </label>
+                                <select
+                                  value={newShsCategory}
+                                  onChange={(e) =>
+                                    setNewShsCategory(
+                                      e.target.value as SHSSubjectCategory
+                                    )
+                                  }
+                                  className="w-full px-3 py-2 text-xs bg-[#FEFAEE] border border-[#C99422]/60 rounded-md text-stone-900 font-semibold focus:outline-none focus:border-[#661224]"
+                                >
+                                  {SHS_SUBJECT_CATEGORIES.map((cat) => (
+                                    <option key={cat} value={cat}>
+                                      {cat}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+
+                            <div>
+                              <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                Assigned Subject
+                              </label>
+                              <input
+                                type="text"
+                                value={newSubjectName}
+                                onChange={(e) => setNewSubjectName(e.target.value)}
+                                placeholder={
+                                  newDepartment === 'SHS'
+                                    ? 'e.g. UNDERSTANDING CULTURE, SOCIETY AND POLITICS'
+                                    : 'e.g. ENGLISH or MATHEMATICS'
+                                }
+                                className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                              />
+
+                              {/* Automatic Live Display of Encoded Subject directly below Assigned Subject */}
+                              {(liveEncodedSubjectTitle ||
+                                teacherAssignments.length > 0) && (
+                                <div className="mt-2 rounded-md border border-[#C99422]/45 bg-[#FEFAEE] px-3 py-2 space-y-1.5">
+                                  <p className="text-[10px] font-bold uppercase tracking-wider text-[#7A5107]">
+                                    Encoded Subject Display Preview
+                                  </p>
+                                  {liveEncodedSubjectTitle && (
+                                    <div className="text-xs font-extrabold text-[#661224]">
+                                      {liveEncodedSubjectTitle}
+                                      {newSectionInput.trim() && (
+                                        <span className="ml-2 font-semibold text-stone-700">
+                                          · Section(s):{' '}
+                                          {newSectionInput
+                                            .split(/[;,\n]+/)
+                                            .map((s) => s.trim().toUpperCase())
+                                            .filter(Boolean)
+                                            .join(' | ')}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <div>
+                              <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                Add Section (Encode Section You Teach)
+                              </label>
+                              <div className="flex flex-col sm:flex-row gap-2">
+                                <input
+                                  type="text"
+                                  value={newSectionInput}
+                                  onChange={(e) => setNewSectionInput(e.target.value)}
+                                  placeholder={
+                                    newDepartment === 'SHS'
+                                      ? 'e.g. 12 HUMSS-A, 12 HUMSS-B (separate multiple sections with comma)'
+                                      : 'e.g. Grade 8 Avocado, Grade 8 Apple (separate multiple with comma)'
+                                  }
+                                  className="flex-1 px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={handleQueueTeacherAssignment}
+                                  className="inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold text-[#661224] bg-white border border-[#661224]/35 rounded-md hover:bg-[#FDF5F7] whitespace-nowrap cursor-pointer"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  Add Subject &amp; Section
+                                </button>
+                              </div>
+                              <p className="mt-1 text-[10px] text-stone-500">
+                                Teaching the same subject across multiple grade levels or sections? Click{' '}
+                                <span className="font-semibold text-stone-700">
+                                  + Add Subject &amp; Section
+                                </span>{' '}
+                                or separate sections with commas — each section creates its own separate row in{' '}
+                                <span className="font-semibold text-stone-700">
+                                  PROFILE OF SUBJECT TEACHERS
+                                </span>
+                                .
+                              </p>
+                            </div>
+
+                            {teacherAssignments.length > 0 && (
+                              <div className="space-y-1.5 pt-1">
+                                <p className="text-[10px] font-bold uppercase tracking-wider text-stone-600">
+                                  Queued Rows for Profile of Subject Teachers (
+                                  {teacherAssignments.length})
+                                </p>
+                                <div className="space-y-1 max-h-32 overflow-y-auto pr-1">
+                                  {teacherAssignments.map((item, idx) => (
+                                    <div
+                                      key={`${item.subjectHeader}-${item.section}-${idx}`}
+                                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-white border border-stone-200 rounded text-[11px]"
+                                    >
+                                      <div className="min-w-0">
+                                        <span className="font-bold text-[#661224]">
+                                          {formatSubjectDisplayTitle(
+                                            item.subjectHeader,
+                                            item.department,
+                                            item.shsCategory
+                                          )}
+                                        </span>
+                                        <span className="text-stone-500 ml-1.5">
+                                          · {item.gradeLevel} ·{' '}
+                                          <strong className="text-stone-800">
+                                            {item.section}
+                                          </strong>
+                                        </span>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemoveQueuedAssignment(idx)}
+                                        title="Remove row"
+                                        className="p-1 text-stone-400 hover:text-red-600 cursor-pointer shrink-0"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
                               </div>
                             )}
                           </div>
 
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <div>
-                              <label className="block text-xs font-semibold text-stone-700 mb-1">
-                                Advisory Grade (Optional)
-                              </label>
-                              <select
-                                value={newAdviserGrade}
-                                onChange={(e) => setNewAdviserGrade(e.target.value)}
-                                className="w-full px-3 py-2 text-xs bg-[#FAF8F8] border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
-                              >
-                                <option value="Grade 7">Grade 7</option>
-                                <option value="Grade 8">Grade 8</option>
-                                <option value="Grade 9">Grade 9</option>
-                                <option value="Grade 10">Grade 10</option>
-                                <option value="Grade 11">Grade 11</option>
-                                <option value="Grade 12">Grade 12</option>
-                              </select>
+                          {/* Profile of Subject Teacher Fields */}
+                          <div className="rounded-lg border border-stone-200 bg-[#FAF8F8] p-3.5 space-y-3">
+                            <p className="text-[11px] font-bold uppercase tracking-wider text-[#661224]">
+                              Profile of Subject Teacher (Auto-Populates Official Table)
+                            </p>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  Age
+                                </label>
+                                <input
+                                  type="text"
+                                  value={newAge}
+                                  onChange={(e) => setNewAge(e.target.value)}
+                                  placeholder="e.g. 32"
+                                  className="w-full px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  Sex
+                                </label>
+                                <select
+                                  value={newSex}
+                                  onChange={(e) =>
+                                    setNewSex(e.target.value as 'Male' | 'Female')
+                                  }
+                                  className="w-full px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                                >
+                                  <option value="Female">Female</option>
+                                  <option value="Male">Male</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  Civil Status
+                                </label>
+                                <select
+                                  value={newCivilStatus}
+                                  onChange={(e) => setNewCivilStatus(e.target.value)}
+                                  className="w-full px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                                >
+                                  {CIVIL_STATUS_OPTIONS.map((cs) => (
+                                    <option key={cs} value={cs}>
+                                      {cs}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
                             </div>
-                            <div>
-                              <label className="block text-xs font-semibold text-stone-700 mb-1">
-                                Advisory Section (Optional)
-                              </label>
-                              <input
-                                type="text"
-                                value={newAdviserSection}
-                                onChange={(e) => setNewAdviserSection(e.target.value)}
-                                placeholder="e.g. SAMPAGUITA"
-                                className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
-                              />
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  Educational Attainment
+                                </label>
+                                <input
+                                  type="text"
+                                  value={newEducationalAttainment}
+                                  onChange={(e) =>
+                                    setNewEducationalAttainment(e.target.value)
+                                  }
+                                  placeholder="e.g. MAED-ELT (CAR) / BSED"
+                                  className="w-full px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  Position
+                                </label>
+                                <input
+                                  type="text"
+                                  value={newPosition}
+                                  onChange={(e) => setNewPosition(e.target.value)}
+                                  placeholder="e.g. Teacher I / Teacher III / Master Teacher I"
+                                  className="w-full px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  IPCRF School Year
+                                </label>
+                                <input
+                                  type="text"
+                                  value={newIpcrfSchoolYear}
+                                  onChange={(e) =>
+                                    setNewIpcrfSchoolYear(e.target.value)
+                                  }
+                                  placeholder="e.g. SY 2025-2026"
+                                  className="w-full px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  IPCRF Adjectival Rating in Last Years
+                                </label>
+                                <select
+                                  value={newIpcrfRating}
+                                  onChange={(e) => setNewIpcrfRating(e.target.value)}
+                                  className="w-full px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                                >
+                                  {IPCRF_RATING_OPTIONS.map((rating) => (
+                                    <option key={rating} value={rating}>
+                                      {rating}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 border-t border-stone-200">
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  Advisory Grade (Optional)
+                                </label>
+                                <select
+                                  value={newAdviserGrade}
+                                  onChange={(e) => setNewAdviserGrade(e.target.value)}
+                                  className="w-full px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                                >
+                                  <option value="Grade 7">Grade 7</option>
+                                  <option value="Grade 8">Grade 8</option>
+                                  <option value="Grade 9">Grade 9</option>
+                                  <option value="Grade 10">Grade 10</option>
+                                  <option value="Grade 11">Grade 11</option>
+                                  <option value="Grade 12">Grade 12</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                                  Advisory Section (Optional)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={newAdviserSection}
+                                  onChange={(e) =>
+                                    setNewAdviserSection(e.target.value)
+                                  }
+                                  placeholder="e.g. SAMPAGUITA"
+                                  className="w-full px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                                />
+                              </div>
                             </div>
                           </div>
                         </>

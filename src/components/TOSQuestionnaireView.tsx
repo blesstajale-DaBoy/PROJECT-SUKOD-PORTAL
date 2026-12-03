@@ -32,7 +32,17 @@ import {
   parseQuestionnaireSpreadsheetBuffer,
   parseTOSSpreadsheetBuffer,
 } from '../utils/excelService';
-import { inferDepartmentFromGrade } from '../utils/calculations';
+import {
+  formatSubjectDisplayTitle,
+  inferDepartmentFromGrade,
+} from '../utils/calculations';
+import {
+  buildTOSEntriesFromQuestions,
+  extractTextFromLocalFile,
+  parseQuestionnaireTextLocally,
+  parseTOSTextLocally,
+  safeParseJsonResponse,
+} from '../utils/documentParsers';
 
 interface TOSQuestionnaireViewProps {
   initialSubTab?: 'manual' | 'upload';
@@ -275,27 +285,69 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         }
       }
 
-      const fileBase64 = await fileToBase64(file);
-      const res = await fetch('/api/parse-tos', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileBase64,
-          mimeType: file.type,
-          fileName: file.name,
-          subjectHeader,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not parse TOS document.');
-      if (!data.entries || data.entries.length === 0) {
-        throw new Error('No TOS competencies or item placements were detected in that file.');
+      // Extract plain text locally for .docx / .txt / .md so it can be sent cleanly or used as fallback
+      const localText = await extractTextFromLocalFile(file).catch(() => '');
+
+      const fileBase64 = localText ? undefined : await fileToBase64(file);
+      let serverEntries: TOSEntry[] = [];
+      let serverFileName = file.name;
+      let serverErr = '';
+
+      try {
+        const res = await fetch('/api/parse-tos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileBase64,
+            textContent: localText || undefined,
+            mimeType: file.type,
+            fileName: file.name,
+            subjectHeader,
+          }),
+        });
+        const parsed = await safeParseJsonResponse<{
+          entries?: TOSEntry[];
+          fileName?: string;
+          error?: string;
+        }>(res);
+        if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
+          serverEntries = parsed.data.entries;
+          serverFileName = parsed.data.fileName || file.name;
+        } else {
+          serverErr = parsed.errorText || 'Could not parse TOS document on server.';
+        }
+      } catch {
+        serverErr = 'Document extraction server is currently unreachable.';
       }
-      upsertPackage({
-        tosEntries: data.entries as TOSEntry[],
-        tosSourceName: data.fileName || file.name,
-      });
-      setTosSuccess(`Extracted ${data.entries.length} learning competencies from ${file.name}.`);
+
+      if (serverEntries.length > 0) {
+        upsertPackage({
+          tosEntries: serverEntries,
+          tosSourceName: serverFileName,
+        });
+        setTosSuccess(`Extracted ${serverEntries.length} learning competencies from ${file.name}.`);
+        return;
+      }
+
+      // Automatic local parser fallback (works offline & in live publish for .docx / .txt / .md)
+      if (localText) {
+        const localEntries = parseTOSTextLocally(localText);
+        if (localEntries.length > 0) {
+          upsertPackage({
+            tosEntries: localEntries,
+            tosSourceName: file.name,
+          });
+          setTosSuccess(
+            `Generated ${localEntries.length} TOS learning competencies from ${file.name}.`
+          );
+          return;
+        }
+      }
+
+      throw new Error(
+        serverErr ||
+          'No TOS competencies or item placements were detected in that file. Try uploading an Excel (.xlsx), Word (.docx), or text TOS file.'
+      );
     } catch (err) {
       setTosError(err instanceof Error ? err.message : 'Failed to process TOS file.');
     } finally {
@@ -316,12 +368,21 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ googleUrl: tosGoogleUrl.trim() }),
         });
-        const fetched = await fetchRes.json();
-        if (!fetchRes.ok) throw new Error(fetched.error || 'Failed to read Google Sheet.');
-        const buffer = base64ToArrayBuffer(fetched.fileBase64);
+        const fetchedParsed = await safeParseJsonResponse<{
+          fileBase64?: string;
+          fileName?: string;
+          error?: string;
+        }>(fetchRes);
+        if (!fetchedParsed.ok || !fetchedParsed.data?.fileBase64) {
+          throw new Error(fetchedParsed.errorText || 'Failed to read Google Sheet.');
+        }
+        const buffer = base64ToArrayBuffer(fetchedParsed.data.fileBase64);
         const entries = parseTOSSpreadsheetBuffer(buffer);
         if (entries.length > 0) {
-          upsertPackage({ tosEntries: entries, tosSourceName: fetched.fileName });
+          upsertPackage({
+            tosEntries: entries,
+            tosSourceName: fetchedParsed.data.fileName || 'Google Sheet TOS',
+          });
           setTosSuccess(`Imported ${entries.length} TOS competencies from Google Sheets.`);
           setTosGoogleUrl('');
           setTosLoading(false);
@@ -337,16 +398,22 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           subjectHeader,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to parse TOS from Google link.');
-      if (!data.entries || data.entries.length === 0) {
+      const parsed = await safeParseJsonResponse<{
+        entries?: TOSEntry[];
+        fileName?: string;
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        throw new Error(parsed.errorText || 'Failed to parse TOS from Google link.');
+      }
+      if (!parsed.data?.entries || parsed.data.entries.length === 0) {
         throw new Error('No competencies or item numbers were detected in that Google document.');
       }
       upsertPackage({
-        tosEntries: data.entries as TOSEntry[],
-        tosSourceName: data.fileName || 'Google Link TOS',
+        tosEntries: parsed.data.entries,
+        tosSourceName: parsed.data.fileName || 'Google Link TOS',
       });
-      setTosSuccess(`Extracted ${data.entries.length} TOS competencies from Google link.`);
+      setTosSuccess(`Extracted ${parsed.data.entries.length} TOS competencies from Google link.`);
       setTosGoogleUrl('');
     } catch (err) {
       setTosError(err instanceof Error ? err.message : 'Failed to import TOS from Google link.');
@@ -366,40 +433,110 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         const buffer = await file.arrayBuffer();
         const questions = parseQuestionnaireSpreadsheetBuffer(buffer);
         if (questions.length > 0) {
-          upsertPackage({ questions, questionnaireSourceName: file.name });
+          const autoTos =
+            currentTos.length === 0 ? buildTOSEntriesFromQuestions(questions) : currentTos;
+          upsertPackage({
+            questions,
+            questionnaireSourceName: file.name,
+            ...(currentTos.length === 0 && autoTos.length > 0
+              ? { tosEntries: autoTos, tosSourceName: `Auto-generated from ${file.name}` }
+              : {}),
+          });
           setQSuccess(
-            `Auto-generated ${questions.length} exam questions from ${file.name} (original item sequence preserved for Item Analysis).`
+            `Auto-generated ${questions.length} exam questions from ${file.name}${
+              currentTos.length === 0 && autoTos.length > 0
+                ? ` and ${autoTos.length} TOS competencies`
+                : ''
+            } (original item sequence preserved for Item Analysis).`
           );
           setQLoading(false);
           return;
         }
       }
 
-      const fileBase64 = await fileToBase64(file);
-      const res = await fetch('/api/parse-questionnaire', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileBase64,
-          mimeType: file.type,
-          fileName: file.name,
-          subjectHeader,
-          tosEntries: currentTos,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not generate questions from uploaded questionnaire.');
+      // Extract text locally for .docx / .txt / .md so payload stays small and offline fallback is instant
+      const localText = await extractTextFromLocalFile(file).catch(() => '');
+      const fileBase64 = localText ? undefined : await fileToBase64(file);
+
+      let serverQuestions: ExamQuestion[] = [];
+      let serverFileName = file.name;
+      let serverErr = '';
+
+      try {
+        const res = await fetch('/api/parse-questionnaire', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileBase64,
+            textContent: localText || undefined,
+            mimeType: file.type,
+            fileName: file.name,
+            subjectHeader,
+            tosEntries: currentTos,
+          }),
+        });
+        const parsed = await safeParseJsonResponse<{
+          questions?: ExamQuestion[];
+          fileName?: string;
+          error?: string;
+        }>(res);
+        if (parsed.ok && parsed.data?.questions && parsed.data.questions.length > 0) {
+          serverQuestions = parsed.data.questions;
+          serverFileName = parsed.data.fileName || file.name;
+        } else {
+          serverErr = parsed.errorText || 'Could not generate questions from uploaded questionnaire.';
+        }
+      } catch {
+        serverErr = 'Document extraction server is currently unreachable.';
       }
-      if (!data.questions || data.questions.length === 0) {
-        throw new Error('No exam questions were detected in that file.');
+
+      if (serverQuestions.length > 0) {
+        const autoTos =
+          currentTos.length === 0 ? buildTOSEntriesFromQuestions(serverQuestions) : currentTos;
+        upsertPackage({
+          questions: serverQuestions,
+          questionnaireSourceName: serverFileName,
+          ...(currentTos.length === 0 && autoTos.length > 0
+            ? { tosEntries: autoTos, tosSourceName: `Auto-generated from ${serverFileName}` }
+            : {}),
+        });
+        setQSuccess(
+          `Auto-generated ${serverQuestions.length} exam questions from ${file.name}${
+            currentTos.length === 0 && autoTos.length > 0
+              ? ` and ${autoTos.length} TOS competencies`
+              : ''
+          } (original sequence preserved for Item Analysis).`
+        );
+        return;
       }
-      upsertPackage({
-        questions: data.questions as ExamQuestion[],
-        questionnaireSourceName: data.fileName || file.name,
-      });
-      setQSuccess(
-        `Auto-generated ${data.questions.length} exam questions from ${file.name} (original sequence preserved for Item Analysis).`
+
+      // Automatic local fallback parser for .docx / .txt / .md
+      if (localText) {
+        const localQuestions = parseQuestionnaireTextLocally(localText, currentTos);
+        if (localQuestions.length > 0) {
+          const autoTos =
+            currentTos.length === 0 ? buildTOSEntriesFromQuestions(localQuestions) : currentTos;
+          upsertPackage({
+            questions: localQuestions,
+            questionnaireSourceName: file.name,
+            ...(currentTos.length === 0 && autoTos.length > 0
+              ? { tosEntries: autoTos, tosSourceName: `Auto-generated from ${file.name}` }
+              : {}),
+          });
+          setQSuccess(
+            `Auto-generated ${localQuestions.length} exam questions from ${file.name}${
+              currentTos.length === 0 && autoTos.length > 0
+                ? ` and ${autoTos.length} TOS competencies`
+                : ''
+            } (original sequence preserved for Item Analysis).`
+          );
+          return;
+        }
+      }
+
+      throw new Error(
+        serverErr ||
+          'No exam questions were detected in that file. Try uploading a Word (.docx), Excel (.xlsx), or text questionnaire with numbered items (1., 2., 3.) and choices (A., B., C., D.).'
       );
     } catch (err) {
       setQError(err instanceof Error ? err.message : 'Failed to generate questions from file.');
@@ -421,12 +558,26 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ googleUrl: qGoogleUrl.trim() }),
         });
-        const fetched = await fetchRes.json();
-        if (!fetchRes.ok) throw new Error(fetched.error || 'Failed to read Google Sheet.');
-        const buffer = base64ToArrayBuffer(fetched.fileBase64);
+        const fetchedParsed = await safeParseJsonResponse<{
+          fileBase64?: string;
+          fileName?: string;
+          error?: string;
+        }>(fetchRes);
+        if (!fetchedParsed.ok || !fetchedParsed.data?.fileBase64) {
+          throw new Error(fetchedParsed.errorText || 'Failed to read Google Sheet.');
+        }
+        const buffer = base64ToArrayBuffer(fetchedParsed.data.fileBase64);
         const questions = parseQuestionnaireSpreadsheetBuffer(buffer);
         if (questions.length > 0) {
-          upsertPackage({ questions, questionnaireSourceName: fetched.fileName });
+          const autoTos =
+            currentTos.length === 0 ? buildTOSEntriesFromQuestions(questions) : currentTos;
+          upsertPackage({
+            questions,
+            questionnaireSourceName: fetchedParsed.data.fileName || 'Google Sheet Questionnaire',
+            ...(currentTos.length === 0 && autoTos.length > 0
+              ? { tosEntries: autoTos, tosSourceName: 'Auto-generated from Google Sheets' }
+              : {}),
+          });
           setQSuccess(
             `Auto-generated ${questions.length} exam questions from Google Sheets.`
           );
@@ -445,17 +596,28 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
           tosEntries: currentTos,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to extract questions from Google link.');
-      if (!data.questions || data.questions.length === 0) {
+      const parsed = await safeParseJsonResponse<{
+        questions?: ExamQuestion[];
+        fileName?: string;
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        throw new Error(parsed.errorText || 'Failed to extract questions from Google link.');
+      }
+      if (!parsed.data?.questions || parsed.data.questions.length === 0) {
         throw new Error('No questions were detected in that Google document.');
       }
+      const autoTos =
+        currentTos.length === 0 ? buildTOSEntriesFromQuestions(parsed.data.questions) : currentTos;
       upsertPackage({
-        questions: data.questions as ExamQuestion[],
-        questionnaireSourceName: data.fileName || 'Google Link Questionnaire',
+        questions: parsed.data.questions,
+        questionnaireSourceName: parsed.data.fileName || 'Google Link Questionnaire',
+        ...(currentTos.length === 0 && autoTos.length > 0
+          ? { tosEntries: autoTos, tosSourceName: 'Auto-generated from Google link' }
+          : {}),
       });
       setQSuccess(
-        `Auto-generated ${data.questions.length} exam questions from Google link.`
+        `Auto-generated ${parsed.data.questions.length} exam questions from Google link.`
       );
       setQGoogleUrl('');
     } catch (err) {
@@ -502,15 +664,11 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
             Create &amp; Upload Test Questionnaire + TOS
           </h1>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-stone-500">
-            <span>{subjectHeader}</span>
+            <span className="font-semibold text-[#661224]">
+              {formatSubjectDisplayTitle(subjectHeader, department, shsCategory)}
+            </span>
             <span aria-hidden="true">·</span>
             <span>{department}</span>
-            {shsCategory && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span>{shsCategory}</span>
-              </>
-            )}
             <span aria-hidden="true">·</span>
             <span>{term}</span>
           </div>
