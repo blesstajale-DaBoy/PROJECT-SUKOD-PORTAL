@@ -116,6 +116,7 @@ export interface RawUploadedMetrics {
   totalNPct?: number;
   pScore?: number;
   skewness?: number;
+  consolidatedOverride?: boolean;
 }
 
 export interface ItemPerformanceStat {
@@ -336,6 +337,7 @@ export interface TOSEntry {
 export interface ExamQuestion {
   id: string;
   itemNumber: number; // Permanent original sequence used for Item Analysis
+  originalQuestionNumber?: number; // Permanent alias matching original document item #
   questionText: string;
   choices: {
     A: string;
@@ -345,6 +347,29 @@ export interface ExamQuestion {
   };
   correctAnswer: 'A' | 'B' | 'C' | 'D';
   competency?: string;
+  competencyCode?: string;
+  cognitiveLevel?: string;
+  tosMatched?: boolean;
+  answerVerified?: boolean;
+  uncertainOcr?: boolean;
+  rawSourceSnippet?: string;
+  verificationStatus?: 'approved' | 'needs_review';
+  points?: number;
+}
+
+export interface PackageImportMetadata {
+  questionnaireSourceMethod?: 'Local Upload' | 'Google Drive' | 'Google Link' | 'Manual' | 'Live Preview';
+  tosSourceMethod?: 'Local Upload' | 'Google Drive' | 'Google Link' | 'Manual';
+  extractionMode?: 'deterministic' | 'ocr_vision' | 'hybrid';
+  approvalStatus?: 'pending_review' | 'approved';
+  importedBy?: string;
+  importedAt?: string;
+  extractedCount?: number;
+  tosMatchedCount?: number;
+  missingItemCount?: number;
+  unverifiedAnswerCount?: number;
+  uncertainOcrCount?: number;
+  duplicateWarning?: boolean;
 }
 
 export interface SubjectExamPackage {
@@ -355,11 +380,16 @@ export interface SubjectExamPackage {
   gradeLevel: string;
   shsCategory?: SHSSubjectCategory;
   term: TermOption;
+  examTitle?: string;
+  examInstructions?: string;
   tosEntries: TOSEntry[];
   tosSourceName?: string;
   questions: ExamQuestion[];
   targetItemCount?: number;
   questionnaireSourceName?: string;
+  sourceFingerprint?: string;
+  tosSourceFingerprint?: string;
+  importMetadata?: PackageImportMetadata;
   updatedAt: string;
 }
 
@@ -398,3 +428,15 @@ export interface CompetencyAnalysisRow {
   developingItems: number[];
   lmcItems: number[];
 }
+
+export interface PortalBannerConfig {
+  url: string;
+  sourceType: 'local' | 'google';
+  sourceName: string;
+  googleUrl?: string;
+  altText?: string;
+  width?: number;
+  height?: number;
+  updatedAt: string;
+}
+

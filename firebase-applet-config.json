@@ -3,10 +3,10 @@
   "appId": "1:705190599260:web:db7a9b7fea9127ed0ba499",
   "apiKey": "AIzaSyAULXV2psiPDcP_sd7vKOmQakgMj93b3eY",
   "authDomain": "quantum-tempest-jc70r.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-sukodportalbarob-716eef62-e7ac-4f64-b3b9-abf28e00ba54",
   "storageBucket": "quantum-tempest-jc70r.firebasestorage.app",
   "messagingSenderId": "705190599260",
   "measurementId": "",
   "oAuthClientId": "705190599260-ganuuh36fmftss34n5o2kag21g311vsg.apps.googleusercontent.com",
+  "firestoreDatabaseId": "ai-studio-sukodportalbarob-716eef62-e7ac-4f64-b3b9-abf28e00ba54",
   "recaptchaSiteKey": ""
 }

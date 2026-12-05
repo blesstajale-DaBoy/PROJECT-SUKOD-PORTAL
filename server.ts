@@ -11,9 +11,327 @@ import * as XLSX from 'xlsx';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   extractDocxTextFromBuffer,
+  extractExamHeaderMetadata,
   parseQuestionnaireTextLocally,
   parseTOSTextLocally,
 } from './src/utils/documentParsers.ts';
+
+function getServerGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+    },
+  });
+}
+
+async function runVerbatimOcrQuestionnaire(params: {
+  parts: Array<{ inlineData: { mimeType: string; data: string } }>;
+  pageRangeLabel?: string;
+  subjectHeader?: string;
+}): Promise<{
+  examTitle: string;
+  examInstructions: string;
+  questions: Array<{
+    id: string;
+    itemNumber: number;
+    originalQuestionNumber: number;
+    questionText: string;
+    choices: { A: string; B: string; C: string; D: string };
+    correctAnswer: 'A' | 'B' | 'C' | 'D';
+    answerVerified: boolean;
+    uncertainOcr: boolean;
+    verificationStatus: 'approved' | 'needs_review';
+    competency: string;
+    rawSourceSnippet: string;
+  }>;
+  rawTranscript: string;
+}> {
+  const ai = getServerGeminiClient();
+  if (!ai) {
+    throw new Error(
+      'Scanned image/PDF OCR requires GEMINI_API_KEY on the server. Alternatively, upload a text-based PDF, Word (.docx / .doc), Excel (.xlsx), or Google Docs file for instant deterministic extraction.'
+    );
+  }
+
+  const systemInstruction = [
+    'You are a strict verbatim OCR transcription engine for school examination questionnaires.',
+    'CRITICAL PRESERVATION RULES — NEVER VIOLATE THESE:',
+    '1. Transcribe every question number, question stem, and choices A, B, C, D EXACTLY word-for-word, punctuation-for-punctuation as printed in the image/PDF.',
+    '2. NEVER rewrite, paraphrase, improve grammar, shorten, summarize, translate, or invent questions or choices.',
+    '3. Keep the EXACT printed question number (itemNumber) from the document. Do NOT renumber items.',
+    '4. If a choice is blank or missing in the scan, return an empty string "" — NEVER invent filler choices.',
+    '5. Set answerDetected=true ONLY if an explicit answer key, circled letter, underline, check mark, or asterisk clearly marks the correct answer in the document. Otherwise set answerDetected=false and correctAnswer="A". NEVER guess or solve questions to infer answers.',
+    '6. Set uncertain=true if any word, symbol, equation, or letter in that item is blurry, cut off, or partially illegible so the teacher can verify it.',
+    '7. Also transcribe any printed exam title and general directions/instructions verbatim (empty string if none on these pages).',
+  ].join('\n');
+
+  const prompt = [
+    `Transcribe verbatim all examination questions visible in the attached scanned document${
+      params.pageRangeLabel ? ` (${params.pageRangeLabel})` : ''
+    }${params.subjectHeader ? ` for ${params.subjectHeader}` : ''}.`,
+    'Preserve exact wording, math notation, punctuation, original item numbering, and A/B/C/D options without altering anything.',
+  ].join(' ');
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      examTitle: { type: Type.STRING },
+      examInstructions: { type: Type.STRING },
+      rawTranscript: { type: Type.STRING },
+      questions: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            itemNumber: { type: Type.INTEGER },
+            questionText: { type: Type.STRING },
+            choiceA: { type: Type.STRING },
+            choiceB: { type: Type.STRING },
+            choiceC: { type: Type.STRING },
+            choiceD: { type: Type.STRING },
+            correctAnswer: { type: Type.STRING },
+            answerDetected: { type: Type.BOOLEAN },
+            uncertain: { type: Type.BOOLEAN },
+          },
+          required: [
+            'itemNumber',
+            'questionText',
+            'choiceA',
+            'choiceB',
+            'choiceC',
+            'choiceD',
+            'answerDetected',
+            'uncertain',
+          ],
+        },
+      },
+    },
+    required: ['questions'],
+  };
+
+  const modelsToTry: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+  ];
+
+  let lastErr: unknown = null;
+  for (const candidate of modelsToTry) {
+    try {
+      const response = await ai.models.generateContent({
+        model: candidate.model,
+        contents: [
+          {
+            role: 'user',
+            parts: [...params.parts, { text: prompt }],
+          },
+        ],
+        config: {
+          systemInstruction,
+          temperature: 0,
+          thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+      const text = response.text?.trim() || '';
+      if (!text) continue;
+      const parsed = JSON.parse(text) as {
+        examTitle?: string;
+        examInstructions?: string;
+        rawTranscript?: string;
+        questions?: Array<{
+          itemNumber?: number;
+          questionText?: string;
+          choiceA?: string;
+          choiceB?: string;
+          choiceC?: string;
+          choiceD?: string;
+          correctAnswer?: string;
+          answerDetected?: boolean;
+          uncertain?: boolean;
+        }>;
+      };
+      const items = (parsed.questions || [])
+        .filter((q) => typeof q.questionText === 'string' && q.questionText.trim().length > 0)
+        .map((q, idx) => {
+          const itemNum =
+            typeof q.itemNumber === 'number' && Number.isFinite(q.itemNumber) && q.itemNumber > 0
+              ? Math.round(q.itemNumber)
+              : idx + 1;
+          const rawAns = String(q.correctAnswer || '')
+            .trim()
+            .toUpperCase();
+          const validAns: 'A' | 'B' | 'C' | 'D' =
+            rawAns === 'A' || rawAns === 'B' || rawAns === 'C' || rawAns === 'D' ? rawAns : 'A';
+          const verified = Boolean(q.answerDetected) && ['A', 'B', 'C', 'D'].includes(rawAns);
+          const uncertain = Boolean(q.uncertain);
+          const stem = String(q.questionText || '').trim();
+          const cA = String(q.choiceA || '').trim();
+          const cB = String(q.choiceB || '').trim();
+          const cC = String(q.choiceC || '').trim();
+          const cD = String(q.choiceD || '').trim();
+          return {
+            id: `q-ocr-${Date.now()}-${itemNum}-${idx}`,
+            itemNumber: itemNum,
+            originalQuestionNumber: itemNum,
+            questionText: stem,
+            choices: { A: cA, B: cB, C: cC, D: cD },
+            correctAnswer: validAns,
+            answerVerified: verified,
+            uncertainOcr: uncertain,
+            verificationStatus: (verified && !uncertain ? 'approved' : 'needs_review') as
+              | 'approved'
+              | 'needs_review',
+            competency: '',
+            rawSourceSnippet: `${itemNum}. ${stem}\nA. ${cA}\nB. ${cB}\nC. ${cC}\nD. ${cD}`.slice(
+              0,
+              600
+            ),
+          };
+        });
+      return {
+        examTitle: String(parsed.examTitle || '').trim().slice(0, 200),
+        examInstructions: String(parsed.examInstructions || '').trim().slice(0, 2000),
+        questions: items,
+        rawTranscript: String(parsed.rawTranscript || '').trim().slice(0, 30000),
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw new Error(
+    lastErr instanceof Error
+      ? `Scanned OCR transcription failed: ${lastErr.message}`
+      : 'Scanned OCR transcription failed. Try uploading a clearer scan or a Word (.docx) / text-based PDF.'
+  );
+}
+
+async function runVerbatimOcrTos(params: {
+  parts: Array<{ inlineData: { mimeType: string; data: string } }>;
+  subjectHeader?: string;
+}): Promise<
+  Array<{
+    id: string;
+    competencyCode: string;
+    competency: string;
+    itemNumbers: number[];
+    cognitiveLevel: string;
+  }>
+> {
+  const ai = getServerGeminiClient();
+  if (!ai) {
+    throw new Error(
+      'Scanned TOS OCR requires GEMINI_API_KEY on the server. Alternatively, upload an Excel (.xlsx), Word (.docx), or text-based PDF TOS.'
+    );
+  }
+
+  const systemInstruction = [
+    'You are a strict verbatim OCR transcription engine for DepEd Tables of Specifications (TOS).',
+    'Transcribe each TOS row exactly as printed without inventing competencies, codes, or item numbers.',
+    'Expand item ranges like "1-5" into exact integer arrays [1, 2, 3, 4, 5].',
+    'Only include item numbers explicitly printed for each competency row.',
+  ].join('\n');
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      entries: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            competencyCode: { type: Type.STRING },
+            competency: { type: Type.STRING },
+            cognitiveLevel: { type: Type.STRING },
+            itemNumbers: {
+              type: Type.ARRAY,
+              items: { type: Type.INTEGER },
+            },
+          },
+          required: ['competency', 'itemNumbers'],
+        },
+      },
+    },
+    required: ['entries'],
+  };
+
+  const modelsToTry: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+  ];
+
+  let lastErr: unknown = null;
+  for (const candidate of modelsToTry) {
+    try {
+      const response = await ai.models.generateContent({
+        model: candidate.model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              ...params.parts,
+              {
+                text: `Extract every Table of Specifications (TOS) competency row, competency code, cognitive level, and exact item placement numbers verbatim${
+                  params.subjectHeader ? ` for ${params.subjectHeader}` : ''
+                }.`,
+              },
+            ],
+          },
+        ],
+        config: {
+          systemInstruction,
+          temperature: 0,
+          thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+      const text = response.text?.trim() || '';
+      if (!text) continue;
+      const parsed = JSON.parse(text) as {
+        entries?: Array<{
+          competencyCode?: string;
+          competency?: string;
+          cognitiveLevel?: string;
+          itemNumbers?: number[];
+        }>;
+      };
+      return (parsed.entries || [])
+        .filter(
+          (e) =>
+            typeof e.competency === 'string' &&
+            e.competency.trim().length > 0 &&
+            Array.isArray(e.itemNumbers) &&
+            e.itemNumbers.length > 0
+        )
+        .map((e, idx) => ({
+          id: `tos-ocr-${Date.now()}-${idx}`,
+          competencyCode: String(e.competencyCode || '').trim(),
+          competency: String(e.competency || '').trim(),
+          cognitiveLevel: String(e.cognitiveLevel || 'Understanding').trim() || 'Understanding',
+          itemNumbers: Array.from(
+            new Set(
+              (e.itemNumbers || [])
+                .map((n) => Math.round(Number(n)))
+                .filter((n) => Number.isFinite(n) && n > 0 && n <= 300)
+            )
+          ).sort((a, b) => a - b),
+        }));
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw new Error(
+    lastErr instanceof Error
+      ? `Scanned TOS OCR failed: ${lastErr.message}`
+      : 'Scanned TOS OCR failed. Please upload an Excel (.xlsx), Word (.docx), or clearer scan.'
+  );
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -622,48 +940,6 @@ async function fetchValidatedGoogleFile(
   );
 }
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets to enable automatic extraction from unstructured documents.'
-    );
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
-function safeParseGeminiJson<T>(rawText: string | undefined): T {
-  const cleaned = (rawText ?? '')
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  if (!cleaned) {
-    throw new Error('The AI document parser returned an empty response. Please try again.');
-  }
-
-  try {
-    return JSON.parse(cleaned) as T;
-  } catch {
-    const firstBrace = cleaned.indexOf('{');
-    const lastBrace = cleaned.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
-    }
-    throw new Error(
-      'Could not structure the document content into valid JSON. Try uploading a .docx, .xlsx, or clear PDF file.'
-    );
-  }
-}
-
 function extractExcelBufferToText(buffer: Buffer): string {
   const wb = XLSX.read(buffer, { type: 'buffer' });
   const parts: string[] = [];
@@ -689,16 +965,149 @@ function extractExcelBufferToText(buffer: Buffer): string {
   return parts.join('\n\n').trim();
 }
 
-async function prepareDocumentForGemini(payload: {
+function extractBearerTokenFromReq(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return null;
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match?.[1]?.trim() || null;
+}
+
+function extractDriveIdFromUrlOrId(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (/^[a-zA-Z0-9_-]{20,}$/.test(trimmed)) return trimmed;
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProto);
+    const m =
+      parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
+      parsed.pathname.match(/\/document\/d\/([a-zA-Z0-9_-]+)/) ||
+      parsed.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/) ||
+      parsed.pathname.match(/\/presentation\/d\/([a-zA-Z0-9_-]+)/) ||
+      parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]+)/);
+    if (m?.[1]) return m[1];
+    const idParam = parsed.searchParams.get('id');
+    if (idParam && /^[a-zA-Z0-9_-]{10,}$/.test(idParam)) return idParam;
+  } catch {
+    const m =
+      trimmed.match(/\/d\/([a-zA-Z0-9_-]{10,})/) ||
+      trimmed.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
+
+async function fetchGoogleDriveWithBearerToken(
+  googleUrlOrId: string,
+  bearerToken: string
+): Promise<{ buffer: Buffer; mimeType: string; fileName: string }> {
+  const fileId = extractDriveIdFromUrlOrId(googleUrlOrId);
+  if (!fileId) {
+    throw new Error('Could not extract a Google Drive file ID from that link.');
+  }
+
+  const metaRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}?fields=id,name,mimeType,size&supportsAllDrives=true`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${bearerToken}` },
+    }
+  );
+  if (!metaRes.ok) {
+    throw new Error(`Google Drive API metadata lookup failed (HTTP ${metaRes.status}).`);
+  }
+  const meta = (await metaRes.json()) as { name?: string; mimeType?: string };
+  const origName = meta.name || `Google_Drive_${fileId.slice(0, 8)}`;
+  const origMime = (meta.mimeType || '').toLowerCase();
+
+  let downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+    fileId
+  )}?alt=media&supportsAllDrives=true`;
+  let resolvedMime = origMime || 'application/octet-stream';
+  let resolvedName = origName;
+
+  if (origMime === 'application/vnd.google-apps.document') {
+    resolvedMime =
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    resolvedName = origName.toLowerCase().endsWith('.docx') ? origName : `${origName}.docx`;
+    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}/export?mimeType=${encodeURIComponent(resolvedMime)}`;
+  } else if (origMime === 'application/vnd.google-apps.spreadsheet') {
+    resolvedMime =
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    resolvedName = origName.toLowerCase().endsWith('.xlsx') ? origName : `${origName}.xlsx`;
+    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}/export?mimeType=${encodeURIComponent(resolvedMime)}`;
+  } else if (origMime === 'application/vnd.google-apps.presentation') {
+    resolvedMime = 'text/plain';
+    resolvedName = `${origName}.txt`;
+    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}/export?mimeType=${encodeURIComponent(resolvedMime)}`;
+  }
+
+  const fileRes = await fetch(downloadUrl, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${bearerToken}` },
+  });
+  if (!fileRes.ok) {
+    throw new Error(`Google Drive API download failed (HTTP ${fileRes.status}).`);
+  }
+  const ab = await fileRes.arrayBuffer();
+  const buffer = Buffer.from(ab);
+  if (buffer.byteLength === 0) {
+    throw new Error('The Google Drive file is empty.');
+  }
+  if (buffer.byteLength > MAX_UPLOAD_BYTES) {
+    throw new Error('The Google Drive file exceeds the 18 MB limit.');
+  }
+
+  return {
+    buffer,
+    mimeType: fileRes.headers.get('content-type') || resolvedMime,
+    fileName: resolvedName,
+  };
+}
+
+function extractReadableTextFromLegacyDoc(buffer: Buffer): string {
+  // Legacy Word 97-2003 (.doc) stores text in either UTF-16LE or ASCII/Latin1 runs inside the OLE binary stream.
+  const utf16Runs: string[] = [];
+  const utf16Text = buffer.toString('utf16le');
+  const uMatches = utf16Text.match(/[\x20-\x7E\r\n\t]{16,}/g);
+  if (uMatches) {
+    for (const seg of uMatches) {
+      const clean = seg.replace(/\s+/g, ' ').trim();
+      if (clean.length >= 16 && /[a-zA-Z]{3,}/.test(clean)) {
+        utf16Runs.push(clean);
+      }
+    }
+  }
+  if (utf16Runs.join('\n').length >= 120) {
+    return utf16Runs.join('\n').slice(0, 45000);
+  }
+  const latinText = buffer.toString('latin1');
+  const lMatches = latinText.match(/[\x20-\x7E\r\n\t]{16,}/g) || [];
+  return lMatches
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter((s) => s.length >= 16 && /[a-zA-Z]{3,}/.test(s) && !/^Root Entry|WordDocument|CompObj/i.test(s))
+    .join('\n')
+    .slice(0, 45000);
+}
+
+async function extractDocumentTextVerbatim(payload: {
   fileBase64?: string;
   mimeType?: string;
   fileName?: string;
   textContent?: string;
   googleUrl?: string;
+  bearerToken?: string | null;
 }): Promise<{
-  extractedText?: string;
-  inlinePart?: { inlineData: { mimeType: string; data: string } };
+  extractedText: string;
   resolvedFileName: string;
+  inlinePart?: { mimeType: string; data: string };
 }> {
   let buffer: Buffer | null = null;
   let mimeType = (payload.mimeType || '').toLowerCase();
@@ -712,10 +1121,27 @@ async function prepareDocumentForGemini(payload: {
   }
 
   if (payload.googleUrl && payload.googleUrl.trim()) {
-    const fetched = await fetchValidatedGoogleFile(payload.googleUrl, 'text');
-    buffer = fetched.buffer;
-    mimeType = fetched.mimeType.toLowerCase();
-    resolvedFileName = fetched.fileName;
+    if (payload.bearerToken) {
+      try {
+        const fetched = await fetchGoogleDriveWithBearerToken(
+          payload.googleUrl,
+          payload.bearerToken
+        );
+        buffer = fetched.buffer;
+        mimeType = fetched.mimeType.toLowerCase();
+        resolvedFileName = fetched.fileName;
+      } catch {
+        const fetched = await fetchValidatedGoogleFile(payload.googleUrl, 'text');
+        buffer = fetched.buffer;
+        mimeType = fetched.mimeType.toLowerCase();
+        resolvedFileName = fetched.fileName;
+      }
+    } else {
+      const fetched = await fetchValidatedGoogleFile(payload.googleUrl, 'text');
+      buffer = fetched.buffer;
+      mimeType = fetched.mimeType.toLowerCase();
+      resolvedFileName = fetched.fileName;
+    }
   } else if (payload.fileBase64) {
     buffer = Buffer.from(payload.fileBase64, 'base64');
     if (buffer.byteLength > MAX_UPLOAD_BYTES) {
@@ -754,7 +1180,6 @@ async function prepareDocumentForGemini(payload: {
     buffer[2] === 0x11 &&
     buffer[3] === 0xe0;
 
-  // Detect ZIP-based Office formats accurately even when Google Drive omits file extensions
   const zipSignatureProbe = isZipArchive
     ? buffer.subarray(0, Math.min(buffer.byteLength, 65536)).toString('latin1')
     : '';
@@ -805,31 +1230,45 @@ async function prepareDocumentForGemini(payload: {
     };
   }
 
-  // PDF or Image -> send directly as multimodal inlineData to Gemini
+  // Legacy Word 97-2003 (.doc) verbatim text extraction
   if (
-    isPdfMagic ||
-    mimeType === 'application/pdf' ||
-    lowerName.endsWith('.pdf') ||
-    isPngMagic ||
-    isJpegMagic ||
-    mimeType.startsWith('image/')
+    (isOleSpreadsheet && (lowerName.endsWith('.doc') || mimeType === 'application/msword')) ||
+    (lowerName.endsWith('.doc') && !looksLikeDocx)
   ) {
-    const safeMime =
-      isPdfMagic || lowerName.endsWith('.pdf')
-        ? 'application/pdf'
-        : isPngMagic
-        ? 'image/png'
-        : isJpegMagic
-        ? 'image/jpeg'
-        : mimeType || 'image/png';
+    const legacyText = extractReadableTextFromLegacyDoc(buffer);
+    if (legacyText.length >= 20) {
+      return {
+        extractedText: legacyText,
+        resolvedFileName,
+      };
+    }
+  }
+
+  // Image files (JPG/PNG) & scanned image-only PDFs route to strict verbatim OCR transcription fallback
+  if (isPngMagic || isJpegMagic || mimeType.startsWith('image/')) {
+    const resolvedImageMime = isPngMagic
+      ? 'image/png'
+      : isJpegMagic
+      ? 'image/jpeg'
+      : mimeType || 'image/jpeg';
     return {
-      inlinePart: {
-        inlineData: {
-          mimeType: safeMime,
-          data: buffer.toString('base64'),
-        },
-      },
+      extractedText: '',
       resolvedFileName,
+      inlinePart: {
+        mimeType: resolvedImageMime,
+        data: buffer.toString('base64'),
+      },
+    };
+  }
+
+  if (isPdfMagic || mimeType === 'application/pdf' || lowerName.endsWith('.pdf')) {
+    return {
+      extractedText: '',
+      resolvedFileName,
+      inlinePart: {
+        mimeType: 'application/pdf',
+        data: buffer.toString('base64'),
+      },
     };
   }
 
@@ -853,14 +1292,58 @@ async function prepareDocumentForGemini(payload: {
   };
 }
 
-async function createServer() {
+export function createApiApp() {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '25mb' }));
   app.use(express.text({ type: 'text/plain', limit: '25mb' }));
 
   // ==================== REAL-TIME WORKSPACE AUTO-SYNC ENGINE ====================
-  const WORKSPACE_STATE_FILE = path.resolve(__dirname, '.sukod-workspace-state.json');
+  // Use /tmp on Vercel serverless (project root is read-only); production records live in Firestore
+  const RUNTIME_STORAGE_DIR = process.env.VERCEL ? '/tmp' : __dirname;
+  const WORKSPACE_STATE_FILE = path.resolve(RUNTIME_STORAGE_DIR, '.sukod-workspace-state.json');
+  const PORTAL_BANNER_FILE = path.resolve(RUNTIME_STORAGE_DIR, '.sukod-portal-banner.gif');
+  const PORTAL_BANNER_META_FILE = path.resolve(RUNTIME_STORAGE_DIR, '.sukod-portal-banner.json');
+  const MAX_BANNER_BYTES = 15 * 1024 * 1024; // 15 MB GIF limit
+
+  // Deployment & runtime version verification endpoint
+  app.get('/api/system/version', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      app: 'PROJECT SUKOD',
+      hosting: process.env.VERCEL
+        ? 'Vercel'
+        : process.env.K_SERVICE
+        ? 'Google Cloud Run'
+        : 'Google AI Studio',
+      environment:
+        process.env.VERCEL_ENV ||
+        (process.env.NODE_ENV === 'production' ? 'production' : 'development'),
+      branch:
+        process.env.VERCEL_GIT_COMMIT_REF ||
+        process.env.BRANCH_NAME ||
+        process.env.GITHUB_REF_NAME ||
+        'main',
+      commitSha: (
+        process.env.VERCEL_GIT_COMMIT_SHA ||
+        process.env.COMMIT_SHA ||
+        process.env.GITHUB_SHA ||
+        ''
+      ).slice(0, 7),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  interface ServerPortalBannerConfig {
+    url: string;
+    sourceType: 'local' | 'google';
+    sourceName: string;
+    googleUrl?: string;
+    altText?: string;
+    width?: number;
+    height?: number;
+    updatedAt: string;
+  }
 
   interface StoredWorkspaceEnvelope {
     initialized: boolean;
@@ -871,6 +1354,7 @@ async function createServer() {
     payload: {
       schoolName?: string;
       schoolYear: string;
+      portalBanner?: ServerPortalBannerConfig | null;
       accounts: unknown[];
       students: unknown[];
       assessments: unknown[];
@@ -931,6 +1415,203 @@ async function createServer() {
     }
   }
 
+  function sanitizePortalBanner(raw: unknown): ServerPortalBannerConfig | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const rawUrl = typeof obj.url === 'string' ? obj.url.trim().slice(0, 500) : '';
+    if (!rawUrl) return null;
+    // Allow only relative /api/banner/image URLs or https:// URLs
+    if (!rawUrl.startsWith('/api/banner/image') && !/^https:\/\//i.test(rawUrl)) {
+      return null;
+    }
+    return {
+      url: rawUrl,
+      sourceType: obj.sourceType === 'google' ? 'google' : 'local',
+      sourceName:
+        typeof obj.sourceName === 'string' && obj.sourceName.trim()
+          ? obj.sourceName.trim().slice(0, 200)
+          : 'portal-banner.gif',
+      googleUrl:
+        typeof obj.googleUrl === 'string' && obj.googleUrl.trim()
+          ? obj.googleUrl.trim().slice(0, 500)
+          : undefined,
+      altText:
+        typeof obj.altText === 'string' && obj.altText.trim()
+          ? obj.altText.trim().slice(0, 200)
+          : undefined,
+      width:
+        typeof obj.width === 'number' && Number.isFinite(obj.width) && obj.width > 0
+          ? Math.min(10000, Math.round(obj.width))
+          : 2210,
+      height:
+        typeof obj.height === 'number' && Number.isFinite(obj.height) && obj.height > 0
+          ? Math.min(10000, Math.round(obj.height))
+          : 315,
+      updatedAt:
+        typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
+          ? obj.updatedAt.trim().slice(0, 64)
+          : new Date().toISOString(),
+    };
+  }
+
+  function loadPersistedBannerMeta(): ServerPortalBannerConfig | null {
+    try {
+      if (fs.existsSync(PORTAL_BANNER_META_FILE)) {
+        const raw = fs.readFileSync(PORTAL_BANNER_META_FILE, 'utf-8');
+        const parsed = sanitizePortalBanner(JSON.parse(raw));
+        if (parsed && (fs.existsSync(PORTAL_BANNER_FILE) || parsed.googleUrl)) {
+          return parsed;
+        }
+      }
+    } catch (err) {
+      console.error('Could not load saved banner metadata:', err instanceof Error ? err.message : err);
+    }
+    return null;
+  }
+
+  function savePersistedBannerMeta(meta: ServerPortalBannerConfig | null): void {
+    try {
+      if (!meta) {
+        if (fs.existsSync(PORTAL_BANNER_META_FILE)) fs.unlinkSync(PORTAL_BANNER_META_FILE);
+        if (fs.existsSync(PORTAL_BANNER_FILE)) fs.unlinkSync(PORTAL_BANNER_FILE);
+        return;
+      }
+      const tmpMeta = `${PORTAL_BANNER_META_FILE}.tmp`;
+      fs.writeFileSync(tmpMeta, JSON.stringify(meta), 'utf-8');
+      fs.renameSync(tmpMeta, PORTAL_BANNER_META_FILE);
+    } catch (err) {
+      console.error('Failed to persist banner metadata:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  function savePersistedBannerGif(buffer: Buffer): void {
+    const tmpGif = `${PORTAL_BANNER_FILE}.tmp`;
+    fs.writeFileSync(tmpGif, buffer);
+    fs.renameSync(tmpGif, PORTAL_BANNER_FILE);
+  }
+
+  function validateGifBuffer(buffer: Buffer): { width: number; height: number } {
+    if (buffer.byteLength < 14) {
+      throw new Error('The uploaded file is too small to be a valid GIF image.');
+    }
+    if (buffer.byteLength > MAX_BANNER_BYTES) {
+      throw new Error('Banner GIF exceeds the 15 MB file size limit.');
+    }
+    const header = buffer.subarray(0, 6).toString('ascii');
+    if (header !== 'GIF87a' && header !== 'GIF89a') {
+      throw new Error('Only GIF format (.gif) banners are supported. Please upload a valid .gif file.');
+    }
+    const width = buffer.readUInt16LE(6);
+    const height = buffer.readUInt16LE(8);
+    if (width <= 0 || height <= 0) {
+      throw new Error('Could not read valid pixel dimensions from the GIF banner.');
+    }
+    return { width, height };
+  }
+
+  function isBlockedPrivateHostname(hostname: string): boolean {
+    const h = hostname.toLowerCase().trim();
+    if (
+      h === 'localhost' ||
+      h === '0.0.0.0' ||
+      h === '::1' ||
+      h === '[::1]' ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal')
+    ) {
+      return true;
+    }
+    // Block IPv4 private/loopback/link-local ranges
+    const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+      const a = Number(ipv4[1]);
+      const b = Number(ipv4[2]);
+      if (
+        a === 10 ||
+        a === 127 ||
+        a === 0 ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function downloadGifFromGoogleOrHttpsLink(
+    rawUrl: string,
+    bearerToken: string | null
+  ): Promise<{ buffer: Buffer; fileName: string }> {
+    const normalized = normalizeGoogleInputUrl(rawUrl);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(normalized);
+    } catch {
+      throw new Error('Please paste a valid Google Drive share link or direct HTTPS .gif URL.');
+    }
+
+    if (parsedUrl.protocol !== 'https:') {
+      throw new Error('Only secure HTTPS Google links are allowed.');
+    }
+    if (isBlockedPrivateHostname(parsedUrl.hostname)) {
+      throw new Error('Private or local network URLs are not allowed.');
+    }
+
+    const host = parsedUrl.hostname.toLowerCase();
+    const isGoogleDriveHost =
+      ALLOWED_GOOGLE_HOSTS.has(host) ||
+      host.endsWith('.googleusercontent.com') ||
+      host === 'drive.google.com';
+
+    if (isGoogleDriveHost && !host.endsWith('.googleusercontent.com')) {
+      if (bearerToken) {
+        try {
+          const fetched = await fetchGoogleDriveWithBearerToken(normalized, bearerToken);
+          return { buffer: fetched.buffer, fileName: fetched.fileName };
+        } catch {
+          // Fall through to public Google link download
+        }
+      }
+      const fetched = await fetchValidatedGoogleFile(normalized, 'raw');
+      return { buffer: fetched.buffer, fileName: fetched.fileName };
+    }
+
+    // Direct Googleusercontent / HTTPS GIF URL (e.g. lh3.googleusercontent.com or direct .gif link)
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await fetch(normalized, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': BROWSER_USER_AGENT,
+          Accept: 'image/gif,image/*;q=0.9,*/*;q=0.5',
+        },
+      });
+      if (!response.ok) {
+        throw new Error(`Could not download GIF from the link (HTTP ${response.status}).`);
+      }
+      const finalHost = new URL(response.url || normalized).hostname;
+      if (isBlockedPrivateHostname(finalHost)) {
+        throw new Error('Blocked redirect to a private host.');
+      }
+      const ab = await response.arrayBuffer();
+      if (ab.byteLength > MAX_BANNER_BYTES) {
+        throw new Error('Banner GIF exceeds the 15 MB file size limit.');
+      }
+      const urlBaseName = decodeURIComponent(parsedUrl.pathname.split('/').pop() || 'google-banner.gif');
+      return {
+        buffer: Buffer.from(ab),
+        fileName: urlBaseName.toLowerCase().endsWith('.gif') ? urlBaseName : `${urlBaseName}.gif`,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   function validateWorkspacePayload(raw: unknown): StoredWorkspaceEnvelope['payload'] | null {
     if (!raw || typeof raw !== 'object') return null;
     const obj = raw as Record<string, unknown>;
@@ -952,9 +1633,16 @@ async function createServer() {
       typeof obj.schoolName === 'string' && obj.schoolName.trim().length >= 2
         ? obj.schoolName.trim().slice(0, 140)
         : 'Barobo National High School';
+    const hasBannerField = 'portalBanner' in obj;
+    const cleanBanner = hasBannerField
+      ? obj.portalBanner === null
+        ? null
+        : sanitizePortalBanner(obj.portalBanner)
+      : loadPersistedBannerMeta();
     return {
       schoolName: cleanSchoolName,
       schoolYear: obj.schoolYear.trim(),
+      portalBanner: cleanBanner,
       accounts: obj.accounts,
       students: obj.students,
       assessments: obj.assessments,
@@ -1086,6 +1774,161 @@ async function createServer() {
       return;
     }
     res.json(result);
+  });
+
+  // ==================== PORTAL GIF BANNER ROUTES (2210 × 315 px) ====================
+  app.get('/api/banner/meta', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ banner: loadPersistedBannerMeta() });
+  });
+
+  app.get('/api/banner/image', async (_req: Request, res: Response) => {
+    try {
+      if (!fs.existsSync(PORTAL_BANNER_FILE)) {
+        const meta = loadPersistedBannerMeta();
+        if (meta?.googleUrl) {
+          try {
+            const downloaded = await downloadGifFromGoogleOrHttpsLink(meta.googleUrl, null);
+            validateGifBuffer(downloaded.buffer);
+            savePersistedBannerGif(downloaded.buffer);
+          } catch {
+            res.status(404).json({ error: 'Portal banner image not found.' });
+            return;
+          }
+        } else {
+          res.status(404).json({ error: 'Portal banner image not found.' });
+          return;
+        }
+      }
+      const gifBuffer = fs.readFileSync(PORTAL_BANNER_FILE);
+      res.setHeader('Content-Type', 'image/gif');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(gifBuffer);
+    } catch {
+      res.status(500).json({ error: 'Failed to serve portal banner.' });
+    }
+  });
+
+  app.post('/api/banner/upload', (req: Request, res: Response) => {
+    try {
+      const { fileBase64, fileName, altText } = (req.body || {}) as {
+        fileBase64?: unknown;
+        fileName?: unknown;
+        altText?: unknown;
+      };
+      if (typeof fileBase64 !== 'string' || !fileBase64.trim()) {
+        res.status(400).json({ error: 'Please select a .gif file to upload.' });
+        return;
+      }
+      const cleanedBase64 = fileBase64.replace(/^data:image\/gif;base64,/i, '').trim();
+      const buffer = Buffer.from(cleanedBase64, 'base64');
+      const { width, height } = validateGifBuffer(buffer);
+      savePersistedBannerGif(buffer);
+
+      const nowIso = new Date().toISOString();
+      const cleanName =
+        typeof fileName === 'string' && fileName.trim()
+          ? fileName.trim().slice(0, 200)
+          : 'portal-banner.gif';
+      const cleanAlt =
+        typeof altText === 'string' && altText.trim()
+          ? altText.trim().slice(0, 200)
+          : undefined;
+
+      const banner: ServerPortalBannerConfig = {
+        url: `/api/banner/image?v=${Date.now()}`,
+        sourceType: 'local',
+        sourceName: cleanName.toLowerCase().endsWith('.gif') ? cleanName : `${cleanName}.gif`,
+        altText: cleanAlt,
+        width,
+        height,
+        updatedAt: nowIso,
+      };
+      savePersistedBannerMeta(banner);
+      res.json({ banner });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to upload GIF banner.',
+      });
+    }
+  });
+
+  app.post('/api/banner/from-google-link', async (req: Request, res: Response) => {
+    try {
+      const { googleUrl, altText } = (req.body || {}) as {
+        googleUrl?: unknown;
+        altText?: unknown;
+      };
+      if (typeof googleUrl !== 'string' || !googleUrl.trim()) {
+        res.status(400).json({ error: 'Please paste a Google Drive or Google image GIF link.' });
+        return;
+      }
+      const bearerToken = extractBearerTokenFromReq(req);
+      const { buffer, fileName } = await downloadGifFromGoogleOrHttpsLink(
+        googleUrl.trim(),
+        bearerToken
+      );
+      const { width, height } = validateGifBuffer(buffer);
+      savePersistedBannerGif(buffer);
+
+      const nowIso = new Date().toISOString();
+      const cleanAlt =
+        typeof altText === 'string' && altText.trim()
+          ? altText.trim().slice(0, 200)
+          : undefined;
+
+      const banner: ServerPortalBannerConfig = {
+        url: `/api/banner/image?v=${Date.now()}`,
+        sourceType: 'google',
+        sourceName: fileName.slice(0, 200),
+        googleUrl: googleUrl.trim().slice(0, 500),
+        altText: cleanAlt,
+        width,
+        height,
+        updatedAt: nowIso,
+      };
+      savePersistedBannerMeta(banner);
+      res.json({ banner });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to load GIF banner from Google link.',
+      });
+    }
+  });
+
+  app.patch('/api/banner', (req: Request, res: Response) => {
+    try {
+      const existing = loadPersistedBannerMeta();
+      if (!existing) {
+        res.status(404).json({ error: 'No active portal banner found to edit.' });
+        return;
+      }
+      const { altText, sourceName } = (req.body || {}) as {
+        altText?: unknown;
+        sourceName?: unknown;
+      };
+      const updated: ServerPortalBannerConfig = {
+        ...existing,
+        altText:
+          typeof altText === 'string' ? altText.trim().slice(0, 200) || undefined : existing.altText,
+        sourceName:
+          typeof sourceName === 'string' && sourceName.trim()
+            ? sourceName.trim().slice(0, 200)
+            : existing.sourceName,
+        updatedAt: new Date().toISOString(),
+      };
+      savePersistedBannerMeta(updated);
+      res.json({ banner: updated });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update banner settings.',
+      });
+    }
+  });
+
+  app.delete('/api/banner', (_req: Request, res: Response) => {
+    savePersistedBannerMeta(null);
+    res.json({ ok: true });
   });
 
   app.get('/api/workspace/stream', (req: Request, res: Response) => {
@@ -1248,7 +2091,7 @@ async function createServer() {
     });
   });
 
-  // 1. Fetch any public Google Docs / Sheets / Slides / Drive file via server (bypasses browser CORS)
+  // 1. Fetch any Google Docs / Sheets / Slides / Drive file via server (uses OAuth Bearer token via Drive API v3 when connected, or public share fallback)
   app.post('/api/fetch-google-file', async (req: Request, res: Response) => {
     try {
       const { googleUrl, preferFormat } = req.body as {
@@ -1259,6 +2102,21 @@ async function createServer() {
         res.status(400).json({ error: 'Please provide a Google Drive, Docs, or Sheets URL.' });
         return;
       }
+      const bearerToken = extractBearerTokenFromReq(req);
+      if (bearerToken) {
+        try {
+          const authFetched = await fetchGoogleDriveWithBearerToken(googleUrl, bearerToken);
+          res.json({
+            fileBase64: authFetched.buffer.toString('base64'),
+            mimeType: authFetched.mimeType,
+            fileName: authFetched.fileName,
+            via: 'drive_oauth',
+          });
+          return;
+        } catch {
+          // Fall through to public link fetch if token lacked access to a public file
+        }
+      }
       const mode: 'excel' | 'text' | 'raw' =
         preferFormat === 'text' || preferFormat === 'raw' ? preferFormat : 'excel';
       const fetched = await fetchValidatedGoogleFile(googleUrl, mode);
@@ -1266,6 +2124,7 @@ async function createServer() {
         fileBase64: fetched.buffer.toString('base64'),
         mimeType: fetched.mimeType,
         fileName: fetched.fileName,
+        via: 'public_link',
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to fetch Google link.';
@@ -1303,6 +2162,7 @@ async function createServer() {
     pageRangeLabel?: string;
   }): string | null => {
     const hasher = crypto.createHash('sha256');
+    hasher.update('v2|');
     hasher.update(params.kind);
     hasher.update('|');
     if (params.googleUrl && params.googleUrl.trim()) {
@@ -1362,7 +2222,7 @@ async function createServer() {
     }
   };
 
-  // 2. Parse uploaded Test Questionnaire (Local File, Parallel PDF Page Chunks, or Google Link) -> Auto-generate Exam Questions
+  // 2. Parse uploaded Test Questionnaire (Hybrid: Deterministic Verbatim FIRST -> Strict Scanned OCR Fallback ONLY for images/scanned PDFs)
   app.post('/api/parse-questionnaire', async (req: Request, res: Response) => {
     const {
       fileBase64,
@@ -1402,40 +2262,70 @@ async function createServer() {
       sendSse({
         type: 'status',
         stage: 'reading',
-        message: googleUrl
-          ? 'Downloading file from Google link...'
-          : pageRangeLabel
-          ? `Scanning ${pageRangeLabel}...`
-          : 'Reading uploaded document...',
+        message:
+          Array.isArray(inlineImages) && inlineImages.length > 0
+            ? `Running strict verbatim OCR on scanned pages${pageRangeLabel ? ` (${pageRangeLabel})` : ''}...`
+            : googleUrl
+            ? 'Downloading original questionnaire from Google link...'
+            : 'Reading original questionnaire document verbatim...',
       });
     }
 
     try {
-      const validInlineImages = Array.isArray(inlineImages)
-        ? inlineImages
-            .filter((img) => img && typeof img.data === 'string' && img.data.length > 0)
-            .slice(0, 6)
-            .map((img) => ({
-              mimeType:
-                typeof img.mimeType === 'string' && img.mimeType.startsWith('image/')
-                  ? img.mimeType
-                  : 'image/jpeg',
-              data: img.data,
-            }))
-        : [];
-
       const cacheKey = buildExtractionCacheKey({
         kind: 'questionnaire',
         googleUrl,
         fileBase64,
         textContent,
-        inlineImages: validInlineImages,
+        inlineImages,
         pageRangeLabel,
       });
-
       const cached = getCachedServerExtraction(cacheKey);
       if (cached) {
-        const donePayload = { ...cached, mode: 'cache' };
+        if (wantStream) {
+          sendSse({ type: 'done', ...cached, fromCache: true });
+          res.end();
+        } else {
+          res.json({ ...cached, fromCache: true });
+        }
+        return;
+      }
+
+      // Path A: Scanned PDF page raster chunks (from browser PDF renderer)
+      if (Array.isArray(inlineImages) && inlineImages.length > 0) {
+        const ocrParts = inlineImages
+          .slice(0, 8)
+          .filter((img) => img && typeof img.data === 'string' && img.data.length > 0)
+          .map((img) => ({
+            inlineData: {
+              mimeType: img.mimeType || 'image/jpeg',
+              data: img.data,
+            },
+          }));
+        if (ocrParts.length === 0) {
+          throw new Error('No valid scanned page images were provided.');
+        }
+        sendSse({
+          type: 'status',
+          stage: 'extracting_questions',
+          message: `Transcribing scanned questionnaire verbatim${
+            pageRangeLabel ? ` (${pageRangeLabel})` : ''
+          }...`,
+        });
+        const ocrResult = await runVerbatimOcrQuestionnaire({
+          parts: ocrParts,
+          pageRangeLabel,
+          subjectHeader,
+        });
+        const donePayload = {
+          fileName: fileName || 'Scanned_Questionnaire.pdf',
+          questions: ocrResult.questions,
+          examTitle: ocrResult.examTitle,
+          examInstructions: ocrResult.examInstructions,
+          rawExtractedText: ocrResult.rawTranscript,
+          mode: 'ocr_vision',
+        };
+        setCachedServerExtraction(cacheKey, donePayload);
         if (wantStream) {
           sendSse({ type: 'done', ...donePayload });
           res.end();
@@ -1445,30 +2335,20 @@ async function createServer() {
         return;
       }
 
-      let prepared: {
-        extractedText?: string;
-        inlinePart?: { inlineData: { mimeType: string; data: string } };
-        resolvedFileName: string;
-      };
+      // Path B: Deterministic Verbatim Extraction FIRST
+      const bearerToken = extractBearerTokenFromReq(req);
+      const prepared = await extractDocumentTextVerbatim({
+        fileBase64,
+        mimeType,
+        fileName,
+        textContent,
+        googleUrl,
+        bearerToken,
+      });
 
-      if (validInlineImages.length > 0) {
-        prepared = {
-          extractedText: '',
-          resolvedFileName: fileName || 'Uploaded PDF',
-        };
-      } else {
-        prepared = await prepareDocumentForGemini({
-          fileBase64,
-          mimeType,
-          fileName,
-          textContent,
-          googleUrl,
-        });
-      }
-
-      // Fast deterministic path for clean structured text (Google Docs, DOCX, XLSX, TXT) — responds in < 50ms
-      if (prepared.extractedText) {
-        const fastQuestions = parseQuestionnaireTextLocally(
+      if (prepared.extractedText && prepared.extractedText.trim()) {
+        const headerMeta = extractExamHeaderMetadata(prepared.extractedText);
+        const exactQuestions = parseQuestionnaireTextLocally(
           prepared.extractedText,
           (tosEntries || []).map((t, i) => ({
             id: `tos-hint-${i}`,
@@ -1478,195 +2358,68 @@ async function createServer() {
             cognitiveLevel: 'Understanding',
           }))
         );
-        const hasRealChoices = fastQuestions.some(
-          (q) => q.choices.A !== 'Option A' && q.choices.B !== 'Option B'
-        );
-        if (fastQuestions.length >= 1 && hasRealChoices) {
-          const donePayload = {
-            fileName: prepared.resolvedFileName,
-            questions: fastQuestions,
-            mode: 'instant',
-          };
-          setCachedServerExtraction(cacheKey, donePayload);
-          if (wantStream) {
-            sendSse({ type: 'done', ...donePayload });
-            res.end();
-          } else {
-            res.json(donePayload);
-          }
-          return;
+
+        if (exactQuestions.length === 0) {
+          throw new Error(
+            'No numbered questions were detected in that document. Make sure items are numbered (e.g., 1., 2., 3.) with choices (A., B., C., D.) or use a Word (.docx / .doc), Excel (.xlsx), text-based PDF, or plain text (.txt) file.'
+          );
         }
+
+        const donePayload = {
+          fileName: prepared.resolvedFileName,
+          questions: exactQuestions,
+          examTitle: headerMeta.examTitle,
+          examInstructions: headerMeta.examInstructions,
+          rawExtractedText: prepared.extractedText.slice(0, 30000),
+          mode: 'verbatim',
+        };
+        setCachedServerExtraction(cacheKey, donePayload);
+        if (wantStream) {
+          sendSse({ type: 'done', ...donePayload });
+          res.end();
+        } else {
+          res.json(donePayload);
+        }
+        return;
       }
 
-      sendSse({
-        type: 'status',
-        stage: 'extracting',
-        message: pageRangeLabel
-          ? `Extracting exam questions from ${pageRangeLabel}...`
-          : 'Reading document layout & extracting exam questions...',
-      });
-
-      const ai = getGeminiClient();
-
-      const tosHint =
-        Array.isArray(tosEntries) && tosEntries.length > 0
-          ? `\nMap item numbers to matching competency from this TOS:\n${JSON.stringify(
-              tosEntries.map((t) => ({
-                code: t.competencyCode || '',
-                comp: t.competency,
-                items: t.itemNumbers,
-              }))
-            )}`
-          : '';
-
-      const pageRangeNote = pageRangeLabel
-        ? `\nScope: You are viewing ${pageRangeLabel} of a multi-page questionnaire. Extract ONLY the numbered questions visible on these pages and preserve their exact printed item numbers (do NOT renumber starting from 1 unless item 1 is printed here).`
-        : '';
-
-      const promptText = `Extract ALL exam questions from this Test Questionnaire for "${
-        subjectHeader || 'General Subject'
-      }" as compact JSON.
-Rules:
-- Keep every numbered item in exact order (n = exact printed item number).
-- Output keys: n (int), q (question text), a, b, c, d (4 choices; for True/False or Identification keep exact wording and supply clean options), k (correct answer letter "A"|"B"|"C"|"D" from answer key or solved accurately), lc (short learning competency or empty string if none).${pageRangeNote}${tosHint}
-${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.slice(0, 45000)}` : ''}`;
-
-      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> =
-        [];
-      if (validInlineImages.length > 0) {
-        for (const img of validInlineImages) {
-          parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
-        }
-      } else if (prepared.inlinePart) {
-        parts.push(prepared.inlinePart);
-      }
-      parts.push({ text: promptText });
-
-      const questionSchema = {
-        type: Type.OBJECT,
-        properties: {
-          items: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                n: { type: Type.INTEGER },
-                q: { type: Type.STRING },
-                a: { type: Type.STRING },
-                b: { type: Type.STRING },
-                c: { type: Type.STRING },
-                d: { type: Type.STRING },
-                k: { type: Type.STRING },
-                lc: { type: Type.STRING },
-              },
-              required: ['n', 'q', 'a', 'b', 'c', 'd', 'k'],
-            },
-          },
-        },
-        required: ['items'],
-      };
-
-      const runFastAiExtraction = async (
-        model: 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen'
-      ): Promise<string> => {
-        const thinkingLevel =
-          model === 'gemini-3.1-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
-        const streamResp = await ai.models.generateContentStream({
-          model,
-          contents: { parts },
-          config: {
-            thinkingConfig: { thinkingLevel },
-            responseMimeType: 'application/json',
-            responseSchema: questionSchema,
-          },
-        });
-
-        let fullText = '';
-        let lastSentCount = 0;
-        let lastPingTs = Date.now();
-        for await (const chunk of streamResp) {
-          const piece = chunk.text || '';
-          if (!piece) continue;
-          fullText += piece;
-          if (wantStream) {
-            const countMatch = fullText.match(/"q"\s*:/g);
-            const extractedCount = countMatch ? countMatch.length : 0;
-            const now = Date.now();
-            if (extractedCount > lastSentCount || now - lastPingTs >= 450) {
-              lastSentCount = extractedCount;
-              lastPingTs = now;
-              sendSse({
-                type: 'progress',
-                count: extractedCount,
-                message:
-                  extractedCount > 0
-                    ? `Extracted ${extractedCount} question${extractedCount === 1 ? '' : 's'} so far...`
-                    : 'Scanning pages and reading questions...',
-              });
-            }
-          }
-        }
-        return fullText;
-      };
-
-      let rawJsonText = '';
-      try {
-        rawJsonText = await runFastAiExtraction('gemini-3.1-flash-lite');
-      } catch {
+      // Path C: Scanned image (JPG/PNG) or scanned image-only PDF -> Strict Verbatim OCR fallback
+      if (prepared.inlinePart) {
         sendSse({
           type: 'status',
-          stage: 'extracting',
-          message: 'Switching to secondary AI extractor for complex layout...',
+          stage: 'extracting_questions',
+          message: 'Scanned document detected — running strict verbatim OCR transcription...',
         });
-        rawJsonText = await runFastAiExtraction('gemini-4-hydrogen');
-      }
-
-      const parsed = safeParseGeminiJson<{
-        items?: Array<{
-          n: number;
-          q: string;
-          a: string;
-          b: string;
-          c: string;
-          d: string;
-          k: string;
-          lc?: string;
-        }>;
-      }>(rawJsonText);
-
-      const questions = (parsed.items || []).map((q, idx) => {
-        const cleanAns = (q.k || 'A').trim().toUpperCase().charAt(0);
-        const validAns: 'A' | 'B' | 'C' | 'D' =
-          cleanAns === 'B' || cleanAns === 'C' || cleanAns === 'D' ? cleanAns : 'A';
-        return {
-          id: `q-${Date.now()}-${idx}`,
-          itemNumber: Number(q.n) || idx + 1,
-          questionText: q.q,
-          choices: {
-            A: q.a,
-            B: q.b,
-            C: q.c,
-            D: q.d,
-          },
-          correctAnswer: validAns,
-          competency: q.lc || '',
+        const ocrResult = await runVerbatimOcrQuestionnaire({
+          parts: [{ inlineData: prepared.inlinePart }],
+          subjectHeader,
+        });
+        if (ocrResult.questions.length === 0) {
+          throw new Error(
+            'Could not read numbered questions from that scan. Ensure the image or scanned PDF is clear and legible.'
+          );
+        }
+        const donePayload = {
+          fileName: prepared.resolvedFileName,
+          questions: ocrResult.questions,
+          examTitle: ocrResult.examTitle,
+          examInstructions: ocrResult.examInstructions,
+          rawExtractedText: ocrResult.rawTranscript,
+          mode: 'ocr_vision',
         };
-      });
-
-      const donePayload = {
-        fileName: prepared.resolvedFileName,
-        questions,
-        mode: validInlineImages.length > 0 ? 'ai-parallel' : 'ai-fast',
-      };
-      if (questions.length > 0) {
         setCachedServerExtraction(cacheKey, donePayload);
+        if (wantStream) {
+          sendSse({ type: 'done', ...donePayload });
+          res.end();
+        } else {
+          res.json(donePayload);
+        }
+        return;
       }
-      if (wantStream) {
-        sendSse({ type: 'done', ...donePayload });
-        res.end();
-      } else {
-        res.json(donePayload);
-      }
+
+      throw new Error(
+        'No readable questionnaire content was detected in that file. Please upload a DOCX, DOC, PDF, XLSX, TXT, JPG, or PNG file.'
+      );
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Failed to extract questions from Test Questionnaire.';
@@ -1679,7 +2432,7 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
     }
   });
 
-  // 3. Parse uploaded Table of Specifications (TOS) (Local File, Parallel PDF Page Chunks, or Google Link)
+  // 3. Parse uploaded Table of Specifications (TOS) (Deterministic FIRST -> Strict Scanned OCR Fallback)
   app.post('/api/parse-tos', async (req: Request, res: Response) => {
     const {
       fileBase64,
@@ -1689,7 +2442,6 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
       googleUrl,
       subjectHeader,
       inlineImages,
-      pageRangeLabel,
       stream: wantStream,
     } = req.body as {
       fileBase64?: string;
@@ -1699,7 +2451,6 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
       googleUrl?: string;
       subjectHeader?: string;
       inlineImages?: Array<{ mimeType: string; data: string }>;
-      pageRangeLabel?: string;
       stream?: boolean;
     };
 
@@ -1719,38 +2470,49 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
         stage: 'reading',
         message: googleUrl
           ? 'Downloading TOS from Google link...'
-          : pageRangeLabel
-          ? `Scanning TOS ${pageRangeLabel}...`
-          : 'Reading uploaded TOS document...',
+          : 'Reading uploaded TOS document verbatim...',
       });
     }
 
     try {
-      const validInlineImages = Array.isArray(inlineImages)
-        ? inlineImages
-            .filter((img) => img && typeof img.data === 'string' && img.data.length > 0)
-            .slice(0, 6)
-            .map((img) => ({
-              mimeType:
-                typeof img.mimeType === 'string' && img.mimeType.startsWith('image/')
-                  ? img.mimeType
-                  : 'image/jpeg',
-              data: img.data,
-            }))
-        : [];
-
       const cacheKey = buildExtractionCacheKey({
         kind: 'tos',
         googleUrl,
         fileBase64,
         textContent,
-        inlineImages: validInlineImages,
-        pageRangeLabel,
+        inlineImages,
       });
-
       const cached = getCachedServerExtraction(cacheKey);
       if (cached) {
-        const donePayload = { ...cached, mode: 'cache' };
+        if (wantStream) {
+          sendSse({ type: 'done', ...cached, fromCache: true });
+          res.end();
+        } else {
+          res.json({ ...cached, fromCache: true });
+        }
+        return;
+      }
+
+      if (Array.isArray(inlineImages) && inlineImages.length > 0) {
+        const ocrParts = inlineImages
+          .slice(0, 8)
+          .filter((img) => img && typeof img.data === 'string' && img.data.length > 0)
+          .map((img) => ({
+            inlineData: {
+              mimeType: img.mimeType || 'image/jpeg',
+              data: img.data,
+            },
+          }));
+        const entries = await runVerbatimOcrTos({ parts: ocrParts, subjectHeader });
+        if (entries.length === 0) {
+          throw new Error('Could not detect TOS rows from the scanned pages.');
+        }
+        const donePayload = {
+          fileName: fileName || 'Scanned_TOS.pdf',
+          entries,
+          mode: 'ocr_vision',
+        };
+        setCachedServerExtraction(cacheKey, donePayload);
         if (wantStream) {
           sendSse({ type: 'done', ...donePayload });
           res.end();
@@ -1760,195 +2522,72 @@ ${prepared.extractedText ? `\n--- QUESTIONNAIRE ---\n${prepared.extractedText.sl
         return;
       }
 
-      let prepared: {
-        extractedText?: string;
-        inlinePart?: { inlineData: { mimeType: string; data: string } };
-        resolvedFileName: string;
-      };
-
-      if (validInlineImages.length > 0) {
-        prepared = {
-          extractedText: '',
-          resolvedFileName: fileName || 'Uploaded TOS PDF',
-        };
-      } else {
-        prepared = await prepareDocumentForGemini({
-          fileBase64,
-          mimeType,
-          fileName,
-          textContent,
-          googleUrl,
-        });
-      }
-
-      // Fast deterministic path for structured TOS text / spreadsheets — responds in < 50ms
-      if (prepared.extractedText) {
-        const fastEntries = parseTOSTextLocally(prepared.extractedText);
-        if (fastEntries.length > 0) {
-          const donePayload = {
-            fileName: prepared.resolvedFileName,
-            entries: fastEntries,
-            mode: 'instant',
-          };
-          setCachedServerExtraction(cacheKey, donePayload);
-          if (wantStream) {
-            sendSse({ type: 'done', ...donePayload });
-            res.end();
-          } else {
-            res.json(donePayload);
-          }
-          return;
-        }
-      }
-
-      sendSse({
-        type: 'status',
-        stage: 'extracting',
-        message: pageRangeLabel
-          ? `Scanning TOS competencies on ${pageRangeLabel}...`
-          : 'Scanning TOS table and extracting competencies...',
+      const bearerToken = extractBearerTokenFromReq(req);
+      const prepared = await extractDocumentTextVerbatim({
+        fileBase64,
+        mimeType,
+        fileName,
+        textContent,
+        googleUrl,
+        bearerToken,
       });
 
-      const ai = getGeminiClient();
-
-      const pageRangeNote = pageRangeLabel
-        ? `\nScope: You are viewing ${pageRangeLabel} of a multi-page TOS document. Extract all competency rows and item placement numbers visible on these pages.`
-        : '';
-
-      const promptText = `Extract all Learning Competencies and Item Placement numbers from this Table of Specifications (TOS) for "${
-        subjectHeader || 'General Subject'
-      }" as compact JSON.
-Rules:
-- Expand item ranges like "1-5" or "1, 2, 3" into integer array nums (e.g. [1,2,3,4,5]).
-- Output keys: cd (competencyCode or ""), c (competency text), nums (integer[]), lv (cognitiveLevel e.g. "Remembering"|"Understanding"|"Applying"|"Analyzing"|"Evaluating"|"Creating").${pageRangeNote}
-${prepared.extractedText ? `\n--- TOS DOCUMENT ---\n${prepared.extractedText.slice(0, 45000)}` : ''}`;
-
-      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> =
-        [];
-      if (validInlineImages.length > 0) {
-        for (const img of validInlineImages) {
-          parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+      if (prepared.extractedText && prepared.extractedText.trim()) {
+        const exactEntries = parseTOSTextLocally(prepared.extractedText);
+        if (exactEntries.length === 0) {
+          throw new Error(
+            'No TOS learning competencies and item placement numbers were detected. Please ensure the TOS table includes a Learning Competency column and Item Placement numbers (e.g., 1-5 or 1, 2, 3) in Excel (.xlsx), Word (.docx), text-based PDF, or plain text (.txt) format.'
+          );
         }
-      } else if (prepared.inlinePart) {
-        parts.push(prepared.inlinePart);
+
+        const donePayload = {
+          fileName: prepared.resolvedFileName,
+          entries: exactEntries,
+          mode: 'verbatim',
+        };
+        setCachedServerExtraction(cacheKey, donePayload);
+        if (wantStream) {
+          sendSse({ type: 'done', ...donePayload });
+          res.end();
+        } else {
+          res.json(donePayload);
+        }
+        return;
       }
-      parts.push({ text: promptText });
 
-      const tosSchema = {
-        type: Type.OBJECT,
-        properties: {
-          entries: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                cd: { type: Type.STRING },
-                c: { type: Type.STRING },
-                nums: {
-                  type: Type.ARRAY,
-                  items: { type: Type.INTEGER },
-                },
-                lv: { type: Type.STRING },
-              },
-              required: ['c', 'nums'],
-            },
-          },
-        },
-        required: ['entries'],
-      };
-
-      const runFastTosExtraction = async (
-        model: 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen'
-      ): Promise<string> => {
-        const thinkingLevel =
-          model === 'gemini-3.1-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
-        const streamResp = await ai.models.generateContentStream({
-          model,
-          contents: { parts },
-          config: {
-            thinkingConfig: { thinkingLevel },
-            responseMimeType: 'application/json',
-            responseSchema: tosSchema,
-          },
-        });
-
-        let fullText = '';
-        let lastSentCount = 0;
-        let lastPingTs = Date.now();
-        for await (const chunk of streamResp) {
-          const piece = chunk.text || '';
-          if (!piece) continue;
-          fullText += piece;
-          if (wantStream) {
-            const countMatch = fullText.match(/"c"\s*:/g);
-            const extractedCount = countMatch ? countMatch.length : 0;
-            const now = Date.now();
-            if (extractedCount > lastSentCount || now - lastPingTs >= 450) {
-              lastSentCount = extractedCount;
-              lastPingTs = now;
-              sendSse({
-                type: 'progress',
-                count: extractedCount,
-                message:
-                  extractedCount > 0
-                    ? `Extracted ${extractedCount} competenc${extractedCount === 1 ? 'y' : 'ies'} so far...`
-                    : 'Reading TOS columns and item numbers...',
-              });
-            }
-          }
-        }
-        return fullText;
-      };
-
-      let rawJsonText = '';
-      try {
-        rawJsonText = await runFastTosExtraction('gemini-3.1-flash-lite');
-      } catch {
+      if (prepared.inlinePart) {
         sendSse({
           type: 'status',
-          stage: 'extracting',
-          message: 'Switching to secondary AI extractor for complex TOS layout...',
+          stage: 'extracting_tos',
+          message: 'Scanned TOS detected — running strict verbatim OCR table extraction...',
         });
-        rawJsonText = await runFastTosExtraction('gemini-4-hydrogen');
-      }
-
-      const parsed = safeParseGeminiJson<{
-        entries?: Array<{
-          cd?: string;
-          c: string;
-          nums: number[];
-          lv?: string;
-        }>;
-      }>(rawJsonText);
-
-      const entries = (parsed.entries || []).map((e, idx) => ({
-        id: `tos-${Date.now()}-${idx}`,
-        competencyCode: e.cd || '',
-        competency: e.c,
-        itemNumbers: Array.from(
-          new Set(
-            (e.nums || [])
-              .map((n) => Math.round(Number(n)))
-              .filter((n) => Number.isFinite(n) && n > 0)
-          )
-        ).sort((a, b) => a - b),
-        cognitiveLevel: e.lv || 'Understanding',
-      }));
-
-      const donePayload = {
-        fileName: prepared.resolvedFileName,
-        entries,
-        mode: validInlineImages.length > 0 ? 'ai-parallel' : 'ai-fast',
-      };
-      if (entries.length > 0) {
+        const entries = await runVerbatimOcrTos({
+          parts: [{ inlineData: prepared.inlinePart }],
+          subjectHeader,
+        });
+        if (entries.length === 0) {
+          throw new Error(
+            'Could not read TOS rows from that scan. Ensure competencies and item placement numbers are legible.'
+          );
+        }
+        const donePayload = {
+          fileName: prepared.resolvedFileName,
+          entries,
+          mode: 'ocr_vision',
+        };
         setCachedServerExtraction(cacheKey, donePayload);
+        if (wantStream) {
+          sendSse({ type: 'done', ...donePayload });
+          res.end();
+        } else {
+          res.json(donePayload);
+        }
+        return;
       }
-      if (wantStream) {
-        sendSse({ type: 'done', ...donePayload });
-        res.end();
-      } else {
-        res.json(donePayload);
-      }
+
+      throw new Error(
+        'No readable TOS content found. Please upload an XLSX, DOCX, DOC, PDF, TXT, JPG, or PNG TOS file.'
+      );
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Failed to parse Table of Specifications (TOS).';
@@ -1997,6 +2636,12 @@ ${prepared.extractedText ? `\n--- TOS DOCUMENT ---\n${prepared.extractedText.sli
       err instanceof Error ? err.message : 'Unexpected server error while processing request.';
     res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
   });
+
+  return app;
+}
+
+async function startStandaloneServer() {
+  const app = createApiApp();
 
   // Serve Vite middlewares in development or static dist in production
   if (process.env.NODE_ENV === 'production') {
@@ -2051,7 +2696,9 @@ ${prepared.extractedText ? `\n--- TOS DOCUMENT ---\n${prepared.extractedText.sli
   });
 }
 
-createServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startStandaloneServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

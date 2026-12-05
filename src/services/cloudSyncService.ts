@@ -23,6 +23,7 @@ import {
 import {
   ExamActivityLog,
   ExamScheduleConfig,
+  PortalBannerConfig,
   RetakeRequest,
   SectionAssessment,
   StudentRecord,
@@ -40,6 +41,7 @@ export type CloudSyncStatus =
 export interface WorkspaceSnapshotData {
   schoolName?: string;
   schoolYear?: string;
+  portalBanner?: PortalBannerConfig | null;
   accounts?: UserAccount[];
   students?: StudentRecord[];
   assessments?: SectionAssessment[];
@@ -52,6 +54,7 @@ export interface WorkspaceSnapshotData {
 export interface FullWorkspacePayload {
   schoolName?: string;
   schoolYear: string;
+  portalBanner?: PortalBannerConfig | null;
   accounts: UserAccount[];
   students: StudentRecord[];
   assessments: SectionAssessment[];
@@ -133,21 +136,55 @@ function deepClean<T>(value: T): T {
 
 // ==================== SERIALIZERS (SCHEMA-STRICT) ====================
 
-function serializePortalConfig(schoolYear: string, user: User) {
+function serializePortalConfig(
+  schoolYear: string,
+  user: User,
+  options?: {
+    schoolName?: string;
+    portalBanner?: PortalBannerConfig | null;
+  }
+) {
   const docId = 'main';
+  const mutable: Record<string, unknown> = {
+    schoolYear: clampStr(schoolYear || 'SY 2026–2027', 40, 'SY 2026–2027'),
+    updatedBy: clampStr(user.displayName || user.email || 'Portal User', 120, 'Portal User'),
+  };
+  if (typeof options?.schoolName === 'string' && options.schoolName.trim().length > 0) {
+    mutable.schoolName = clampStr(options.schoolName.trim(), 140);
+  }
+  if (options && 'portalBanner' in options) {
+    const b = options.portalBanner;
+    if (b && b.url) {
+      mutable.bannerUrl = clampStr(b.url, 500);
+      mutable.bannerSourceType = b.sourceType === 'google' ? 'google' : 'local';
+      mutable.bannerSourceName = clampStr(b.sourceName || 'portal-banner.gif', 200);
+      mutable.bannerGoogleUrl = clampStr(b.googleUrl || '', 500);
+      mutable.bannerAltText = clampStr(b.altText || '', 200);
+      mutable.bannerWidth = Math.min(10000, Math.max(0, Math.round(safeNum(b.width, 2210))));
+      mutable.bannerHeight = Math.min(10000, Math.max(0, Math.round(safeNum(b.height, 315))));
+      mutable.bannerUpdatedAt = clampStr(b.updatedAt || new Date().toISOString(), 64);
+    } else if (b === null) {
+      mutable.bannerUrl = '';
+      mutable.bannerSourceType = '';
+      mutable.bannerSourceName = '';
+      mutable.bannerGoogleUrl = '';
+      mutable.bannerAltText = '';
+      mutable.bannerWidth = 0;
+      mutable.bannerHeight = 0;
+      mutable.bannerUpdatedAt = '';
+    }
+  }
   return {
     docId,
     createData: {
       id: docId,
       ownerUid: user.uid,
-      schoolYear: clampStr(schoolYear || 'SY 2026–2027', 40, 'SY 2026–2027'),
-      updatedBy: clampStr(user.displayName || user.email || 'Portal User', 120, 'Portal User'),
+      ...mutable,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     },
     updateData: {
-      schoolYear: clampStr(schoolYear || 'SY 2026–2027', 40, 'SY 2026–2027'),
-      updatedBy: clampStr(user.displayName || user.email || 'Portal User', 120, 'Portal User'),
+      ...mutable,
       updatedAt: serverTimestamp(),
     },
   };
@@ -288,9 +325,21 @@ function serializeExamPackage(pkg: SubjectExamPackage, ownerUid: string) {
     updatedAtStr: clampStr(pkg.updatedAt || new Date().toISOString(), 64),
   };
   if (pkg.shsCategory) mutable.shsCategory = clampStr(pkg.shsCategory, 80);
+  if (typeof pkg.targetItemCount === 'number' && Number.isFinite(pkg.targetItemCount) && pkg.targetItemCount > 0) {
+    mutable.targetItemCount = Math.min(300, Math.max(1, Math.round(pkg.targetItemCount)));
+  }
+  if (pkg.examTitle) mutable.examTitle = clampStr(pkg.examTitle, 200);
+  if (pkg.examInstructions) mutable.examInstructions = clampStr(pkg.examInstructions, 2000);
   if (pkg.tosSourceName) mutable.tosSourceName = clampStr(pkg.tosSourceName, 200);
   if (pkg.questionnaireSourceName) {
     mutable.questionnaireSourceName = clampStr(pkg.questionnaireSourceName, 200);
+  }
+  if (pkg.sourceFingerprint) mutable.sourceFingerprint = clampStr(pkg.sourceFingerprint, 128);
+  if (pkg.tosSourceFingerprint) {
+    mutable.tosSourceFingerprint = clampStr(pkg.tosSourceFingerprint, 128);
+  }
+  if (pkg.importMetadata && typeof pkg.importMetadata === 'object') {
+    mutable.importMetadata = deepClean(pkg.importMetadata);
   }
 
   return {
@@ -490,12 +539,23 @@ function deserializeExamPackage(data: Record<string, unknown>): SubjectExamPacka
     gradeLevel: String(data.gradeLevel || 'Grade 7'),
     shsCategory: data.shsCategory as SubjectExamPackage['shsCategory'],
     term: (data.term as SubjectExamPackage['term']) || 'Term 1',
+    targetItemCount:
+      typeof data.targetItemCount === 'number' && Number.isFinite(data.targetItemCount)
+        ? data.targetItemCount
+        : undefined,
+    examTitle: data.examTitle ? String(data.examTitle) : undefined,
+    examInstructions: data.examInstructions ? String(data.examInstructions) : undefined,
     tosEntries: (data.tosEntries as SubjectExamPackage['tosEntries']) || [],
     tosSourceName: data.tosSourceName ? String(data.tosSourceName) : undefined,
     questions: (data.questions as SubjectExamPackage['questions']) || [],
     questionnaireSourceName: data.questionnaireSourceName
       ? String(data.questionnaireSourceName)
       : undefined,
+    sourceFingerprint: data.sourceFingerprint ? String(data.sourceFingerprint) : undefined,
+    tosSourceFingerprint: data.tosSourceFingerprint
+      ? String(data.tosSourceFingerprint)
+      : undefined,
+    importMetadata: data.importMetadata as SubjectExamPackage['importMetadata'],
     updatedAt: String(data.updatedAtStr || new Date().toISOString()),
   };
 }
@@ -735,7 +795,7 @@ export function subscribeToCloudWorkspace(
     }
   };
 
-  // 1. Portal Config (School Year)
+  // 1. Portal Config (School Name, School Year, Portal GIF Banner)
   unsubs.push(
     onSnapshot(
       scopedCollectionQuery(CLOUD_COLLECTIONS.portalConfig, user),
@@ -744,8 +804,43 @@ export function subscribeToCloudWorkspace(
           snap.docs.find((d) => d.id === 'main') || snap.docs[0];
         if (mainDoc) {
           const data = mainDoc.data();
+          const hydrated: WorkspaceSnapshotData = {};
           if (typeof data.schoolYear === 'string' && data.schoolYear.trim()) {
-            callbacks.onHydrate({ schoolYear: data.schoolYear });
+            hydrated.schoolYear = data.schoolYear;
+          }
+          if (typeof data.schoolName === 'string' && data.schoolName.trim()) {
+            hydrated.schoolName = data.schoolName;
+          }
+          if (typeof data.bannerUrl === 'string') {
+            if (data.bannerUrl.trim()) {
+              hydrated.portalBanner = {
+                url: data.bannerUrl.trim(),
+                sourceType: data.bannerSourceType === 'google' ? 'google' : 'local',
+                sourceName:
+                  typeof data.bannerSourceName === 'string' && data.bannerSourceName.trim()
+                    ? data.bannerSourceName.trim()
+                    : 'portal-banner.gif',
+                googleUrl:
+                  typeof data.bannerGoogleUrl === 'string' && data.bannerGoogleUrl.trim()
+                    ? data.bannerGoogleUrl.trim()
+                    : undefined,
+                altText:
+                  typeof data.bannerAltText === 'string' && data.bannerAltText.trim()
+                    ? data.bannerAltText.trim()
+                    : undefined,
+                width: typeof data.bannerWidth === 'number' && data.bannerWidth > 0 ? data.bannerWidth : 2210,
+                height: typeof data.bannerHeight === 'number' && data.bannerHeight > 0 ? data.bannerHeight : 315,
+                updatedAt:
+                  typeof data.bannerUpdatedAt === 'string' && data.bannerUpdatedAt.trim()
+                    ? data.bannerUpdatedAt.trim()
+                    : new Date().toISOString(),
+              };
+            } else {
+              hydrated.portalBanner = null;
+            }
+          }
+          if (Object.keys(hydrated).length > 0) {
+            callbacks.onHydrate(hydrated);
           }
         }
         markCollectionLoaded(CLOUD_COLLECTIONS.portalConfig, snap.size);
@@ -907,6 +1002,21 @@ export async function syncSchoolYearToCloud(
   await upsertRecord(CLOUD_COLLECTIONS.portalConfig, docId, createData, updateData);
 }
 
+export async function syncPortalConfigToCloud(
+  params: {
+    schoolName?: string;
+    schoolYear: string;
+    portalBanner?: PortalBannerConfig | null;
+  },
+  user: User
+): Promise<void> {
+  const { docId, createData, updateData } = serializePortalConfig(params.schoolYear, user, {
+    schoolName: params.schoolName,
+    portalBanner: params.portalBanner,
+  });
+  await upsertRecord(CLOUD_COLLECTIONS.portalConfig, docId, createData, updateData);
+}
+
 export async function syncAccountToCloud(
   acc: UserAccount,
   user: User
@@ -991,6 +1101,15 @@ export async function syncActivityLogToCloud(
   await upsertRecord(CLOUD_COLLECTIONS.activityLogs, docId, createData, updateData);
 }
 
+export async function deleteActivityLogFromCloud(logId: string): Promise<void> {
+  const docId = sanitizeFirestoreId(logId, 'log');
+  try {
+    await deleteDoc(doc(db, CLOUD_COLLECTIONS.activityLogs, docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `${CLOUD_COLLECTIONS.activityLogs}/${docId}`);
+  }
+}
+
 export async function syncRetakeRequestToCloud(
   request: RetakeRequest,
   user: User
@@ -1031,7 +1150,10 @@ export async function pushFullWorkspaceToCloud(
 
     const ops: Array<{ col: string; docId: string; data: Record<string, unknown> }> = [];
 
-    const cfg = serializePortalConfig(payload.schoolYear, user);
+    const cfg = serializePortalConfig(payload.schoolYear, user, {
+      schoolName: payload.schoolName,
+      portalBanner: payload.portalBanner,
+    });
     ops.push({ col: CLOUD_COLLECTIONS.portalConfig, docId: cfg.docId, data: cfg.createData });
 
     for (const acc of payload.accounts) {

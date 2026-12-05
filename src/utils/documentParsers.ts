@@ -284,7 +284,7 @@ export async function extractDocxTextFromBuffer(
         .replace(/<w:br[^>]*\/>/g, '\n')
         .replace(/<[^>]+>/g, '')
     )
-      .replace(/[ \t]+/g, ' ')
+      .replace(/ {3,}/g, '  ')
       .trim();
 
     if (!rawParagraphText) continue;
@@ -373,77 +373,117 @@ function expandItemPlacementSpec(spec: string): number[] {
   return Array.from(nums).sort((a, b) => a - b);
 }
 
+function preserveVerbatimMultiline(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(
+      (line, idx, arr) =>
+        line.length > 0 || (idx > 0 && idx < arr.length - 1 && arr[idx - 1].length > 0)
+    )
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function extractChoicesFromBlock(blockWithoutAns: string): {
   questionText: string;
   choices: { A: string; B: string; C: string; D: string };
   starredAnswer?: 'A' | 'B' | 'C' | 'D';
   foundChoiceCount: number;
 } {
+  // Match A/B/C/D choice markers at start of line, after tabs/spaces, supporting A., A), (A), A:, A - and compact A.Text
   const choiceRegex =
-    /(?:^|[\n\t]|\s{2,}|\s)(?:\*?\s*)?(?:\(([A-Da-d])\)|([A-Da-d])[.):-])\s+/g;
-  const choicePositions: Array<{
+    /(?:^|[\n\t]| {2,}|[ ])(?:\*?\s*)?(?:\(([A-Da-d])\)|([A-Da-d])(?:[.):]|-(?=\s)))(?:\s+|(?=[A-Z0-9"'(]))/g;
+
+  interface ChoiceCandidate {
     letter: 'A' | 'B' | 'C' | 'D';
     matchStart: number;
     textStart: number;
     starred: boolean;
-  }> = [];
+  }
 
+  const allCandidates: ChoiceCandidate[] = [];
   let cm: RegExpExecArray | null;
   while ((cm = choiceRegex.exec(blockWithoutAns)) !== null) {
     const rawLetter = (cm[1] || cm[2] || '').toUpperCase() as 'A' | 'B' | 'C' | 'D';
-    if (['A', 'B', 'C', 'D'].includes(rawLetter)) {
-      if (!choicePositions.some((c) => c.letter === rawLetter)) {
-        // Ensure A appears first (or sequentially) so stray letters inside stems don't hijack choices
-        const expectedOrder = ['A', 'B', 'C', 'D'];
-        const nextExpected = expectedOrder[choicePositions.length];
-        if (rawLetter === nextExpected || choicePositions.length > 0) {
-          choicePositions.push({
-            letter: rawLetter,
-            matchStart: cm.index,
-            textStart: cm.index + cm[0].length,
-            starred: cm[0].includes('*'),
-          });
-        }
+    if (!['A', 'B', 'C', 'D'].includes(rawLetter)) continue;
+    // Skip lowercase single-letter mid-sentence false positives (e.g., "a.m." or "a-b")
+    const matchedLetterChar = cm[1] || cm[2] || '';
+    const isLower = matchedLetterChar === matchedLetterChar.toLowerCase();
+    const prevChar = cm.index > 0 ? blockWithoutAns[cm.index - 1] : '\n';
+    const nextChunk = blockWithoutAns.slice(cm.index + cm[0].length, cm.index + cm[0].length + 4);
+    if (isLower && prevChar !== '\n' && prevChar !== '\t' && /^[a-z]\./i.test(nextChunk)) {
+      continue;
+    }
+    allCandidates.push({
+      letter: rawLetter,
+      matchStart: cm.index,
+      textStart: cm.index + cm[0].length,
+      starred: cm[0].includes('*'),
+    });
+  }
+
+  // Pick the best A..D sequence (supports vertical A-B-C-D, inline A B C D, and 2-column A C / B D)
+  let bestChoicePositions: ChoiceCandidate[] = [];
+  for (let startIdx = 0; startIdx < allCandidates.length; startIdx++) {
+    if (allCandidates[startIdx].letter !== 'A') continue;
+    const picked: ChoiceCandidate[] = [allCandidates[startIdx]];
+    const used = new Set<'A' | 'B' | 'C' | 'D'>(['A']);
+    for (let j = startIdx + 1; j < allCandidates.length; j++) {
+      const cand = allCandidates[j];
+      if (!used.has(cand.letter)) {
+        used.add(cand.letter);
+        picked.push(cand);
+        if (used.size === 4) break;
       }
+    }
+    if (
+      used.has('B') &&
+      (picked.length > bestChoicePositions.length ||
+        (picked.length === bestChoicePositions.length && picked.length >= 2))
+    ) {
+      bestChoicePositions = picked;
     }
   }
 
   let questionText = blockWithoutAns;
   const choices: { A: string; B: string; C: string; D: string } = {
-    A: 'Option A',
-    B: 'Option B',
-    C: 'Option C',
-    D: 'Option D',
+    A: '',
+    B: '',
+    C: '',
+    D: '',
   };
   let starredAnswer: 'A' | 'B' | 'C' | 'D' | undefined;
 
-  if (choicePositions.length >= 2) {
-    questionText = blockWithoutAns.slice(0, choicePositions[0].matchStart).trim();
-    for (let cIdx = 0; cIdx < choicePositions.length; cIdx++) {
-      const cp = choicePositions[cIdx];
+  if (bestChoicePositions.length >= 2) {
+    questionText = blockWithoutAns.slice(0, bestChoicePositions[0].matchStart).trim();
+    for (let cIdx = 0; cIdx < bestChoicePositions.length; cIdx++) {
+      const cp = bestChoicePositions[cIdx];
       const nextStart =
-        cIdx + 1 < choicePositions.length
-          ? choicePositions[cIdx + 1].matchStart
+        cIdx + 1 < bestChoicePositions.length
+          ? bestChoicePositions[cIdx + 1].matchStart
           : blockWithoutAns.length;
       const rawOpt = blockWithoutAns.slice(cp.textStart, nextStart).trim();
       const isStarred = cp.starred || rawOpt.endsWith('*');
       if (isStarred && !starredAnswer) {
         starredAnswer = cp.letter;
       }
-      choices[cp.letter] = rawOpt.replace(/\*+$/, '').replace(/\s+/g, ' ').trim();
+      choices[cp.letter] = rawOpt.replace(/\*+$/, '').replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, ' ').trim();
     }
   } else if (/\btrue\s*(?:or|\/)\s*false\b/i.test(blockWithoutAns)) {
     choices.A = 'True';
     choices.B = 'False';
-    choices.C = 'Both True and False';
-    choices.D = 'Cannot be determined';
+    choices.C = '';
+    choices.D = '';
   }
 
   return {
-    questionText: questionText.replace(/\s+/g, ' ').trim(),
+    questionText: preserveVerbatimMultiline(questionText),
     choices,
     starredAnswer,
-    foundChoiceCount: choicePositions.length,
+    foundChoiceCount: bestChoicePositions.length,
   };
 }
 
@@ -473,18 +513,23 @@ function parseChoiceAnchoredQuestions(
     const hasChoices = Boolean(currentChoices.A && currentChoices.B);
     if (stem.length >= 6 && hasChoices) {
       const itemNum = questions.length + 1;
+      const detectedAnswer = currentAnswer || answerKeyMap.get(itemNum);
       questions.push({
         id: `q-local-${Date.now()}-${questions.length}`,
         itemNumber: itemNum,
+        originalQuestionNumber: itemNum,
         questionText: stem,
         choices: {
-          A: currentChoices.A || 'Option A',
-          B: currentChoices.B || 'Option B',
-          C: currentChoices.C || 'Option C',
-          D: currentChoices.D || 'Option D',
+          A: currentChoices.A || '',
+          B: currentChoices.B || '',
+          C: currentChoices.C || '',
+          D: currentChoices.D || '',
         },
-        correctAnswer: currentAnswer || answerKeyMap.get(itemNum) || 'A',
+        correctAnswer: detectedAnswer || 'A',
+        answerVerified: Boolean(detectedAnswer),
+        verificationStatus: detectedAnswer ? 'approved' : 'needs_review',
         competency: itemCompetencyMap.get(itemNum) || '',
+        rawSourceSnippet: `${itemNum}. ${stem}\nA. ${currentChoices.A || ''}\nB. ${currentChoices.B || ''}\nC. ${currentChoices.C || ''}\nD. ${currentChoices.D || ''}`.slice(0, 600),
       });
     }
     pendingStemLines = [];
@@ -594,11 +639,11 @@ export function parseQuestionnaireTextLocally(
     }
   }
 
-  // 2. Split into numbered question blocks: "1. ...", "1) ...", "(1) ...", "1: ...", "Q1. ...", "Item 1:"
+  // 2. Split into numbered question blocks: "1. ...", "1) ...", "(1) ...", "1: ...", "1\t...", "Q1. ...", "Item 1:"
   const normalized = mainBody.replace(/\r\n/g, '\n');
   const startMatches: Array<{ index: number; itemNum: number; headerLen: number }> = [];
   const itemStartRegex =
-    /(?:^|\n)\s*(?:(?:Q(?:uestion)?|Item|No\.?)\s*#?\s*)?(?:\((\d{1,3})\)|(\d{1,3})\s*[.):\-])\s+/gi;
+    /(?:^|\n)[ \t]*(?:(?:Q(?:uestion)?|Item|No\.?)\s*#?\s*)?(?:\((\d{1,3})\)\s+|(\d{1,3})(?:[.):\-]\s+|\t+|[.)](?=[A-Z"'(\d])))/gi;
   let sm: RegExpExecArray | null;
   while ((sm = itemStartRegex.exec(normalized)) !== null) {
     const num = parseInt(sm[1] || sm[2], 10);
@@ -621,12 +666,12 @@ export function parseQuestionnaireTextLocally(
     const blockStart = current.index + current.headerLen;
     const blockEnd = i + 1 < startMatches.length ? startMatches[i + 1].index : normalized.length;
     const block = normalized.slice(blockStart, blockEnd).trim();
-    if (!block || block.length < 4) continue;
+    if (!block || block.length < 3) continue;
 
     // Extract inline Answer: X if present
     let inlineAns: 'A' | 'B' | 'C' | 'D' | undefined;
     const ansMatch = block.match(
-      /(?:Answer|Ans|Correct\s*Answer|Key)\s*[:\-]\s*([A-D])\b/i
+      /(?:^|\n|\s)(?:Answer|Ans|Correct\s*Answer|Key)\s*[:\-]\s*([A-D])\b/i
     );
     if (ansMatch) {
       inlineAns = ansMatch[1].toUpperCase() as 'A' | 'B' | 'C' | 'D';
@@ -642,19 +687,28 @@ export function parseQuestionnaireTextLocally(
     if (!extracted.questionText) continue;
 
     seenItemNumbers.add(current.itemNum);
+    const detectedAnswer =
+      inlineAns || extracted.starredAnswer || answerKeyMap.get(current.itemNum);
+    const rawOriginalSlice = normalized
+      .slice(current.index, blockEnd)
+      .trim()
+      .slice(0, 600);
     questions.push({
       id: `q-local-${Date.now()}-${questions.length}`,
       itemNumber: current.itemNum,
+      originalQuestionNumber: current.itemNum,
       questionText: extracted.questionText,
       choices: extracted.choices,
-      correctAnswer:
-        inlineAns || extracted.starredAnswer || answerKeyMap.get(current.itemNum) || 'A',
+      correctAnswer: detectedAnswer || 'A',
+      answerVerified: Boolean(detectedAnswer),
+      verificationStatus: detectedAnswer ? 'approved' : 'needs_review',
       competency: itemCompetencyMap.get(current.itemNum) || '',
+      rawSourceSnippet: rawOriginalSlice,
     });
   }
 
   const hasNumberedChoices = questions.some(
-    (q) => q.choices.A !== 'Option A' && q.choices.B !== 'Option B'
+    (q) => Boolean(q.choices.A.trim()) && Boolean(q.choices.B.trim())
   );
   if (questions.length > 0 && hasNumberedChoices) {
     return questions.sort((a, b) => a.itemNumber - b.itemNumber);
@@ -666,7 +720,7 @@ export function parseQuestionnaireTextLocally(
     answerKeyMap,
     itemCompetencyMap
   );
-  if (anchored.length > 0) {
+  if (anchored.length > 0 && anchored.length >= questions.length) {
     return anchored;
   }
 
@@ -799,17 +853,19 @@ export function buildTOSEntriesFromQuestions(
 ): TOSEntry[] {
   if (!questions || questions.length === 0) return [];
 
-  const grouped = new Map<string, number[]>();
+  const grouped = new Map<string, { nums: number[]; cogLevels: string[] }>();
   for (const q of questions) {
     const comp = (q.competency || '').trim();
     if (!comp) continue;
-    if (!grouped.has(comp)) grouped.set(comp, []);
-    grouped.get(comp)!.push(q.itemNumber);
+    if (!grouped.has(comp)) grouped.set(comp, { nums: [], cogLevels: [] });
+    const bucket = grouped.get(comp)!;
+    bucket.nums.push(q.itemNumber);
+    if (q.cognitiveLevel) bucket.cogLevels.push(q.cognitiveLevel);
   }
 
   const result: TOSEntry[] = [];
   let idx = 0;
-  for (const [rawComp, nums] of grouped.entries()) {
+  for (const [rawComp, bucket] of grouped.entries()) {
     const colonIdx = rawComp.indexOf(':');
     let competencyCode = '';
     let competency = rawComp;
@@ -817,12 +873,13 @@ export function buildTOSEntriesFromQuestions(
       competencyCode = rawComp.slice(0, colonIdx).trim();
       competency = rawComp.slice(colonIdx + 1).trim();
     }
+    const primaryCog = bucket.cogLevels[0] || 'Understanding';
     result.push({
       id: `tos-auto-${Date.now()}-${idx++}`,
       competencyCode,
       competency,
-      itemNumbers: Array.from(new Set(nums)).sort((a, b) => a - b),
-      cognitiveLevel: 'Understanding',
+      itemNumbers: Array.from(new Set(bucket.nums)).sort((a, b) => a - b),
+      cognitiveLevel: primaryCog,
     });
   }
 
@@ -859,6 +916,391 @@ export function buildTOSEntriesFromQuestions(
   }
 
   return result;
+}
+
+export interface ExamHeaderMetadata {
+  examTitle: string;
+  examInstructions: string;
+}
+
+/**
+ * Extracts verbatim exam title and general instructions/directions printed before Question #1.
+ * Never invents or rewrites text.
+ */
+export function extractExamHeaderMetadata(rawText: string): ExamHeaderMetadata {
+  if (!rawText || !rawText.trim()) {
+    return { examTitle: '', examInstructions: '' };
+  }
+  const normalized = rawText.replace(/\r\n/g, '\n');
+  const firstQMatch = normalized.match(
+    /(?:^|\n)[ \t]*(?:(?:Q(?:uestion)?|Item|No\.?)\s*#?\s*)?(?:\(1\)\s+|1(?:[.):\-]\s+|\t+|[.)](?=[A-Z"'(\d])))/i
+  );
+  const headerBlock = firstQMatch && firstQMatch.index !== undefined
+    ? normalized.slice(0, firstQMatch.index).trim()
+    : normalized.split('\n').slice(0, 12).join('\n').trim();
+
+  if (!headerBlock) {
+    return { examTitle: '', examInstructions: '' };
+  }
+
+  const lines = headerBlock
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  let examTitle = '';
+  const instructionLines: string[] = [];
+  let inInstructions = false;
+
+  for (const line of lines) {
+    if (/^(?:directions?|instructions?|general\s+directions?)\s*[:.\-]/i.test(line)) {
+      inInstructions = true;
+      instructionLines.push(line);
+      continue;
+    }
+    if (inInstructions) {
+      if (/^(?:name|grade|section|date|score)\s*[:_]/i.test(line)) {
+        inInstructions = false;
+      } else {
+        instructionLines.push(line);
+      }
+      continue;
+    }
+    if (
+      !examTitle &&
+      /(?:examination|exam|test|assessment|quarter|term|periodical|summative|diagnostic)/i.test(
+        line
+      ) &&
+      line.length <= 180
+    ) {
+      examTitle = line;
+    }
+  }
+
+  if (!examTitle && lines.length > 0) {
+    const candidate = lines.find(
+      (l) =>
+        !/^(republic of the philippines|department of education|region|division|name:|date:|score:|grade|section:)/i.test(
+          l
+        ) && l.length >= 6 && l.length <= 160
+    );
+    if (candidate) examTitle = candidate;
+  }
+
+  return {
+    examTitle: examTitle.slice(0, 200),
+    examInstructions: instructionLines.join('\n').slice(0, 2000),
+  };
+}
+
+export interface TosAlignmentResult {
+  alignedQuestions: ExamQuestion[];
+  matchedCount: number;
+  unmatchedItemNumbers: number[];
+  tosOnlyItemNumbers: number[];
+  tosTotalItemCount: number;
+}
+
+/**
+ * Aligns extracted questions with an uploaded Table of Specifications (TOS) strictly by
+ * permanent original itemNumber. Never modifies questionText, choices, or original numbering,
+ * and never invents TOS mappings when an item number is not listed in the TOS.
+ */
+export function alignQuestionsWithTOS(
+  questions: ExamQuestion[],
+  tosEntries: TOSEntry[]
+): TosAlignmentResult {
+  const itemLookup = new Map<
+    number,
+    { competency: string; competencyCode: string; cognitiveLevel: string }
+  >();
+  const tosAllItems = new Set<number>();
+
+  for (const entry of tosEntries) {
+    const label = entry.competencyCode
+      ? `${entry.competencyCode}: ${entry.competency}`
+      : entry.competency;
+    for (const num of entry.itemNumbers) {
+      if (num > 0) {
+        tosAllItems.add(num);
+        if (!itemLookup.has(num)) {
+          itemLookup.set(num, {
+            competency: label,
+            competencyCode: entry.competencyCode || '',
+            cognitiveLevel: entry.cognitiveLevel || 'Understanding',
+          });
+        }
+      }
+    }
+  }
+
+  const questionItemSet = new Set<number>();
+  const unmatchedItemNumbers: number[] = [];
+  let matchedCount = 0;
+
+  const alignedQuestions: ExamQuestion[] = questions.map((q) => {
+    const origNum = q.originalQuestionNumber ?? q.itemNumber;
+    questionItemSet.add(origNum);
+    const hit = itemLookup.get(origNum);
+    if (hit) {
+      matchedCount += 1;
+      return {
+        ...q,
+        originalQuestionNumber: origNum,
+        competency: hit.competency,
+        competencyCode: hit.competencyCode || q.competencyCode,
+        cognitiveLevel: hit.cognitiveLevel || q.cognitiveLevel,
+        tosMatched: true,
+      };
+    }
+    if (tosEntries.length > 0) {
+      unmatchedItemNumbers.push(origNum);
+    }
+    return {
+      ...q,
+      originalQuestionNumber: origNum,
+      tosMatched: tosEntries.length > 0 ? false : q.tosMatched,
+    };
+  });
+
+  const tosOnlyItemNumbers = Array.from(tosAllItems)
+    .filter((num) => !questionItemSet.has(num))
+    .sort((a, b) => a - b);
+
+  return {
+    alignedQuestions,
+    matchedCount,
+    unmatchedItemNumbers: Array.from(new Set(unmatchedItemNumbers)).sort((a, b) => a - b),
+    tosOnlyItemNumbers,
+    tosTotalItemCount: tosAllItems.size,
+  };
+}
+
+export interface QuestionValidationReport {
+  totalItems: number;
+  verifiedAnswerCount: number;
+  unverifiedAnswerItemNumbers: number[];
+  missingChoiceItemNumbers: number[];
+  missingQuestionNumbers: number[];
+  outOfOrderItemNumbers: number[];
+  duplicateQuestionItemNumbers: number[];
+  duplicateItemNumbers: number[];
+  uncertainOcrItemNumbers: number[];
+  tosMatchedCount: number;
+  tosUnmatchedItemNumbers: number[];
+  tosExpectedItemCount: number;
+  tosCountMismatch: boolean;
+  hasIssues: boolean;
+}
+
+export function validateExtractedQuestions(
+  questions: ExamQuestion[],
+  tosEntries: TOSEntry[] = []
+): QuestionValidationReport {
+  const unverifiedAnswerItemNumbers: number[] = [];
+  const missingChoiceItemNumbers: number[] = [];
+  const duplicateQuestionItemNumbers: number[] = [];
+  const duplicateItemNumbers: number[] = [];
+  const outOfOrderItemNumbers: number[] = [];
+  const uncertainOcrItemNumbers: number[] = [];
+
+  const seenNumbers = new Set<number>();
+  const seenStems = new Map<string, number>();
+  let maxItemNumber = 0;
+  let prevItemNumber = 0;
+
+  for (const q of questions) {
+    const num = q.originalQuestionNumber ?? q.itemNumber;
+    if (num > maxItemNumber) maxItemNumber = num;
+    if (prevItemNumber > 0 && num < prevItemNumber) {
+      outOfOrderItemNumbers.push(num);
+    }
+    prevItemNumber = num;
+
+    const needsAnswerVerification =
+      q.answerVerified === false || q.verificationStatus === 'needs_review';
+    if (needsAnswerVerification) {
+      unverifiedAnswerItemNumbers.push(num);
+    }
+
+    if (q.uncertainOcr) {
+      uncertainOcrItemNumbers.push(num);
+    }
+
+    const choiceVals = [q.choices.A, q.choices.B, q.choices.C, q.choices.D];
+    const hasMissingOrPlaceholderChoice = choiceVals.some((val, idx) => {
+      const trimmed = (val || '').trim();
+      const placeholder = `Option ${String.fromCharCode(65 + idx)}`;
+      return !trimmed || trimmed === placeholder;
+    });
+    if (hasMissingOrPlaceholderChoice) {
+      missingChoiceItemNumbers.push(num);
+    }
+
+    if (seenNumbers.has(num)) {
+      duplicateItemNumbers.push(num);
+    } else {
+      seenNumbers.add(num);
+    }
+
+    const normStem = (q.questionText || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    if (normStem.length >= 12) {
+      if (seenStems.has(normStem)) {
+        duplicateQuestionItemNumbers.push(num);
+      } else {
+        seenStems.set(normStem, num);
+      }
+    }
+  }
+
+  // Detect missing question numbers (gaps between 1..maxItemNumber)
+  const missingQuestionNumbers: number[] = [];
+  if (maxItemNumber > 0 && maxItemNumber <= 250) {
+    for (let n = 1; n <= maxItemNumber; n++) {
+      if (!seenNumbers.has(n)) {
+        missingQuestionNumbers.push(n);
+      }
+    }
+  }
+
+  // TOS alignment validation
+  const tosAllItems = new Set<number>();
+  for (const entry of tosEntries) {
+    for (const n of entry.itemNumbers) {
+      if (n > 0) tosAllItems.add(n);
+    }
+  }
+  const tosExpectedItemCount = tosAllItems.size;
+  let tosMatchedCount = 0;
+  const tosUnmatchedItemNumbers: number[] = [];
+  if (tosExpectedItemCount > 0) {
+    for (const q of questions) {
+      const num = q.originalQuestionNumber ?? q.itemNumber;
+      if (tosAllItems.has(num)) {
+        tosMatchedCount += 1;
+      } else {
+        tosUnmatchedItemNumbers.push(num);
+      }
+    }
+  } else {
+    for (const q of questions) {
+      if (q.tosMatched) tosMatchedCount += 1;
+    }
+  }
+  const tosCountMismatch =
+    tosExpectedItemCount > 0 && questions.length !== tosExpectedItemCount;
+
+  const totalItems = questions.length;
+  const verifiedAnswerCount = totalItems - unverifiedAnswerItemNumbers.length;
+
+  return {
+    totalItems,
+    verifiedAnswerCount,
+    unverifiedAnswerItemNumbers,
+    missingChoiceItemNumbers,
+    missingQuestionNumbers,
+    outOfOrderItemNumbers,
+    duplicateQuestionItemNumbers,
+    duplicateItemNumbers,
+    uncertainOcrItemNumbers,
+    tosMatchedCount,
+    tosUnmatchedItemNumbers,
+    tosExpectedItemCount,
+    tosCountMismatch,
+    hasIssues:
+      unverifiedAnswerItemNumbers.length > 0 ||
+      missingChoiceItemNumbers.length > 0 ||
+      missingQuestionNumbers.length > 0 ||
+      duplicateQuestionItemNumbers.length > 0 ||
+      duplicateItemNumbers.length > 0 ||
+      uncertainOcrItemNumbers.length > 0 ||
+      tosCountMismatch ||
+      tosUnmatchedItemNumbers.length > 0,
+  };
+}
+
+export interface TosCognitiveSummaryRow {
+  level: string;
+  count: number;
+  percentage: number;
+  itemNumbers: number[];
+}
+
+export interface TosDistributionSummary {
+  totalItems: number;
+  cognitiveBreakdown: TosCognitiveSummaryRow[];
+  recognizedEntries: TOSEntry[];
+}
+
+export function buildTosDistributionSummary(
+  questions: ExamQuestion[],
+  existingTosEntries: TOSEntry[],
+  subjectHeader?: string
+): TosDistributionSummary {
+  const recognizedEntries =
+    existingTosEntries.length > 0
+      ? existingTosEntries
+      : buildTOSEntriesFromQuestions(questions, subjectHeader);
+
+  const canonicalLevels = [
+    'Remembering',
+    'Understanding',
+    'Applying',
+    'Analyzing',
+    'Evaluating',
+    'Creating',
+  ];
+
+  const itemLevelMap = new Map<number, string>();
+  for (const entry of recognizedEntries) {
+    const matchedLevel =
+      canonicalLevels.find((lvl) =>
+        (entry.cognitiveLevel || '').toLowerCase().includes(lvl.toLowerCase().slice(0, 5))
+      ) || 'Understanding';
+    for (const num of entry.itemNumbers) {
+      itemLevelMap.set(num, matchedLevel);
+    }
+  }
+  for (const q of questions) {
+    if (q.cognitiveLevel) {
+      const matchedLevel =
+        canonicalLevels.find((lvl) =>
+          q.cognitiveLevel!.toLowerCase().includes(lvl.toLowerCase().slice(0, 5))
+        ) || q.cognitiveLevel;
+      itemLevelMap.set(q.itemNumber, matchedLevel);
+    }
+  }
+
+  const buckets = new Map<string, number[]>();
+  for (const lvl of canonicalLevels) buckets.set(lvl, []);
+
+  for (const q of questions) {
+    const lvl = itemLevelMap.get(q.itemNumber) || 'Understanding';
+    if (!buckets.has(lvl)) buckets.set(lvl, []);
+    buckets.get(lvl)!.push(q.itemNumber);
+  }
+
+  const totalItems = Math.max(1, questions.length);
+  const cognitiveBreakdown: TosCognitiveSummaryRow[] = canonicalLevels
+    .map((level) => {
+      const nums = Array.from(new Set(buckets.get(level) || [])).sort((a, b) => a - b);
+      return {
+        level,
+        count: nums.length,
+        percentage: Math.round((nums.length / totalItems) * 100),
+        itemNumbers: nums,
+      };
+    })
+    .filter((row) => row.count > 0);
+
+  return {
+    totalItems: questions.length,
+    cognitiveBreakdown,
+    recognizedEntries,
+  };
 }
 
 export interface DirectGoogleFetchResult {

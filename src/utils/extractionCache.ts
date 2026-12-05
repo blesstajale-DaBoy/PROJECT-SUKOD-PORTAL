@@ -16,7 +16,7 @@ export interface CachedTOSResult {
 
 type CacheValue = CachedQuestionnaireResult | CachedTOSResult;
 
-const STORAGE_KEY = 'sukod_extraction_cache_v1';
+const STORAGE_KEY = 'sukod_extraction_cache_v2_verbatim';
 const MAX_ENTRIES = 20;
 const TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
 

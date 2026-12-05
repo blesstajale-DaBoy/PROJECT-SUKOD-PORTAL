@@ -23,6 +23,7 @@ import {
   TermOption,
 } from '../types/assessment';
 import {
+  classifyProficiencyLevelByMps,
   computeGradeLevelConsolidatedTable,
   computeJhsLearningAreaTable,
   computeOverallMpsByTerm,
@@ -36,6 +37,7 @@ import {
   formatSubjectDisplayTitle,
   getSectionLeastLearnedCompetencies,
   inferDepartmentFromGrade,
+  matchJhsLearningArea,
 } from '../utils/calculations';
 import { exportConsolidatedToExcel } from '../utils/excelService';
 import { OfficialAssessmentTable } from './OfficialAssessmentTable';
@@ -54,7 +56,9 @@ interface AdminConsolidatedViewProps {
   schoolYear: string;
   onChangeSchoolIdentity?: (nextSchoolName: string, nextSchoolYear: string) => void;
   onEditSection: (record: SectionAssessment) => void;
+  onSaveSections?: (updatedRecords: SectionAssessment[]) => void;
   onDeleteSection: (recordId: string) => void;
+  onDeleteSections?: (recordIds: string[], label?: string) => void;
   onConductExam: (record: SectionAssessment) => void;
   onOpenUpload: () => void;
 }
@@ -95,6 +99,8 @@ interface NineColumnConsolidatedTableProps {
   meanRow: ConsolidatedLearningAreaRow;
   extraControls?: React.ReactNode;
   emptyMessage?: string;
+  onEditRow?: (row: ConsolidatedLearningAreaRow) => void;
+  onDeleteRow?: (row: ConsolidatedLearningAreaRow) => void;
 }
 
 const NineColumnConsolidatedTable: React.FC<NineColumnConsolidatedTableProps> = ({
@@ -109,7 +115,16 @@ const NineColumnConsolidatedTable: React.FC<NineColumnConsolidatedTableProps> = 
   meanRow,
   extraControls,
   emptyMessage,
+  onEditRow,
+  onDeleteRow,
 }) => {
+  const [confirmDeleteLabel, setConfirmDeleteLabel] = useState<string | null>(null);
+  const showActions = Boolean(onEditRow || onDeleteRow);
+
+  useEffect(() => {
+    setConfirmDeleteLabel(null);
+  }, [selectedTerm, rows.length]);
+
   return (
     <section id={id} className="space-y-4 scroll-mt-20">
       <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
@@ -181,49 +196,118 @@ const NineColumnConsolidatedTable: React.FC<NineColumnConsolidatedTableProps> = 
                   <th className="border border-[#8E2A3F] px-3 py-2.5 text-left font-bold min-w-[140px]">
                     PROFICIENCY LEVELS
                   </th>
+                  {showActions && (
+                    <th className="no-print border border-[#8E2A3F] px-3 py-2.5 text-center font-bold min-w-[142px]">
+                      ACTION
+                    </th>
+                  )}
                 </tr>
               </thead>
               <tbody>
-                {rows.map((row, idx) => (
-                  <tr
-                    key={row.label}
-                    className={`${
-                      idx % 2 === 1 ? 'bg-[#FDF5F7]' : 'bg-white'
-                    } hover:bg-[#F8E8EC]/60 transition-colors`}
-                  >
-                    <td className="border border-stone-200 px-3 py-2.5 font-bold text-[#661224] whitespace-nowrap">
-                      {row.label}
-                    </td>
-                    <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums font-semibold bg-[#FEFAEE] text-[#93640C]">
-                      {formatNullablePct(row.mps)}
-                    </td>
-                    <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
-                      {formatNullablePct(row.highlyProficientPct)}
-                    </td>
-                    <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
-                      {formatNullablePct(row.proficientPct)}
-                    </td>
-                    <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
-                      {formatNullablePct(row.nearlyProficientPct)}
-                    </td>
-                    <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
-                      {formatNullablePct(row.lowProficientPct)}
-                    </td>
-                    <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
-                      {formatNullablePct(row.notProficientPct)}
-                    </td>
-                    <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums font-semibold bg-[#FEFAEE] text-[#93640C]">
-                      {formatNullablePct(row.totalPct)}
-                    </td>
-                    <td
-                      className={`border border-stone-200 px-3 py-2.5 whitespace-nowrap ${getProficiencyLevelTextStyle(
-                        row.proficiencyLevel
-                      )}`}
+                {rows.map((row, idx) => {
+                  const isConfirmingDelete = confirmDeleteLabel === row.label;
+                  return (
+                    <tr
+                      key={row.label}
+                      className={`${
+                        idx % 2 === 1 ? 'bg-[#FDF5F7]' : 'bg-white'
+                      } hover:bg-[#F8E8EC]/60 transition-colors`}
                     >
-                      {row.proficiencyLevel}
-                    </td>
-                  </tr>
-                ))}
+                      <td className="border border-stone-200 px-3 py-2.5 font-bold text-[#661224] whitespace-nowrap">
+                        {row.label}
+                      </td>
+                      <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums font-semibold bg-[#FEFAEE] text-[#93640C]">
+                        {formatNullablePct(row.mps)}
+                      </td>
+                      <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
+                        {formatNullablePct(row.highlyProficientPct)}
+                      </td>
+                      <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
+                        {formatNullablePct(row.proficientPct)}
+                      </td>
+                      <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
+                        {formatNullablePct(row.nearlyProficientPct)}
+                      </td>
+                      <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
+                        {formatNullablePct(row.lowProficientPct)}
+                      </td>
+                      <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums text-stone-800">
+                        {formatNullablePct(row.notProficientPct)}
+                      </td>
+                      <td className="border border-stone-200 px-2.5 py-2.5 text-right font-mono tabular-nums font-semibold bg-[#FEFAEE] text-[#93640C]">
+                        {formatNullablePct(row.totalPct)}
+                      </td>
+                      <td
+                        className={`border border-stone-200 px-3 py-2.5 whitespace-nowrap ${getProficiencyLevelTextStyle(
+                          row.proficiencyLevel
+                        )}`}
+                      >
+                        {row.proficiencyLevel}
+                      </td>
+                      {showActions && (
+                        <td className="no-print border border-stone-200 px-2.5 py-2 text-center whitespace-nowrap">
+                          {isConfirmingDelete ? (
+                            <div className="inline-flex items-center justify-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDeleteRow?.(row);
+                                  setConfirmDeleteLabel(null);
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded transition-colors cursor-pointer"
+                              >
+                                <Check className="w-3 h-3" />
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteLabel(null)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-stone-600 bg-stone-100 hover:bg-stone-200 rounded transition-colors cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center justify-center gap-1.5">
+                              {onEditRow && (
+                                <button
+                                  type="button"
+                                  onClick={() => onEditRow(row)}
+                                  title={`Edit ${row.label} (${selectedTerm})`}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-stone-700 hover:text-[#661224] hover:bg-[#FDF5F7] border border-stone-200 rounded transition-colors cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  <span>Edit</span>
+                                </button>
+                              )}
+                              {onDeleteRow && (
+                                <button
+                                  type="button"
+                                  disabled={!row.hasData}
+                                  onClick={() => setConfirmDeleteLabel(row.label)}
+                                  title={
+                                    row.hasData
+                                      ? `Delete ${row.label} records (${selectedTerm})`
+                                      : `No recorded data to delete for ${row.label}`
+                                  }
+                                  className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border rounded transition-colors ${
+                                    row.hasData
+                                      ? 'text-red-700 border-red-200 hover:bg-red-50 cursor-pointer'
+                                      : 'text-stone-300 border-stone-200 cursor-not-allowed'
+                                  }`}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Delete</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
 
                 {/* MEAN Row */}
                 <tr className="bg-[#661224] text-white font-bold">
@@ -254,6 +338,11 @@ const NineColumnConsolidatedTable: React.FC<NineColumnConsolidatedTableProps> = 
                   <td className="border border-[#8E2A3F] px-3 py-2.5 text-[#FBF1D6] whitespace-nowrap">
                     {meanRow.proficiencyLevel}
                   </td>
+                  {showActions && (
+                    <td className="no-print border border-[#8E2A3F] px-3 py-2.5 text-center text-rose-200 font-normal whitespace-nowrap">
+                      Consolidated
+                    </td>
+                  )}
                 </tr>
               </tbody>
             </table>
@@ -283,6 +372,37 @@ const NineColumnConsolidatedTable: React.FC<NineColumnConsolidatedTableProps> = 
   );
 };
 
+type ConsolidatedTableKind = 'jhs_area' | 'shs_core' | 'grade_level';
+
+interface ConsolidatedRowEditTarget {
+  kind: ConsolidatedTableKind;
+  tableTitle: string;
+  term: TermOption;
+  row: ConsolidatedLearningAreaRow;
+}
+
+function buildProportionalProficiency(
+  takers: number,
+  pcts: { hp: number; p: number; np: number; lp: number; notP: number }
+) {
+  const safeTakers = Math.max(1, Math.round(takers || 40));
+  const sumPct = pcts.hp + pcts.p + pcts.np + pcts.lp + pcts.notP;
+  const norm = sumPct > 0 ? sumPct : 100;
+  const toPair = (pct: number) => {
+    const n = Math.max(0, Math.round((pct / norm) * safeTakers));
+    const male = Math.floor(n / 2);
+    const female = n - male;
+    return { male, female };
+  };
+  return {
+    highlyProficient: toPair(pcts.hp),
+    proficient: toPair(pcts.p),
+    nearlyProficient: toPair(pcts.np),
+    lowProficient: toPair(pcts.lp),
+    notProficient: toPair(pcts.notP),
+  };
+}
+
 export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
   records,
   examPackages = [],
@@ -292,7 +412,9 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
   schoolYear,
   onChangeSchoolIdentity,
   onEditSection,
+  onSaveSections,
   onDeleteSection,
+  onDeleteSections,
   onConductExam,
   onOpenUpload,
 }) => {
@@ -304,6 +426,18 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
   const [isEditingIdentity, setIsEditingIdentity] = useState(false);
   const [draftSchoolName, setDraftSchoolName] = useState(schoolName);
   const [draftSchoolYear, setDraftSchoolYear] = useState(schoolYear);
+
+  // Edit Consolidated Row Modal state (shared across JHS Learning Areas, SHS Core Learning Areas, and Grade Levels 7–12)
+  const [editingRowTarget, setEditingRowTarget] = useState<ConsolidatedRowEditTarget | null>(null);
+  const [editMps, setEditMps] = useState('0');
+  const [editHpPct, setEditHpPct] = useState('0');
+  const [editPPct, setEditPPct] = useState('0');
+  const [editNpPct, setEditNpPct] = useState('0');
+  const [editLpPct, setEditLpPct] = useState('0');
+  const [editNotPPct, setEditNotPPct] = useState('0');
+  const [editTakers, setEditTakers] = useState('40');
+  const [editRowError, setEditRowError] = useState<string | null>(null);
+  const [confirmSubDeleteId, setConfirmSubDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     setConsolidatedTerm(term);
@@ -326,6 +460,213 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
     const nextYear = draftSchoolYear.trim() || schoolYear;
     onChangeSchoolIdentity(nextName, nextYear);
     setIsEditingIdentity(false);
+  };
+
+  const getMatchingRecordsForConsolidatedRow = (
+    kind: ConsolidatedTableKind,
+    rowLabel: string,
+    targetTerm: TermOption
+  ): SectionAssessment[] => {
+    if (kind === 'jhs_area') {
+      return records.filter((r) => {
+        const dept = r.department || inferDepartmentFromGrade(r.gradeLevel);
+        return (
+          dept === 'JHS' &&
+          r.term === targetTerm &&
+          matchJhsLearningArea(r.subject || r.subjectHeader, rowLabel)
+        );
+      });
+    }
+    if (kind === 'shs_core') {
+      return records.filter((r) => {
+        const dept = r.department || inferDepartmentFromGrade(r.gradeLevel);
+        if (dept !== 'SHS' || r.term !== targetTerm) return false;
+        if (shsCoreOnly && r.shsCategory && r.shsCategory !== 'Core Subject') return false;
+        return r.subject.trim().toUpperCase() === rowLabel.trim().toUpperCase();
+      });
+    }
+    return records.filter(
+      (r) =>
+        r.term === targetTerm &&
+        r.gradeLevel.trim().toLowerCase() === rowLabel.trim().toLowerCase()
+    );
+  };
+
+  const openConsolidatedRowEditor = (
+    kind: ConsolidatedTableKind,
+    tableTitle: string,
+    targetTerm: TermOption,
+    row: ConsolidatedLearningAreaRow
+  ) => {
+    setEditingRowTarget({ kind, tableTitle, term: targetTerm, row });
+    setEditMps(row.mps !== null ? row.mps.toFixed(2) : '75.00');
+    setEditHpPct(row.highlyProficientPct !== null ? row.highlyProficientPct.toFixed(2) : '0.00');
+    setEditPPct(row.proficientPct !== null ? row.proficientPct.toFixed(2) : '0.00');
+    setEditNpPct(row.nearlyProficientPct !== null ? row.nearlyProficientPct.toFixed(2) : '0.00');
+    setEditLpPct(row.lowProficientPct !== null ? row.lowProficientPct.toFixed(2) : '0.00');
+    setEditNotPPct(row.notProficientPct !== null ? row.notProficientPct.toFixed(2) : '0.00');
+    setEditTakers(row.totalTakers > 0 ? String(row.totalTakers) : '40');
+    setEditRowError(null);
+    setConfirmSubDeleteId(null);
+  };
+
+  const handleSaveConsolidatedRowEdit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRowTarget) return;
+    setEditRowError(null);
+
+    const mpsVal = Math.max(0, Math.min(100, Number(editMps)));
+    const hpVal = Math.max(0, Math.min(100, Number(editHpPct) || 0));
+    const pVal = Math.max(0, Math.min(100, Number(editPPct) || 0));
+    const npVal = Math.max(0, Math.min(100, Number(editNpPct) || 0));
+    const lpVal = Math.max(0, Math.min(100, Number(editLpPct) || 0));
+    const notPVal = Math.max(0, Math.min(100, Number(editNotPPct) || 0));
+    const totalPct = Math.round((hpVal + pVal + npVal + lpVal + notPVal) * 100) / 100;
+
+    if (!Number.isFinite(mpsVal)) {
+      setEditRowError('Please enter a valid MPS (%) value between 0 and 100.');
+      return;
+    }
+
+    const matched = getMatchingRecordsForConsolidatedRow(
+      editingRowTarget.kind,
+      editingRowTarget.row.label,
+      editingRowTarget.term
+    );
+    const completed = matched.filter(
+      (r) => r.examStatus === 'completed' && (r.actualTakers > 0 || r.mps > 0)
+    );
+    const nowIso = new Date().toISOString();
+
+    let updatedRecords: SectionAssessment[] = [];
+
+    if (completed.length > 0) {
+      updatedRecords = completed.map((rec) => {
+        const takers = rec.actualTakers > 0 ? rec.actualTakers : 40;
+        const totalItems = rec.totalItems > 0 ? rec.totalItems : 50;
+        return {
+          ...rec,
+          examStatus: 'completed',
+          actualTakers: takers,
+          mps: Math.round(mpsVal * 100) / 100,
+          average: Math.round(((mpsVal / 100) * totalItems) * 100) / 100,
+          proficiency: buildProportionalProficiency(takers, {
+            hp: hpVal,
+            p: pVal,
+            np: npVal,
+            lp: lpVal,
+            notP: notPVal,
+          }),
+          rawUploaded: {
+            ...rec.rawUploaded,
+            hpPct: hpVal,
+            pPct: pVal,
+            npPct: npVal,
+            lpPct: lpVal,
+            notPPct: notPVal,
+            totalNPct: totalPct,
+            consolidatedOverride: true,
+          },
+          updatedAt: nowIso,
+        };
+      });
+    } else {
+      const takers = Math.max(1, Math.round(Number(editTakers) || 40));
+      const labelUpper = editingRowTarget.row.label.trim().toUpperCase();
+      const dept: Department =
+        editingRowTarget.kind === 'shs_core'
+          ? 'SHS'
+          : editingRowTarget.kind === 'jhs_area'
+          ? 'JHS'
+          : inferDepartmentFromGrade(editingRowTarget.row.label);
+      const gradeLevel =
+        editingRowTarget.kind === 'grade_level'
+          ? editingRowTarget.row.label
+          : dept === 'SHS'
+          ? 'Grade 11'
+          : 'Grade 7';
+      const gradeNum = gradeLevel.replace(/\D/g, '') || (dept === 'SHS' ? '11' : '7');
+      const subject =
+        editingRowTarget.kind === 'grade_level'
+          ? `${labelUpper} CONSOLIDATED`
+          : labelUpper;
+      const subjectHeader =
+        editingRowTarget.kind === 'grade_level'
+          ? `${labelUpper} CONSOLIDATED`
+          : `${labelUpper} - ${gradeNum}`;
+
+      const created: SectionAssessment = {
+        id: `sec-cons-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        subject,
+        department: dept,
+        gradeLevel,
+        shsCategory: dept === 'SHS' ? 'Core Subject' : undefined,
+        subjectHeader,
+        term: editingRowTarget.term,
+        schoolYear,
+        section: `${labelUpper} CONSOLIDATED`,
+        teacherId: 'admin-principal',
+        teacherProfile: {
+          name: 'School-Wide Consolidated Entry',
+          age: '',
+          sex: '',
+          civilStatus: 'Single',
+          educationalAttainment: '',
+          position: 'Super Admin',
+          ipcrfSchoolYear: schoolYear,
+          ipcrfRating: 'Outstanding',
+        },
+        examStatus: 'completed',
+        totalItems: 50,
+        actualTakers: takers,
+        minScore: 0,
+        maxScore: 50,
+        average: Math.round(((mpsVal / 100) * 50) * 100) / 100,
+        median: Math.round(((mpsVal / 100) * 50) * 100) / 100,
+        stdDeviation: 0,
+        mps: Math.round(mpsVal * 100) / 100,
+        proficiency: buildProportionalProficiency(takers, {
+          hp: hpVal,
+          p: pVal,
+          np: npVal,
+          lp: lpVal,
+          notP: notPVal,
+        }),
+        rawUploaded: {
+          hpPct: hpVal,
+          pPct: pVal,
+          npPct: npVal,
+          lpPct: lpVal,
+          notPPct: notPVal,
+          totalNPct: totalPct,
+          consolidatedOverride: true,
+        },
+        updatedAt: nowIso,
+      };
+      updatedRecords = [created];
+    }
+
+    if (onSaveSections) {
+      onSaveSections(updatedRecords);
+    }
+    setEditingRowTarget(null);
+    setConfirmSubDeleteId(null);
+    setEditRowError(null);
+  };
+
+  const handleDeleteConsolidatedRow = (
+    kind: ConsolidatedTableKind,
+    targetTerm: TermOption,
+    row: ConsolidatedLearningAreaRow
+  ) => {
+    const matched = getMatchingRecordsForConsolidatedRow(kind, row.label, targetTerm);
+    const ids = matched.map((r) => r.id);
+    if (ids.length === 0) return;
+    if (onDeleteSections) {
+      onDeleteSections(ids, `${row.label} (${targetTerm})`);
+    } else {
+      ids.forEach((id) => onDeleteSection(id));
+    }
   };
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -1645,6 +1986,15 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
         onSelectTerm={setJhsAreaTerm}
         rows={jhsLearningAreaTable.rows}
         meanRow={jhsLearningAreaTable.meanRow}
+        onEditRow={(row) =>
+          openConsolidatedRowEditor(
+            'jhs_area',
+            'Over-all Consolidated Data According to JHS Learning Areas',
+            jhsAreaTerm,
+            row
+          )
+        }
+        onDeleteRow={(row) => handleDeleteConsolidatedRow('jhs_area', jhsAreaTerm, row)}
       />
 
       {/* ==================== 4. OVER-ALL CONSOLIDATED DATA ACCORDING TO SHS CORE LEARNING AREAS ==================== */}
@@ -1661,6 +2011,15 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
         emptyMessage={`No SHS ${
           shsCoreOnly ? 'Core ' : ''
         }subjects recorded for ${shsCoreTerm}.`}
+        onEditRow={(row) =>
+          openConsolidatedRowEditor(
+            'shs_core',
+            'Over-all Consolidated Data According to SHS CORE Learning Areas',
+            shsCoreTerm,
+            row
+          )
+        }
+        onDeleteRow={(row) => handleDeleteConsolidatedRow('shs_core', shsCoreTerm, row)}
         extraControls={
           <div className="inline-flex items-center p-0.5 bg-white/15 rounded-md">
             <button
@@ -1696,7 +2055,315 @@ export const AdminConsolidatedView: React.FC<AdminConsolidatedViewProps> = ({
         onSelectTerm={setGradeLevelTerm}
         rows={gradeLevelTable.rows}
         meanRow={gradeLevelTable.meanRow}
+        onEditRow={(row) =>
+          openConsolidatedRowEditor(
+            'grade_level',
+            'Over-all Consolidated Assessment Data by Grade Levels (Grades 7–12)',
+            gradeLevelTerm,
+            row
+          )
+        }
+        onDeleteRow={(row) => handleDeleteConsolidatedRow('grade_level', gradeLevelTerm, row)}
       />
+
+      {/* ==================== EDIT CONSOLIDATED ROW MODAL ==================== */}
+      {editingRowTarget && (() => {
+        const matchedSections = getMatchingRecordsForConsolidatedRow(
+          editingRowTarget.kind,
+          editingRowTarget.row.label,
+          editingRowTarget.term
+        );
+        const completedMatched = matchedSections.filter(
+          (r) => r.examStatus === 'completed' && (r.actualTakers > 0 || r.mps > 0)
+        );
+        const parsedMps = Number(editMps);
+        const parsedHp = Number(editHpPct) || 0;
+        const parsedP = Number(editPPct) || 0;
+        const parsedNp = Number(editNpPct) || 0;
+        const parsedLp = Number(editLpPct) || 0;
+        const parsedNotP = Number(editNotPPct) || 0;
+        const previewTotal =
+          Math.round((parsedHp + parsedP + parsedNp + parsedLp + parsedNotP) * 100) / 100;
+        const previewLevel = Number.isFinite(parsedMps)
+          ? classifyProficiencyLevelByMps(parsedMps)
+          : '—';
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto">
+            <div className="w-full max-w-2xl bg-white rounded-xl border border-stone-200 shadow-2xl overflow-hidden my-auto max-h-[90vh] flex flex-col">
+              <div className="bg-[#661224] text-white px-5 py-3.5 flex items-center justify-between gap-3 border-b-2 border-[#C99422] shrink-0">
+                <div className="min-w-0">
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-[#FBF1D6] truncate">
+                    {editingRowTarget.tableTitle} · {editingRowTarget.term}
+                  </p>
+                  <h3 className="text-sm sm:text-base font-bold truncate">
+                    Edit Consolidated Data — {editingRowTarget.row.label}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingRowTarget(null);
+                    setConfirmSubDeleteId(null);
+                    setEditRowError(null);
+                  }}
+                  className="p-1 rounded text-[#FBF1D6] hover:bg-white/15 cursor-pointer shrink-0"
+                  aria-label="Close edit consolidated row modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-5 overflow-y-auto">
+                {editRowError && (
+                  <div className="px-3 py-2 rounded-md bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                    {editRowError}
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveConsolidatedRowEdit} className="space-y-4">
+                  <div className="rounded-lg border border-stone-200 bg-[#FAF8F8] p-4 space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-[#661224]">
+                        Consolidated Metrics ({editingRowTarget.term})
+                      </p>
+                      <span className="text-[11px] text-stone-500">
+                        {completedMatched.length > 0
+                          ? `Applies to ${completedMatched.length} completed section record${
+                              completedMatched.length === 1 ? '' : 's'
+                            }`
+                          : 'Creates a new consolidated assessment record for this row'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-[#7A5107] mb-1">
+                          MPS (%) *
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          max="100"
+                          required
+                          value={editMps}
+                          onChange={(e) => setEditMps(e.target.value)}
+                          className="w-full px-3 py-2 text-xs font-mono bg-[#FEFAEE] border border-[#C99422]/60 rounded-md text-stone-900 font-semibold focus:outline-none focus:border-[#661224]"
+                        />
+                      </div>
+
+                      {completedMatched.length === 0 && (
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-700 mb-1">
+                            Total Takers (N)
+                          </label>
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={editTakers}
+                            onChange={(e) => setEditTakers(e.target.value)}
+                            className="w-full px-3 py-2 text-xs font-mono bg-white border border-stone-300 rounded-md text-stone-900 focus:outline-none focus:border-[#661224]"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Highly Proficient (90–100%) %
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          max="100"
+                          value={editHpPct}
+                          onChange={(e) => setEditHpPct(e.target.value)}
+                          className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Proficient (75–89%) %
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          max="100"
+                          value={editPPct}
+                          onChange={(e) => setEditPPct(e.target.value)}
+                          className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Nearly Proficient (50–74%) %
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          max="100"
+                          value={editNpPct}
+                          onChange={(e) => setEditNpPct(e.target.value)}
+                          className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Low Proficient (25–49%) %
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          max="100"
+                          value={editLpPct}
+                          onChange={(e) => setEditLpPct(e.target.value)}
+                          className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Not Proficient (0–24%) %
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          max="100"
+                          value={editNotPPct}
+                          onChange={(e) => setEditNotPPct(e.target.value)}
+                          className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Live Preview Summary */}
+                    <div className="pt-2.5 border-t border-stone-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                      <div>
+                        <span className="text-stone-500">Auto-computed TOTAL (%): </span>
+                        <span className="font-mono font-bold text-[#93640C]">
+                          {previewTotal.toFixed(2)}%
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-stone-500">PROFICIENCY LEVEL: </span>
+                        <span className={getProficiencyLevelTextStyle(previewLevel)}>
+                          {previewLevel}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingRowTarget(null);
+                        setConfirmSubDeleteId(null);
+                        setEditRowError(null);
+                      }}
+                      className="px-4 py-2 text-xs font-semibold text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      Save Consolidated Data
+                    </button>
+                  </div>
+                </form>
+
+                {/* Contributing Section Records */}
+                {matchedSections.length > 0 && (
+                  <div className="rounded-lg border border-stone-200 overflow-hidden">
+                    <div className="px-4 py-2.5 bg-[#FAF6F7] border-b border-stone-200 flex items-center justify-between">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-[#661224]">
+                        Contributing Section Records ({matchedSections.length})
+                      </p>
+                      <span className="text-[10px] text-stone-500">
+                        Edit or delete individual sections
+                      </span>
+                    </div>
+                    <div className="divide-y divide-stone-200 max-h-48 overflow-y-auto">
+                      {matchedSections.map((sec) => (
+                        <div
+                          key={sec.id}
+                          className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs hover:bg-[#FDFBFA]"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-stone-900 truncate">
+                              {sec.subjectHeader} · {sec.section}
+                            </div>
+                            <div className="text-[11px] text-stone-500">
+                              {sec.gradeLevel} · {sec.teacherProfile?.name || 'Teacher'} · MPS:{' '}
+                              <span className="font-mono font-semibold text-[#93640C]">
+                                {sec.mps.toFixed(2)}%
+                              </span>{' '}
+                              ({sec.actualTakers} takers)
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingRowTarget(null);
+                                onEditSection(sec);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-stone-700 hover:text-[#661224] hover:bg-[#FDF5F7] border border-stone-200 rounded cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit Section
+                            </button>
+                            {confirmSubDeleteId === sec.id ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onDeleteSection(sec.id);
+                                    setConfirmSubDeleteId(null);
+                                  }}
+                                  className="px-2 py-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmSubDeleteId(null)}
+                                  className="px-2 py-1 text-[11px] font-medium text-stone-600 bg-stone-100 hover:bg-stone-200 rounded cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmSubDeleteId(sec.id)}
+                                className="p-1.5 text-stone-400 hover:text-red-700 hover:bg-red-50 rounded cursor-pointer"
+                                title="Delete section record"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

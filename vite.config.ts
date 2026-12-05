@@ -1,11 +1,67 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-export default defineConfig(() => {
+function readGitSafe(cmd: string): string {
+  try {
+    return execSync(cmd, { stdio: ['ignore', 'pipe', 'ignore'] })
+      .toString('utf-8')
+      .trim();
+  } catch {
+    return '';
+  }
+}
+
+function resolveDeployMeta() {
+  const isVercel = Boolean(process.env.VERCEL);
+  const isCloudRun = Boolean(process.env.K_SERVICE);
+  const hosting = isVercel
+    ? 'Vercel'
+    : isCloudRun
+    ? 'Google Cloud Run'
+    : 'Google AI Studio';
+
+  const rawEnv =
+    process.env.VERCEL_ENV ||
+    (process.env.NODE_ENV === 'production' ? 'production' : 'development');
+  const environment =
+    rawEnv.charAt(0).toUpperCase() + rawEnv.slice(1).toLowerCase();
+
+  const branch =
+    process.env.VERCEL_GIT_COMMIT_REF ||
+    process.env.BRANCH_NAME ||
+    process.env.GITHUB_REF_NAME ||
+    readGitSafe('git rev-parse --abbrev-ref HEAD') ||
+    'main';
+
+  const fullSha =
+    process.env.VERCEL_GIT_COMMIT_SHA ||
+    process.env.COMMIT_SHA ||
+    process.env.GITHUB_SHA ||
+    readGitSafe('git rev-parse --short HEAD') ||
+    '';
+
+  const commitSha = fullSha ? fullSha.slice(0, 7) : 'local-preview';
+
   return {
+    appName: 'PROJECT SUKOD',
+    hosting,
+    environment,
+    branch,
+    commitSha,
+    builtAt: new Date().toISOString(),
+  };
+}
+
+export default defineConfig(() => {
+  const deployMeta = resolveDeployMeta();
+  return {
+    define: {
+      __SUKOD_DEPLOY_META__: JSON.stringify(deployMeta),
+    },
     plugins: [
       react(),
       tailwindcss(),

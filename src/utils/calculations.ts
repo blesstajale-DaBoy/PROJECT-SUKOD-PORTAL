@@ -820,7 +820,9 @@ function buildGroupMetricsRow(
     };
   }
 
-  const sectionStats = completed.map((r) => computeSectionMetrics(r, false));
+  const sectionStats = completed.map((r) =>
+    computeSectionMetrics(r, Boolean(r.rawUploaded?.consolidatedOverride))
+  );
   const count = sectionStats.length;
   const totalTakers = completed.reduce(
     (s, r, idx) => s + (r.actualTakers > 0 ? r.actualTakers : sectionStats[idx].totalNOfTakers),

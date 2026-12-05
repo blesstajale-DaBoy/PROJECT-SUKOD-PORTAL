@@ -11,6 +11,7 @@ import {
   Download,
   FileSpreadsheet,
   GraduationCap,
+  Image as ImageIcon,
   KeyRound,
   Layers,
   LogOut,
@@ -32,6 +33,7 @@ import {
   Department,
   ExamActivityLog,
   ExamScheduleConfig,
+  PortalBannerConfig,
   RetakeRequest,
   SectionAssessment,
   SHSSubjectCategory,
@@ -58,7 +60,11 @@ import { UploadExcelModal } from './components/UploadExcelModal';
 import { ExamSessionModal } from './components/ExamSessionModal';
 import { EditSectionModal } from './components/EditSectionModal';
 import { TOSQuestionnaireView } from './components/TOSQuestionnaireView';
-import { ItemAnalysisView } from './components/ItemAnalysisView';
+import {
+  EditCompetencyAnalysisPayload,
+  EditItemAnalysisPayload,
+  ItemAnalysisView,
+} from './components/ItemAnalysisView';
 import { StudentRegistryScheduleView } from './components/StudentRegistryScheduleView';
 import { ActivityLogRetakesView } from './components/ActivityLogRetakesView';
 import {
@@ -76,9 +82,11 @@ import {
   TeacherInitialAssignment,
 } from './components/GrenadeLoginScreen';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
+import { PortalBannerManagerModal } from './components/PortalBannerManagerModal';
 import { auth } from './firebase';
 import {
   deleteAccountFromCloud,
+  deleteActivityLogFromCloud,
   deleteAssessmentFromCloud,
   deleteScheduleFromCloud,
   deleteStudentFromCloud,
@@ -91,6 +99,7 @@ import {
   syncActivityLogToCloud,
   syncAssessmentToCloud,
   syncExamPackageToCloud,
+  syncPortalConfigToCloud,
   syncRetakeRequestToCloud,
   syncScheduleToCloud,
   syncSchoolYearToCloud,
@@ -121,6 +130,7 @@ import { isHashedPassword } from './utils/passwordAuth';
 const STORAGE_KEYS = {
   schoolName: 'sukod_portal_school_name_v3',
   schoolYear: 'sukod_portal_sy_v3',
+  portalBanner: 'sukod_portal_banner_v1',
   accounts: 'sukod_portal_accounts_v3',
   students: 'sukod_portal_students_v3',
   assessments: 'sukod_portal_assessments_v3',
@@ -169,6 +179,35 @@ function loadStoredString(key: string, fallback: string): string {
     return raw && raw.trim() ? raw : fallback;
   } catch {
     return fallback;
+  }
+}
+
+function loadStoredPortalBanner(key: string): PortalBannerConfig | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PortalBannerConfig>;
+    if (parsed && typeof parsed.url === 'string' && parsed.url.trim()) {
+      return {
+        url: parsed.url.trim(),
+        sourceType: parsed.sourceType === 'google' ? 'google' : 'local',
+        sourceName:
+          typeof parsed.sourceName === 'string' && parsed.sourceName.trim()
+            ? parsed.sourceName.trim()
+            : 'portal-banner.gif',
+        googleUrl: typeof parsed.googleUrl === 'string' ? parsed.googleUrl : undefined,
+        altText: typeof parsed.altText === 'string' ? parsed.altText : undefined,
+        width: typeof parsed.width === 'number' ? parsed.width : 2210,
+        height: typeof parsed.height === 'number' ? parsed.height : 315,
+        updatedAt:
+          typeof parsed.updatedAt === 'string' && parsed.updatedAt.trim()
+            ? parsed.updatedAt
+            : new Date().toISOString(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -222,6 +261,10 @@ export default function App() {
   const [schoolYear, setSchoolYear] = useState<string>(() =>
     loadStoredString(STORAGE_KEYS.schoolYear, SCHOOL_YEAR)
   );
+  const [portalBanner, setPortalBanner] = useState<PortalBannerConfig | null>(() =>
+    loadStoredPortalBanner(STORAGE_KEYS.portalBanner)
+  );
+  const [bannerModalOpen, setBannerModalOpen] = useState<boolean>(false);
   const [editingSidebarSchool, setEditingSidebarSchool] = useState<boolean>(false);
   const [sidebarSchoolNameDraft, setSidebarSchoolNameDraft] = useState<string>('');
   const [sidebarSchoolYearDraft, setSidebarSchoolYearDraft] = useState<string>('');
@@ -294,6 +337,7 @@ export default function App() {
   const latestWorkspaceRef = useRef<FullWorkspacePayload>({
     schoolName,
     schoolYear,
+    portalBanner,
     accounts,
     students,
     assessments,
@@ -305,6 +349,7 @@ export default function App() {
   latestWorkspaceRef.current = {
     schoolName,
     schoolYear,
+    portalBanner,
     accounts,
     students,
     assessments,
@@ -345,6 +390,9 @@ export default function App() {
           onHydrate: (partial) => {
             if (partial.schoolName) setSchoolName(partial.schoolName);
             if (partial.schoolYear) setSchoolYear(partial.schoolYear);
+            if ('portalBanner' in partial) {
+              setPortalBanner(partial.portalBanner ?? null);
+            }
             if (partial.accounts && partial.accounts.length > 0) {
               const normalized = normalizePortalAccounts(partial.accounts);
               setAccounts(normalized.accounts);
@@ -430,6 +478,7 @@ export default function App() {
       return {
         schoolName: sName,
         schoolYear: sy,
+        portalBanner: loadStoredPortalBanner(STORAGE_KEYS.portalBanner),
         accounts: normalizePortalAccounts(accs).accounts,
         students: loadStoredArray<StudentRecord>(STORAGE_KEYS.students, SEED_STUDENTS),
         assessments: loadStoredArray<SectionAssessment>(
@@ -468,6 +517,7 @@ export default function App() {
       const normalizedPayload: FullWorkspacePayload = {
         schoolName: payload.schoolName || DEFAULT_SCHOOL_NAME,
         schoolYear: payload.schoolYear || SCHOOL_YEAR,
+        portalBanner: 'portalBanner' in payload ? payload.portalBanner ?? null : null,
         accounts: normalizedAccounts,
         students: Array.isArray(payload.students) ? payload.students : SEED_STUDENTS,
         assessments:
@@ -499,6 +549,9 @@ export default function App() {
 
       setSchoolName(normalizedPayload.schoolName || DEFAULT_SCHOOL_NAME);
       setSchoolYear(normalizedPayload.schoolYear);
+      if ('portalBanner' in payload) {
+        setPortalBanner(normalizedPayload.portalBanner ?? null);
+      }
       setAccounts(normalizedPayload.accounts);
       setStudents(normalizedPayload.students);
       setAssessments(normalizedPayload.assessments);
@@ -599,11 +652,29 @@ export default function App() {
     };
   }, [applyRemoteWorkspacePayload, readLocalStorageWorkspace]);
 
+  // Hydrate server-persisted GIF banner metadata on mount so Teachers/Students always see the active banner
+  useEffect(() => {
+    let active = true;
+    void fetch('/api/banner/meta', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { banner?: PortalBannerConfig | null } | null) => {
+        if (!active || !data || !('banner' in data)) return;
+        setPortalBanner(data.banner ?? null);
+      })
+      .catch(() => {
+        // Non-blocking fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Persist locally & auto-sync every preview/workspace change in real time
   useEffect(() => {
     const snapshot: FullWorkspacePayload = {
       schoolName,
       schoolYear,
+      portalBanner,
       accounts,
       students,
       assessments,
@@ -616,6 +687,11 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_KEYS.schoolName, schoolName);
       localStorage.setItem(STORAGE_KEYS.schoolYear, schoolYear);
+      if (portalBanner) {
+        localStorage.setItem(STORAGE_KEYS.portalBanner, JSON.stringify(portalBanner));
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.portalBanner);
+      }
       localStorage.setItem(STORAGE_KEYS.accounts, JSON.stringify(accounts));
       localStorage.setItem(STORAGE_KEYS.students, JSON.stringify(students));
       localStorage.setItem(STORAGE_KEYS.assessments, JSON.stringify(assessments));
@@ -687,6 +763,7 @@ export default function App() {
   }, [
     schoolName,
     schoolYear,
+    portalBanner,
     accounts,
     students,
     assessments,
@@ -1037,8 +1114,28 @@ export default function App() {
     const cleanSy = nextSchoolYear.trim() || SCHOOL_YEAR;
     setSchoolName(cleanName);
     setSchoolYear(cleanSy);
-    runCloudSync((user) => syncSchoolYearToCloud(cleanSy, user));
+    runCloudSync((user) =>
+      syncPortalConfigToCloud(
+        { schoolName: cleanName, schoolYear: cleanSy, portalBanner },
+        user
+      )
+    );
     setNotice(`Updated school header to ${cleanName} · ${cleanSy}.`);
+  };
+
+  const handlePortalBannerChange = (nextBanner: PortalBannerConfig | null) => {
+    setPortalBanner(nextBanner);
+    runCloudSync((user) =>
+      syncPortalConfigToCloud(
+        { schoolName, schoolYear, portalBanner: nextBanner },
+        user
+      )
+    );
+    setNotice(
+      nextBanner
+        ? `Portal GIF banner updated (${nextBanner.sourceName}). Now visible across Admin, Teacher, and Student accounts.`
+        : 'Portal GIF banner deleted from all portal views.'
+    );
   };
 
   const handleImportRecords = (
@@ -1163,6 +1260,60 @@ export default function App() {
     setAssessments((prev) => prev.filter((r) => r.id !== recordId));
     runCloudSync(() => deleteAssessmentFromCloud(recordId));
     setNotice('Section assessment record removed.');
+  };
+
+  const handleSaveSectionsBatch = (updatedRecords: SectionAssessment[]) => {
+    if (updatedRecords.length === 0) return;
+    const normalizedList: SectionAssessment[] = updatedRecords.map((rec) => ({
+      ...rec,
+      id: sanitizeFirestoreId(rec.id, 'sec'),
+      examStatus: rec.examStatus ?? 'completed',
+    }));
+
+    setAssessments((prev) => {
+      const next = [...prev];
+      for (const normalized of normalizedList) {
+        const idx = next.findIndex((r) => r.id === normalized.id);
+        if (idx >= 0) {
+          next[idx] = normalized;
+        } else {
+          next.push(normalized);
+        }
+      }
+      return next;
+    });
+
+    runCloudSync(async (user) => {
+      for (const normalized of normalizedList) {
+        await syncAssessmentToCloud(normalized, user);
+      }
+    });
+
+    setNotice(
+      `Updated consolidated assessment data (${normalizedList.length} record${
+        normalizedList.length === 1 ? '' : 's'
+      } synced).`
+    );
+  };
+
+  const handleDeleteSectionsBatch = (recordIds: string[], label?: string) => {
+    if (recordIds.length === 0) return;
+    const idSet = new Set(recordIds);
+    setAssessments((prev) => prev.filter((r) => !idSet.has(r.id)));
+    runCloudSync(async () => {
+      for (const id of recordIds) {
+        await deleteAssessmentFromCloud(id);
+      }
+    });
+    setNotice(
+      label
+        ? `Removed ${recordIds.length} consolidated assessment record${
+            recordIds.length === 1 ? '' : 's'
+          } for ${label}.`
+        : `Removed ${recordIds.length} assessment record${
+            recordIds.length === 1 ? '' : 's'
+          }.`
+    );
   };
 
   const handleSaveTeacherProfile = (payload: SaveTeacherProfilePayload) => {
@@ -1475,7 +1626,10 @@ export default function App() {
     setNotice(`Deleted assigned subject "${subjectHeader}" and its section rows.`);
   };
 
-  const handleSaveExamPackage = (pkg: SubjectExamPackage) => {
+  const handleSaveExamPackage = (
+    pkg: SubjectExamPackage,
+    options?: { silent?: boolean }
+  ) => {
     const normalized: SubjectExamPackage = {
       ...pkg,
       id: sanitizeFirestoreId(pkg.id || `${pkg.subjectHeader}__${pkg.term}`, 'pkg'),
@@ -1514,9 +1668,11 @@ export default function App() {
     } else {
       runCloudSync((user) => syncExamPackageToCloud(normalized, user));
     }
-    setNotice(
-      `Saved Test Questionnaire & TOS for ${normalized.subjectHeader} (${normalized.term}) with original item sequence preserved.`
-    );
+    if (!options?.silent) {
+      setNotice(
+        `Saved Test Questionnaire & TOS for ${normalized.subjectHeader} (${normalized.term}) with original item sequence preserved.`
+      );
+    }
   };
 
   const handleAddStudent = (student: StudentRecord) => {
@@ -1717,6 +1873,307 @@ export default function App() {
     setNotice(`Examination unlocked by ${unlockedBy}. Student can now resume immediately.`);
   };
 
+  const handleUpdateActivityLog = (updatedLog: ExamActivityLog) => {
+    setActivityLogs((prev) =>
+      prev.map((log) => (log.id === updatedLog.id ? updatedLog : log))
+    );
+    runCloudSync((user) => syncActivityLogToCloud(updatedLog, user));
+    setNotice(`Updated activity log for ${updatedLog.studentName} (${updatedLog.subjectHeader}).`);
+  };
+
+  const handleDeleteActivityLog = (logId: string) => {
+    setActivityLogs((prev) => prev.filter((log) => log.id !== logId));
+    runCloudSync(() => deleteActivityLogFromCloud(logId));
+    setNotice('Examination activity log deleted.');
+  };
+
+  const handleEditItemAnalysisRow = (payload: EditItemAnalysisPayload) => {
+    const nowIso = new Date().toISOString();
+    const {
+      subjectHeader,
+      itemNumber,
+      competencyCode,
+      competency,
+      cognitiveLevel,
+      correctCount,
+      totalTakers,
+    } = payload;
+
+    // 1. Update aggregated itemResults across completed sections for this subject & term
+    const matchingCompleted = latestWorkspaceRef.current.assessments.filter(
+      (r) =>
+        r.subjectHeader === subjectHeader &&
+        r.term === selectedTerm &&
+        r.examStatus === 'completed'
+    );
+    if (matchingCompleted.length > 0) {
+      const primaryId = matchingCompleted[0].id;
+      const updatedRecords: SectionAssessment[] = [];
+      setAssessments((prev) =>
+        prev.map((rec) => {
+          if (
+            rec.subjectHeader !== subjectHeader ||
+            rec.term !== selectedTerm ||
+            rec.examStatus !== 'completed'
+          ) {
+            return rec;
+          }
+          const nextItemResults = { ...(rec.itemResults || {}) };
+          if (rec.id === primaryId) {
+            nextItemResults[itemNumber] = { correct: correctCount, total: totalTakers };
+          } else if (itemNumber in nextItemResults) {
+            delete nextItemResults[itemNumber];
+          }
+          const updated: SectionAssessment = {
+            ...rec,
+            itemResults: nextItemResults,
+            updatedAt: nowIso,
+          };
+          updatedRecords.push(updated);
+          return updated;
+        })
+      );
+      updatedRecords.forEach((rec) => {
+        runCloudSync((user) => syncAssessmentToCloud(rec, user));
+      });
+    }
+
+    // 2. Update or create TOS entry mapping in matching exam package
+    const existingPkg =
+      latestWorkspaceRef.current.examPackages.find(
+        (p) => p.subjectHeader === subjectHeader && p.term === selectedTerm
+      ) ||
+      latestWorkspaceRef.current.examPackages.find((p) => p.subjectHeader === subjectHeader);
+
+    const refSec = matchingCompleted[0];
+    if (existingPkg) {
+      const cleanedTos = existingPkg.tosEntries
+        .map((entry) => ({
+          ...entry,
+          itemNumbers: entry.itemNumbers.filter((n) => n !== itemNumber),
+        }))
+        .filter((entry) => entry.itemNumbers.length > 0);
+      cleanedTos.push({
+        id: `tos-${Date.now()}-${itemNumber}`,
+        competencyCode,
+        competency,
+        itemNumbers: [itemNumber],
+        cognitiveLevel,
+      });
+      const updatedPkg: SubjectExamPackage = {
+        ...existingPkg,
+        tosEntries: cleanedTos,
+        updatedAt: nowIso,
+      };
+      setExamPackages((prev) =>
+        prev.map((p) => (p.id === updatedPkg.id ? updatedPkg : p))
+      );
+      runCloudSync((user) => syncExamPackageToCloud(updatedPkg, user));
+    } else if (refSec) {
+      const newPkg: SubjectExamPackage = {
+        id: sanitizeFirestoreId(`pkg-${subjectHeader}-${selectedTerm}-${Date.now()}`, 'pkg'),
+        subjectHeader,
+        subject: refSec.subject,
+        department: refSec.department,
+        gradeLevel: refSec.gradeLevel,
+        shsCategory: refSec.shsCategory,
+        term: selectedTerm,
+        tosEntries: [
+          {
+            id: `tos-${Date.now()}-${itemNumber}`,
+            competencyCode,
+            competency,
+            itemNumbers: [itemNumber],
+            cognitiveLevel,
+          },
+        ],
+        questions: [],
+        updatedAt: nowIso,
+      };
+      setExamPackages((prev) => [...prev, newPkg]);
+      runCloudSync((user) => syncExamPackageToCloud(newPkg, user));
+    }
+
+    setNotice(`Updated Item ${itemNumber} analysis for ${subjectHeader}.`);
+  };
+
+  const handleDeleteItemAnalysisRow = (subjectHeader: string, itemNumber: number) => {
+    const nowIso = new Date().toISOString();
+    const updatedRecords: SectionAssessment[] = [];
+
+    setAssessments((prev) =>
+      prev.map((rec) => {
+        if (
+          rec.subjectHeader !== subjectHeader ||
+          rec.term !== selectedTerm ||
+          !rec.itemResults ||
+          !(itemNumber in rec.itemResults)
+        ) {
+          return rec;
+        }
+        const nextItemResults = { ...rec.itemResults };
+        delete nextItemResults[itemNumber];
+        const updated: SectionAssessment = {
+          ...rec,
+          itemResults: nextItemResults,
+          updatedAt: nowIso,
+        };
+        updatedRecords.push(updated);
+        return updated;
+      })
+    );
+    updatedRecords.forEach((rec) => {
+      runCloudSync((user) => syncAssessmentToCloud(rec, user));
+    });
+
+    const existingPkg =
+      latestWorkspaceRef.current.examPackages.find(
+        (p) => p.subjectHeader === subjectHeader && p.term === selectedTerm
+      ) ||
+      latestWorkspaceRef.current.examPackages.find((p) => p.subjectHeader === subjectHeader);
+    if (existingPkg) {
+      const updatedPkg: SubjectExamPackage = {
+        ...existingPkg,
+        tosEntries: existingPkg.tosEntries
+          .map((e) => ({
+            ...e,
+            itemNumbers: e.itemNumbers.filter((n) => n !== itemNumber),
+          }))
+          .filter((e) => e.itemNumbers.length > 0),
+        updatedAt: nowIso,
+      };
+      setExamPackages((prev) =>
+        prev.map((p) => (p.id === updatedPkg.id ? updatedPkg : p))
+      );
+      runCloudSync((user) => syncExamPackageToCloud(updatedPkg, user));
+    }
+
+    setNotice(`Deleted Item ${itemNumber} from ${subjectHeader} item analysis.`);
+  };
+
+  const handleEditCompetencyAnalysisRow = (payload: EditCompetencyAnalysisPayload) => {
+    const nowIso = new Date().toISOString();
+    const { subjectHeader, itemNumbers, competencyCode, competency, cognitiveLevel } = payload;
+    const itemSet = new Set(itemNumbers);
+
+    const existingPkg =
+      latestWorkspaceRef.current.examPackages.find(
+        (p) => p.subjectHeader === subjectHeader && p.term === selectedTerm
+      ) ||
+      latestWorkspaceRef.current.examPackages.find((p) => p.subjectHeader === subjectHeader);
+
+    if (existingPkg) {
+      const cleanedTos = existingPkg.tosEntries
+        .map((entry) => ({
+          ...entry,
+          itemNumbers: entry.itemNumbers.filter((n) => !itemSet.has(n)),
+        }))
+        .filter((entry) => entry.itemNumbers.length > 0);
+      cleanedTos.push({
+        id: `tos-${Date.now()}`,
+        competencyCode,
+        competency,
+        itemNumbers: [...itemNumbers].sort((a, b) => a - b),
+        cognitiveLevel,
+      });
+      const updatedPkg: SubjectExamPackage = {
+        ...existingPkg,
+        tosEntries: cleanedTos,
+        updatedAt: nowIso,
+      };
+      setExamPackages((prev) =>
+        prev.map((p) => (p.id === updatedPkg.id ? updatedPkg : p))
+      );
+      runCloudSync((user) => syncExamPackageToCloud(updatedPkg, user));
+    } else {
+      const refSec = latestWorkspaceRef.current.assessments.find(
+        (r) => r.subjectHeader === subjectHeader && r.term === selectedTerm
+      );
+      if (refSec) {
+        const newPkg: SubjectExamPackage = {
+          id: sanitizeFirestoreId(`pkg-${subjectHeader}-${selectedTerm}-${Date.now()}`, 'pkg'),
+          subjectHeader,
+          subject: refSec.subject,
+          department: refSec.department,
+          gradeLevel: refSec.gradeLevel,
+          shsCategory: refSec.shsCategory,
+          term: selectedTerm,
+          tosEntries: [
+            {
+              id: `tos-${Date.now()}`,
+              competencyCode,
+              competency,
+              itemNumbers: [...itemNumbers].sort((a, b) => a - b),
+              cognitiveLevel,
+            },
+          ],
+          questions: [],
+          updatedAt: nowIso,
+        };
+        setExamPackages((prev) => [...prev, newPkg]);
+        runCloudSync((user) => syncExamPackageToCloud(newPkg, user));
+      }
+    }
+    setNotice(`Updated competency mapping for ${subjectHeader}.`);
+  };
+
+  const handleDeleteCompetencyAnalysisRow = (subjectHeader: string, itemNumbers: number[]) => {
+    const nowIso = new Date().toISOString();
+    const itemSet = new Set(itemNumbers);
+    const updatedRecords: SectionAssessment[] = [];
+
+    setAssessments((prev) =>
+      prev.map((rec) => {
+        if (rec.subjectHeader !== subjectHeader || rec.term !== selectedTerm || !rec.itemResults) {
+          return rec;
+        }
+        let changed = false;
+        const nextItemResults = { ...rec.itemResults };
+        itemNumbers.forEach((num) => {
+          if (num in nextItemResults) {
+            delete nextItemResults[num];
+            changed = true;
+          }
+        });
+        if (!changed) return rec;
+        const updated: SectionAssessment = {
+          ...rec,
+          itemResults: nextItemResults,
+          updatedAt: nowIso,
+        };
+        updatedRecords.push(updated);
+        return updated;
+      })
+    );
+    updatedRecords.forEach((rec) => {
+      runCloudSync((user) => syncAssessmentToCloud(rec, user));
+    });
+
+    const existingPkg =
+      latestWorkspaceRef.current.examPackages.find(
+        (p) => p.subjectHeader === subjectHeader && p.term === selectedTerm
+      ) ||
+      latestWorkspaceRef.current.examPackages.find((p) => p.subjectHeader === subjectHeader);
+    if (existingPkg) {
+      const updatedPkg: SubjectExamPackage = {
+        ...existingPkg,
+        tosEntries: existingPkg.tosEntries
+          .map((e) => ({
+            ...e,
+            itemNumbers: e.itemNumbers.filter((n) => !itemSet.has(n)),
+          }))
+          .filter((e) => e.itemNumbers.length > 0),
+        updatedAt: nowIso,
+      };
+      setExamPackages((prev) =>
+        prev.map((p) => (p.id === updatedPkg.id ? updatedPkg : p))
+      );
+      runCloudSync((user) => syncExamPackageToCloud(updatedPkg, user));
+    }
+
+    setNotice(`Deleted ${itemNumbers.length} item(s) from ${subjectHeader} item analysis.`);
+  };
+
   const handleRequestRetake = (request: RetakeRequest) => {
     const normalized: RetakeRequest = {
       ...request,
@@ -1884,7 +2341,115 @@ export default function App() {
     };
     setAccounts((prev) => [...prev, normalized]);
     runCloudSync((user) => syncAccountToCloud(normalized, user));
-    setNotice(`Created Teacher / Adviser account for ${normalized.name}.`);
+    setNotice(`Created ${normalized.role === 'super_admin' ? 'Admin' : 'Teacher / Adviser'} account for ${normalized.name}.`);
+  };
+
+  const handleUpdateTeacherAccount = (
+    updated: UserAccount,
+    assignments?: TeacherInitialAssignment[]
+  ) => {
+    setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+
+    if (updated.role !== 'teacher') {
+      runCloudSync((user) => syncAccountToCloud(updated, user));
+      setNotice(`Updated Admin account for ${updated.name}.`);
+      return;
+    }
+
+    const nowTs = Date.now();
+    const nowIso = new Date().toISOString();
+    const updatedProfile = updated.profile
+      ? {
+          ...updated.profile,
+          name: updated.profile.name || updated.name,
+        }
+      : undefined;
+
+    const existingTeacherRows = assessments.filter((r) => r.teacherId === updated.id);
+    const syncedExistingRows: SectionAssessment[] = updatedProfile
+      ? existingTeacherRows.map((row) => ({
+          ...row,
+          teacherProfile: { ...updatedProfile },
+          updatedAt: nowIso,
+        }))
+      : [];
+
+    const newlyAddedRows: SectionAssessment[] = [];
+    if (assignments && assignments.length > 0) {
+      assignments.forEach((item, idx) => {
+        const alreadyExists = assessments.some(
+          (r) =>
+            r.teacherId === updated.id &&
+            r.subjectHeader === item.subjectHeader &&
+            r.gradeLevel === item.gradeLevel &&
+            r.section.trim().toUpperCase() === item.section.trim().toUpperCase()
+        );
+        if (!alreadyExists) {
+          newlyAddedRows.push({
+            id: sanitizeFirestoreId(`sec-${nowTs}-${idx}`, 'sec'),
+            subject: item.subject.trim().toUpperCase(),
+            department: item.department,
+            gradeLevel: item.gradeLevel,
+            shsCategory: item.department === 'SHS' ? item.shsCategory : undefined,
+            subjectHeader: item.subjectHeader,
+            term: selectedTerm,
+            schoolYear,
+            section: item.section.trim().toUpperCase(),
+            teacherId: updated.id,
+            teacherProfile: updatedProfile || {
+              name: updated.name,
+              age: '',
+              sex: '',
+              civilStatus: 'Single',
+              educationalAttainment: '',
+              position: '',
+              ipcrfSchoolYear: 'SY 2025-2026',
+              ipcrfRating: 'Very Satisfactory',
+            },
+            examStatus: 'pending',
+            totalItems: 50,
+            actualTakers: 0,
+            minScore: 0,
+            maxScore: 0,
+            average: 0,
+            median: 0,
+            stdDeviation: 0,
+            mps: 0,
+            proficiency: {
+              highlyProficient: { male: 0, female: 0 },
+              proficient: { male: 0, female: 0 },
+              nearlyProficient: { male: 0, female: 0 },
+              lowProficient: { male: 0, female: 0 },
+              notProficient: { male: 0, female: 0 },
+            },
+            updatedAt: nowIso,
+          });
+        }
+      });
+    }
+
+    if (syncedExistingRows.length > 0 || newlyAddedRows.length > 0) {
+      const updatedMap = new Map(syncedExistingRows.map((r) => [r.id, r]));
+      setAssessments((prev) => [
+        ...prev.map((r) => updatedMap.get(r.id) ?? r),
+        ...newlyAddedRows,
+      ]);
+    }
+
+    runCloudSync(async (user) => {
+      await syncAccountToCloud(updated, user);
+      for (const row of [...syncedExistingRows, ...newlyAddedRows]) {
+        await syncAssessmentToCloud(row, user);
+      }
+    });
+
+    setNotice(
+      newlyAddedRows.length > 0
+        ? `Updated Teacher / Adviser account for ${updated.name} and added ${newlyAddedRows.length} new subject/section row${
+            newlyAddedRows.length === 1 ? '' : 's'
+          }.`
+        : `Updated Teacher / Adviser account for ${updated.name}.`
+    );
   };
 
   const handleDeleteTeacherAccount = (accountId: string) => {
@@ -1893,7 +2458,7 @@ export default function App() {
       setActiveAccountId(SEED_ACCOUNTS[0].id);
     }
     runCloudSync(() => deleteAccountFromCloud(accountId));
-    setNotice('Teacher account removed.');
+    setNotice('Account removed.');
   };
 
   const handleRestoreBackup = (payload: PortalBackupPayload) => {
@@ -2053,7 +2618,11 @@ export default function App() {
       if (activeTab === 'results') return 'Super Admin / Consolidated Assessment Results';
       if (activeTab === 'item_analysis') return 'Super Admin / Consolidated Item Analysis';
       if (activeTab === 'tos_questionnaire')
-        return `Super Admin / Create & Upload Test Questionnaire / ${selectedSubjectHeader}`;
+        return `Super Admin / ${
+          questionnaireSubTab === 'upload'
+            ? 'Import Questionnaire & TOS'
+            : 'Create Test Questionnaire'
+        } / ${selectedSubjectHeader}`;
       if (activeTab === 'students_schedules')
         return 'Super Admin / Students & Exam Schedules';
       if (activeTab === 'activity_logs')
@@ -2069,13 +2638,17 @@ export default function App() {
       return `Teacher Account / Student Exam Scores / ${selectedSubjectHeader}`;
     if (activeTab === 'pending') return 'Teacher Account / Pending Exams';
     if (activeTab === 'tos_questionnaire')
-      return `Teacher Account / Create & Upload Test Questionnaire / ${selectedSubjectHeader}`;
+      return `Teacher Account / ${
+        questionnaireSubTab === 'upload'
+          ? 'Import Questionnaire & TOS'
+          : 'Create Test Questionnaire'
+      } / ${selectedSubjectHeader}`;
     if (activeTab === 'students_schedules')
       return 'Teacher & Adviser / Students & Exam Schedules';
     if (activeTab === 'activity_logs')
       return 'Teacher Account / Activity Logs & Retake Requests';
     return `Teacher Account / Item Analysis / ${selectedSubjectHeader}`;
-  }, [isStudentMode, isSuperAdmin, activeTab, selectedSubjectHeader]);
+  }, [isStudentMode, isSuperAdmin, activeTab, questionnaireSubTab, selectedSubjectHeader]);
 
   // ==================== INTERACTIVE GRENADE LOGIN GATE ====================
   if (!isPortalUnlocked) {
@@ -2417,12 +2990,28 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    setQuestionnaireSubTab('upload');
+                    setActiveTab('tos_questionnaire');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    activeTab === 'tos_questionnaire' && questionnaireSubTab === 'upload'
+                      ? 'bg-[#661224] text-white'
+                      : 'text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  <Upload className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">Import Questionnaire &amp; TOS</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setQuestionnaireSubTab('manual');
                     setActiveTab('tos_questionnaire');
                     setMobileMenuOpen(false);
                   }}
                   className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                    activeTab === 'tos_questionnaire'
+                    activeTab === 'tos_questionnaire' && questionnaireSubTab === 'manual'
                       ? 'bg-[#661224] text-white'
                       : 'text-stone-700 hover:bg-stone-100'
                   }`}
@@ -2524,12 +3113,28 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    setQuestionnaireSubTab('upload');
+                    setActiveTab('tos_questionnaire');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    activeTab === 'tos_questionnaire' && questionnaireSubTab === 'upload'
+                      ? 'bg-[#661224] text-white'
+                      : 'text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  <Upload className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">Import Questionnaire &amp; TOS</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setQuestionnaireSubTab('manual');
                     setActiveTab('tos_questionnaire');
                     setMobileMenuOpen(false);
                   }}
                   className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                    activeTab === 'tos_questionnaire'
+                    activeTab === 'tos_questionnaire' && questionnaireSubTab === 'manual'
                       ? 'bg-[#661224] text-white'
                       : 'text-stone-700 hover:bg-stone-100'
                   }`}
@@ -2609,6 +3214,22 @@ export default function App() {
                 >
                   <Layers className="w-4 h-4 shrink-0" />
                   <span className="whitespace-nowrap">All Subject Sheets</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBannerModalOpen(true);
+                    setMobileMenuOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer text-stone-700 hover:bg-stone-100"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <ImageIcon className="w-4 h-4 shrink-0 text-[#661224]" />
+                    <span className="whitespace-nowrap">Portal Banner (GIF)</span>
+                  </span>
+                  <span className="text-[10px] font-semibold text-[#661224]">
+                    {portalBanner ? 'Edit' : 'Upload'}
+                  </span>
                 </button>
               </>
             )}
@@ -2828,6 +3449,21 @@ export default function App() {
 
       {/* ==================== MAIN CONTENT WORKSPACE ==================== */}
       <div className="flex-1 flex flex-col min-w-0">
+        {/* Official Portal GIF Banner (2210 × 315 px) — Above Welcome Content (Clean display only; Upload/Edit/Delete controls live exclusively in Portal Banner Manager) */}
+        {portalBanner?.url && (
+          <div className="no-print relative w-full bg-[#4A0B18] border-b border-[#C99422]/60 overflow-hidden">
+            <div className="w-full max-w-[2210px] mx-auto aspect-[2210/315] relative overflow-hidden">
+              <img
+                src={portalBanner.url}
+                alt={portalBanner.altText || `${schoolName} Portal Banner`}
+                width={2210}
+                height={315}
+                className="w-full h-full object-cover block"
+              />
+            </div>
+          </div>
+        )}
+
         {/* Welcome Banner Above SUKOD Portal */}
         <div className="no-print bg-[#661224] text-white border-b border-[#C99422]/60 px-3 sm:px-5 lg:px-7 py-2">
           <div className="max-w-[1600px] mx-auto flex flex-col sm:flex-row sm:items-center gap-0.5 sm:gap-2.5">
@@ -3232,6 +3868,9 @@ export default function App() {
               availableSubjects={visibleSubjectHeaders}
               onSelectSubject={setSelectedSubjectHeader}
               examPackage={activeExamPackage}
+              allExamPackages={examPackages}
+              isCloudConnected={Boolean(firebaseUser && firebaseUser.emailVerified)}
+              currentUserName={activeAccount.name || firebaseUser?.displayName || 'Teacher'}
               onSavePackage={handleSaveExamPackage}
               onLaunchExamForSubject={() => {
                 const target =
@@ -3258,6 +3897,10 @@ export default function App() {
               selectedSubjectHeader={selectedSubjectHeader}
               availableSubjects={visibleSubjectHeaders}
               onSelectSubject={setSelectedSubjectHeader}
+              onEditItemRow={isSuperAdmin ? handleEditItemAnalysisRow : undefined}
+              onDeleteItemRow={isSuperAdmin ? handleDeleteItemAnalysisRow : undefined}
+              onEditCompetencyRow={isSuperAdmin ? handleEditCompetencyAnalysisRow : undefined}
+              onDeleteCompetencyRow={isSuperAdmin ? handleDeleteCompetencyAnalysisRow : undefined}
             />
           )}
 
@@ -3284,6 +3927,8 @@ export default function App() {
               activityLogs={activityLogs}
               retakeRequests={retakeRequests}
               onUnlockExam={handleUnlockExam}
+              onUpdateActivityLog={handleUpdateActivityLog}
+              onDeleteActivityLog={handleDeleteActivityLog}
               onRespondRetake={handleRespondRetake}
             />
           )}
@@ -3299,6 +3944,7 @@ export default function App() {
               onChangeTerm={setSelectedTerm}
               accounts={accounts}
               onAddTeacherAccount={handleAddTeacherAccount}
+              onUpdateTeacherAccount={handleUpdateTeacherAccount}
               onDeleteTeacherAccount={handleDeleteTeacherAccount}
               backupData={{
                 schoolName,
@@ -3349,7 +3995,9 @@ export default function App() {
                 onEditSection={(rec) =>
                   setEditModalState({ open: true, record: rec, isNew: false })
                 }
+                onSaveSections={handleSaveSectionsBatch}
                 onDeleteSection={handleDeleteSection}
+                onDeleteSections={handleDeleteSectionsBatch}
                 onConductExam={(rec) => setExamModalRecord(rec)}
                 onOpenUpload={() => setUploadModalOpen(true)}
               />
@@ -3674,6 +4322,17 @@ export default function App() {
           }
         }}
       />
+
+      {/* Admin-Only Portal GIF Banner Manager Modal (2210 × 315 px) */}
+      {isSuperAdmin && (
+        <PortalBannerManagerModal
+          open={bannerModalOpen}
+          banner={portalBanner}
+          schoolName={schoolName}
+          onClose={() => setBannerModalOpen(false)}
+          onBannerChange={handlePortalBannerChange}
+        />
+      )}
     </div>
   );
 }

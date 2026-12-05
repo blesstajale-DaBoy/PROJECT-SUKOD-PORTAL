@@ -1191,7 +1191,7 @@ export const StudentExamPortalView: React.FC<StudentExamPortalViewProps> = ({
                 </div>
 
                 <div className="p-4 sm:p-6 space-y-5">
-                  <p className="text-sm sm:text-base font-medium text-stone-900 leading-relaxed">
+                  <p className="text-sm sm:text-base font-medium text-stone-900 leading-relaxed whitespace-pre-line">
                     {currentQuestion.questionText}
                   </p>
 

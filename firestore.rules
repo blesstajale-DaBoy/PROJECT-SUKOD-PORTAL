@@ -105,10 +105,24 @@ service cloud.firestore {
 
     function isValidPortalConfig(data, docId) {
       return data.keys().hasAll(['id', 'ownerUid', 'schoolYear', 'updatedBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'ownerUid', 'schoolYear', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'schoolName', 'schoolYear',
+          'bannerUrl', 'bannerSourceType', 'bannerSourceName', 'bannerGoogleUrl',
+          'bannerAltText', 'bannerWidth', 'bannerHeight', 'bannerUpdatedAt',
+          'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
         isValidId(data.id) && data.id == docId &&
         isValidId(data.ownerUid) &&
+        isValidOptionalString(data, 'schoolName', 140) &&
         data.schoolYear is string && data.schoolYear.size() >= 4 && data.schoolYear.size() <= 40 &&
+        isValidOptionalString(data, 'bannerUrl', 500) &&
+        (!('bannerSourceType' in data) || (data.bannerSourceType is string && data.bannerSourceType in ['local', 'google', ''])) &&
+        isValidOptionalString(data, 'bannerSourceName', 200) &&
+        isValidOptionalString(data, 'bannerGoogleUrl', 500) &&
+        isValidOptionalString(data, 'bannerAltText', 200) &&
+        (!('bannerWidth' in data) || (data.bannerWidth is number && data.bannerWidth >= 0 && data.bannerWidth <= 10000)) &&
+        (!('bannerHeight' in data) || (data.bannerHeight is number && data.bannerHeight >= 0 && data.bannerHeight <= 10000)) &&
+        isValidOptionalString(data, 'bannerUpdatedAt', 64) &&
         data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 120 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -219,8 +233,10 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'ownerUid', 'subjectHeader', 'subject', 'department', 'gradeLevel',
-          'shsCategory', 'term', 'tosEntries', 'tosSourceName', 'questions',
-          'questionnaireSourceName', 'updatedAtStr', 'createdAt', 'updatedAt'
+          'shsCategory', 'term', 'targetItemCount', 'examTitle', 'examInstructions',
+          'tosEntries', 'tosSourceName', 'questions', 'questionnaireSourceName',
+          'sourceFingerprint', 'tosSourceFingerprint', 'importMetadata',
+          'updatedAtStr', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
         isValidId(data.ownerUid) &&
@@ -230,10 +246,16 @@ service cloud.firestore {
         data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 32 &&
         isValidOptionalString(data, 'shsCategory', 80) &&
         data.term is string && data.term in ['Term 1', 'Term 2', 'Term 3'] &&
+        isValidOptionalNumber(data, 'targetItemCount') &&
+        isValidOptionalString(data, 'examTitle', 200) &&
+        isValidOptionalString(data, 'examInstructions', 2000) &&
         isValidMapList(data.tosEntries, 150) &&
         isValidOptionalString(data, 'tosSourceName', 200) &&
         isValidMapList(data.questions, 200) &&
         isValidOptionalString(data, 'questionnaireSourceName', 200) &&
+        isValidOptionalString(data, 'sourceFingerprint', 128) &&
+        isValidOptionalString(data, 'tosSourceFingerprint', 128) &&
+        isValidOptionalMap(data, 'importMetadata') &&
         data.updatedAtStr is string && data.updatedAtStr.size() <= 64 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -530,8 +552,10 @@ service cloud.firestore {
           (existing().ownerUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'subjectHeader', 'subject', 'department', 'gradeLevel', 'shsCategory',
-              'term', 'tosEntries', 'tosSourceName', 'questions',
-              'questionnaireSourceName', 'updatedAtStr', 'updatedAt'
+              'term', 'targetItemCount', 'examTitle', 'examInstructions',
+              'tosEntries', 'tosSourceName', 'questions', 'questionnaireSourceName',
+              'sourceFingerprint', 'tosSourceFingerprint', 'importMetadata',
+              'updatedAtStr', 'updatedAt'
             ]))
         );
       allow delete: if isVerifiedUser() && isValidId(packageId) && (isAdmin() || existing().ownerUid == request.auth.uid);

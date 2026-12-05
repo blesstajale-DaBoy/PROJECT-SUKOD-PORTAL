@@ -693,6 +693,26 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
 export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQuestion[] {
   const wb = XLSX.read(buffer, { type: 'array' });
 
+  // Scan optional dedicated "Answer Key" worksheet (if present in the workbook)
+  const externalAnswerKey = new Map<number, 'A' | 'B' | 'C' | 'D'>();
+  for (const sheetName of wb.SheetNames) {
+    if (!/answer|key/i.test(sheetName)) continue;
+    const keySheet = wb.Sheets[sheetName];
+    const keyRows = XLSX.utils.sheet_to_json<unknown[]>(keySheet, {
+      header: 1,
+      defval: '',
+      blankrows: false,
+    });
+    for (const row of keyRows) {
+      if (row.length < 2) continue;
+      const num = Math.round(toNumber(row[0]));
+      const ans = toCleanString(row[1]).toUpperCase().replace(/[^A-D]/g, '').charAt(0);
+      if (num > 0 && (ans === 'A' || ans === 'B' || ans === 'C' || ans === 'D')) {
+        externalAnswerKey.set(num, ans);
+      }
+    }
+  }
+
   for (const sheetName of wb.SheetNames) {
     const sheet = wb.Sheets[sheetName];
     const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
@@ -741,6 +761,7 @@ export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQu
       (h) => h.includes('answer') || h.includes('key') || h.includes('correct')
     );
     const compCol = headers.findIndex((h) => h.includes('competenc') || h.includes('topic'));
+    const cogCol = headers.findIndex((h) => h.includes('cognitive') || h.includes('level') || h.includes('bloom'));
 
     if (qCol < 0 || aCol < 0 || bCol < 0) continue;
 
@@ -753,9 +774,16 @@ export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQu
         numCol >= 0 && toNumber(row[numCol]) > 0
           ? Math.round(toNumber(row[numCol]))
           : questions.length + 1;
-      const rawAns = ansCol >= 0 ? toCleanString(row[ansCol]).toUpperCase().replace(/[^A-D]/g, '').charAt(0) : 'A';
-      const correctAnswer: 'A' | 'B' | 'C' | 'D' =
-        rawAns === 'B' || rawAns === 'C' || rawAns === 'D' ? rawAns : 'A';
+      const rawAnsCell =
+        ansCol >= 0 ? toCleanString(row[ansCol]).toUpperCase().replace(/[^A-D]/g, '').charAt(0) : '';
+      const sheetKeyAns = externalAnswerKey.get(itemNum) || '';
+      const resolvedRaw = rawAnsCell || sheetKeyAns;
+      const hasExplicitAnswer =
+        resolvedRaw === 'A' ||
+        resolvedRaw === 'B' ||
+        resolvedRaw === 'C' ||
+        resolvedRaw === 'D';
+      const correctAnswer: 'A' | 'B' | 'C' | 'D' = hasExplicitAnswer ? resolvedRaw : 'A';
 
       questions.push({
         id: `q-xl-${r}-${Date.now()}`,
@@ -768,7 +796,10 @@ export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQu
           D: dCol >= 0 ? toCleanString(row[dCol]) || 'Option D' : 'Option D',
         },
         correctAnswer,
+        answerVerified: hasExplicitAnswer,
+        verificationStatus: hasExplicitAnswer ? 'approved' : 'needs_review',
         competency: compCol >= 0 ? toCleanString(row[compCol]) : '',
+        cognitiveLevel: cogCol >= 0 ? toCleanString(row[cogCol]) : undefined,
       });
     }
     if (questions.length > 0) return questions;

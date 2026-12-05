@@ -1,10 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import {
+  CheckCircle2,
   FileSpreadsheet,
+  Pencil,
   Printer,
   Search,
+  Trash2,
+  X,
 } from 'lucide-react';
 import {
+  CompetencyAnalysisRow,
   Department,
   ItemAnalysisRow,
   JHS_GRADE_LEVELS,
@@ -16,12 +21,32 @@ import {
   TermOption,
 } from '../types/assessment';
 import {
+  classifyMastery,
   computeItemAnalysisForSubject,
   formatPct,
   getMasteryLabel,
   inferDepartmentFromGrade,
+  round2,
 } from '../utils/calculations';
 import { exportItemAnalysisToExcel } from '../utils/excelService';
+
+export interface EditItemAnalysisPayload {
+  subjectHeader: string;
+  itemNumber: number;
+  competencyCode: string;
+  competency: string;
+  cognitiveLevel: string;
+  correctCount: number;
+  totalTakers: number;
+}
+
+export interface EditCompetencyAnalysisPayload {
+  subjectHeader: string;
+  itemNumbers: number[];
+  competencyCode: string;
+  competency: string;
+  cognitiveLevel: string;
+}
 
 interface ItemAnalysisViewProps {
   schoolName?: string;
@@ -33,6 +58,10 @@ interface ItemAnalysisViewProps {
   selectedSubjectHeader?: string;
   availableSubjects?: string[];
   onSelectSubject?: (subjectHeader: string) => void;
+  onEditItemRow?: (payload: EditItemAnalysisPayload) => void;
+  onDeleteItemRow?: (subjectHeader: string, itemNumber: number) => void;
+  onEditCompetencyRow?: (payload: EditCompetencyAnalysisPayload) => void;
+  onDeleteCompetencyRow?: (subjectHeader: string, itemNumbers: number[]) => void;
 }
 
 function getIndicatorStyle(status: MasteryStatus): {
@@ -80,6 +109,10 @@ export const ItemAnalysisView: React.FC<ItemAnalysisViewProps> = ({
   selectedSubjectHeader,
   availableSubjects = [],
   onSelectSubject,
+  onEditItemRow,
+  onDeleteItemRow,
+  onEditCompetencyRow,
+  onDeleteCompetencyRow,
 }) => {
   const [viewMode, setViewMode] = useState<'items' | 'competencies'>('items');
   const [departmentFilter, setDepartmentFilter] = useState<'ALL' | Department>('ALL');
@@ -88,6 +121,66 @@ export const ItemAnalysisView: React.FC<ItemAnalysisViewProps> = ({
   const [subjectFilter, setSubjectFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | MasteryStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Admin Edit & Inline Delete state
+  const [editingItem, setEditingItem] = useState<ItemAnalysisRow | null>(null);
+  const [editCode, setEditCode] = useState('');
+  const [editCompetency, setEditCompetency] = useState('');
+  const [editCognitiveLevel, setEditCognitiveLevel] = useState('Understanding');
+  const [editCorrect, setEditCorrect] = useState<number>(0);
+  const [editTotal, setEditTotal] = useState<number>(0);
+  const [confirmDeleteItemKey, setConfirmDeleteItemKey] = useState<string | null>(null);
+
+  const [editingComp, setEditingComp] = useState<CompetencyAnalysisRow | null>(null);
+  const [confirmDeleteCompKey, setConfirmDeleteCompKey] = useState<string | null>(null);
+
+  const showAdminActions = mode === 'admin' && Boolean(onEditItemRow || onDeleteItemRow);
+
+  const openEditItemModal = (row: ItemAnalysisRow) => {
+    setEditingItem(row);
+    setEditCode(row.competencyCode);
+    setEditCompetency(row.competency);
+    setEditCognitiveLevel(row.cognitiveLevel && row.cognitiveLevel !== '—' ? row.cognitiveLevel : 'Understanding');
+    setEditCorrect(row.correctCount);
+    setEditTotal(row.totalTakers);
+  };
+
+  const handleSaveItemEdit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingItem || !onEditItemRow) return;
+    const safeTotal = Math.max(0, Math.round(Number(editTotal) || 0));
+    const safeCorrect = Math.min(safeTotal, Math.max(0, Math.round(Number(editCorrect) || 0)));
+    onEditItemRow({
+      subjectHeader: editingItem.subjectHeader,
+      itemNumber: editingItem.itemNumber,
+      competencyCode: editCode.trim() || `ITEM-${editingItem.itemNumber}`,
+      competency: editCompetency.trim() || `Item ${editingItem.itemNumber}`,
+      cognitiveLevel: editCognitiveLevel.trim() || 'Understanding',
+      correctCount: safeCorrect,
+      totalTakers: safeTotal,
+    });
+    setEditingItem(null);
+  };
+
+  const openEditCompModal = (comp: CompetencyAnalysisRow) => {
+    setEditingComp(comp);
+    setEditCode(comp.competencyCode);
+    setEditCompetency(comp.competency);
+    setEditCognitiveLevel(comp.cognitiveLevel && comp.cognitiveLevel !== '—' ? comp.cognitiveLevel : 'Understanding');
+  };
+
+  const handleSaveCompEdit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingComp || !onEditCompetencyRow) return;
+    onEditCompetencyRow({
+      subjectHeader: editingComp.subjectHeader,
+      itemNumbers: editingComp.itemNumbers,
+      competencyCode: editCode.trim() || editingComp.competencyCode,
+      competency: editCompetency.trim() || editingComp.competency,
+      cognitiveLevel: editCognitiveLevel.trim() || 'Understanding',
+    });
+    setEditingComp(null);
+  };
 
   // Dynamic grade level options: JHS -> Grade 7-10, SHS -> Grade 11-12
   const gradeOptions = useMemo(() => {
@@ -496,6 +589,11 @@ export const ItemAnalysisView: React.FC<ItemAnalysisViewProps> = ({
                   <th className="border border-[#8E2A3F] px-3 py-2.5 text-left min-w-[220px]">
                     MASTERY INDICATOR (MMC / DEVELOPING / LMC)
                   </th>
+                  {showAdminActions && (
+                    <th className="no-print border border-[#8E2A3F] px-2.5 py-2.5 text-center whitespace-nowrap">
+                      ACTION
+                    </th>
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -552,6 +650,60 @@ export const ItemAnalysisView: React.FC<ItemAnalysisViewProps> = ({
                           />
                         </div>
                       </td>
+                      {showAdminActions && (() => {
+                        const rowKey = `${row.subjectHeader}__${row.itemNumber}`;
+                        const isConfirming = confirmDeleteItemKey === rowKey;
+                        return (
+                          <td className="no-print border border-stone-200 px-2 py-2.5 text-center whitespace-nowrap">
+                            {isConfirming ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onDeleteItemRow?.(row.subjectHeader, row.itemNumber);
+                                    setConfirmDeleteItemKey(null);
+                                  }}
+                                  className="px-2 py-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteItemKey(null)}
+                                  className="px-2 py-1 text-[11px] font-medium text-stone-600 hover:bg-stone-100 rounded cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center justify-center gap-1">
+                                {onEditItemRow && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditItemModal(row)}
+                                    title="Edit item analysis row"
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-stone-600 hover:text-[#661224] hover:bg-[#FDF5F7] rounded transition-colors cursor-pointer"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                    <span>Edit</span>
+                                  </button>
+                                )}
+                                {onDeleteItemRow && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteItemKey(rowKey)}
+                                    title="Delete item analysis row"
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-stone-500 hover:text-red-700 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Delete</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        );
+                      })()}
                     </tr>
                   );
                 })}
@@ -580,6 +732,11 @@ export const ItemAnalysisView: React.FC<ItemAnalysisViewProps> = ({
                   <th className="border border-[#8E2A3F] px-3 py-2.5 text-left min-w-[220px]">
                     OVERALL CLASSIFICATION
                   </th>
+                  {showAdminActions && (
+                    <th className="no-print border border-[#8E2A3F] px-2.5 py-2.5 text-center whitespace-nowrap">
+                      ACTION
+                    </th>
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -622,6 +779,60 @@ export const ItemAnalysisView: React.FC<ItemAnalysisViewProps> = ({
                           {getMasteryLabel(comp.status)}
                         </span>
                       </td>
+                      {showAdminActions && (() => {
+                        const compKey = `${comp.subjectHeader}__${comp.competencyCode}__${idx}`;
+                        const isConfirming = confirmDeleteCompKey === compKey;
+                        return (
+                          <td className="no-print border border-stone-200 px-2 py-2.5 text-center whitespace-nowrap">
+                            {isConfirming ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onDeleteCompetencyRow?.(comp.subjectHeader, comp.itemNumbers);
+                                    setConfirmDeleteCompKey(null);
+                                  }}
+                                  className="px-2 py-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteCompKey(null)}
+                                  className="px-2 py-1 text-[11px] font-medium text-stone-600 hover:bg-stone-100 rounded cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center justify-center gap-1">
+                                {onEditCompetencyRow && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditCompModal(comp)}
+                                    title="Edit competency row"
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-stone-600 hover:text-[#661224] hover:bg-[#FDF5F7] rounded transition-colors cursor-pointer"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                    <span>Edit</span>
+                                  </button>
+                                )}
+                                {onDeleteCompetencyRow && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteCompKey(compKey)}
+                                    title="Delete competency items"
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-stone-500 hover:text-red-700 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Delete</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        );
+                      })()}
                     </tr>
                   );
                 })}
@@ -630,6 +841,220 @@ export const ItemAnalysisView: React.FC<ItemAnalysisViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* ==================== EDIT ITEM ANALYSIS ROW MODAL ==================== */}
+      {editingItem && (() => {
+        const previewTotal = Math.max(0, Math.round(Number(editTotal) || 0));
+        const previewCorrect = Math.min(previewTotal, Math.max(0, Math.round(Number(editCorrect) || 0)));
+        const previewPct = previewTotal > 0 ? round2((previewCorrect / previewTotal) * 100) : 0;
+        const previewStatus = classifyMastery(previewPct);
+        const previewStyle = getIndicatorStyle(previewStatus);
+        return (
+          <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto">
+            <div className="w-full max-w-lg bg-white rounded-xl border border-stone-200 shadow-2xl overflow-hidden my-auto">
+              <div className="bg-[#661224] text-white px-5 py-3.5 flex items-center justify-between border-b-2 border-[#C99422]">
+                <div className="flex items-center gap-2">
+                  <Pencil className="w-4 h-4 text-[#FBF1D6]" />
+                  <h3 className="text-sm font-bold">
+                    Edit Item Analysis — {editingItem.subjectHeader} (Item {editingItem.itemNumber})
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingItem(null)}
+                  className="p-1 rounded text-[#FBF1D6] hover:bg-white/15 cursor-pointer"
+                  aria-label="Close edit item analysis modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <form onSubmit={handleSaveItemEdit} className="p-5 space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Competency Code
+                    </label>
+                    <input
+                      type="text"
+                      value={editCode}
+                      onChange={(e) => setEditCode(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Cognitive Level
+                    </label>
+                    <select
+                      value={editCognitiveLevel}
+                      onChange={(e) => setEditCognitiveLevel(e.target.value)}
+                      className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                    >
+                      <option value="Remembering">Remembering</option>
+                      <option value="Understanding">Understanding</option>
+                      <option value="Applying">Applying</option>
+                      <option value="Analyzing">Analyzing</option>
+                      <option value="Evaluating">Evaluating</option>
+                      <option value="Creating">Creating</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    Learning Competency (from TOS)
+                  </label>
+                  <textarea
+                    rows={3}
+                    required
+                    value={editCompetency}
+                    onChange={(e) => setEditCompetency(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Correct Count
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={previewTotal}
+                      value={editCorrect}
+                      onChange={(e) => setEditCorrect(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Total Takers
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editTotal}
+                      onChange={(e) => setEditTotal(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                    />
+                  </div>
+                </div>
+
+                <div className={`rounded-md border border-stone-200 px-3.5 py-2.5 ${previewStyle.cellBg}`}>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className={previewStyle.text}>{previewStyle.label}</span>
+                    <span className="font-mono font-bold text-[#93640C]">
+                      {formatPct(previewPct)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-stone-200 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingItem(null)}
+                    className="px-3.5 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Save Changes
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ==================== EDIT COMPETENCY ROW MODAL ==================== */}
+      {editingComp && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto">
+          <div className="w-full max-w-lg bg-white rounded-xl border border-stone-200 shadow-2xl overflow-hidden my-auto">
+            <div className="bg-[#661224] text-white px-5 py-3.5 flex items-center justify-between border-b-2 border-[#C99422]">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-[#FBF1D6]" />
+                <h3 className="text-sm font-bold">
+                  Edit Competency — {editingComp.subjectHeader} (Items {editingComp.itemNumbers.join(', ')})
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingComp(null)}
+                className="p-1 rounded text-[#FBF1D6] hover:bg-white/15 cursor-pointer"
+                aria-label="Close edit competency modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveCompEdit} className="p-5 space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    Competency Code
+                  </label>
+                  <input
+                    type="text"
+                    value={editCode}
+                    onChange={(e) => setEditCode(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    Cognitive Level
+                  </label>
+                  <select
+                    value={editCognitiveLevel}
+                    onChange={(e) => setEditCognitiveLevel(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  >
+                    <option value="Remembering">Remembering</option>
+                    <option value="Understanding">Understanding</option>
+                    <option value="Applying">Applying</option>
+                    <option value="Analyzing">Analyzing</option>
+                    <option value="Evaluating">Evaluating</option>
+                    <option value="Creating">Creating</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-700 mb-1">
+                  Learning Competency
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  value={editCompetency}
+                  onChange={(e) => setEditCompetency(e.target.value)}
+                  className="w-full px-3 py-2 text-xs border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                />
+              </div>
+              <div className="pt-3 border-t border-stone-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingComp(null)}
+                  className="px-3.5 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Save Changes
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

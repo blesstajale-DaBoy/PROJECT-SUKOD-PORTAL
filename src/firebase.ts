@@ -30,8 +30,13 @@ export const app =
 
 // Connect to the provisioned named Firestore database with auto-detected long polling
 // for reliable connectivity inside iframes and restricted school networks
+const PROVISIONED_FIRESTORE_DB_ID =
+  'ai-studio-sukodportalbarob-716eef62-e7ac-4f64-b3b9-abf28e00ba54';
+
 function createFirestoreInstance(): Firestore {
-  const databaseId = firebaseConfig.firestoreDatabaseId;
+  const databaseId =
+    (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+    PROVISIONED_FIRESTORE_DB_ID;
   try {
     return initializeFirestore(
       app,

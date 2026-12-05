@@ -339,7 +339,7 @@ export const ExamSessionModal: React.FC<ExamSessionModalProps> = ({
                     key={q.id}
                     className="p-4 border border-stone-200 rounded-md bg-white space-y-2.5"
                   >
-                    <p className="text-xs font-semibold text-stone-900">
+                    <p className="text-xs font-semibold text-stone-900 whitespace-pre-line">
                       <span className="font-mono text-[#661224] mr-1.5">
                         {q.itemNumber}.
                       </span>

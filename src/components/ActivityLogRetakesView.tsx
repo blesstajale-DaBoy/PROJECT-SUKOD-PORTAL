@@ -4,8 +4,11 @@ import {
   CheckCircle2,
   Clock,
   Lock,
+  Pencil,
   ShieldAlert,
+  Trash2,
   Unlock,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -19,6 +22,8 @@ interface ActivityLogRetakesViewProps {
   activityLogs: ExamActivityLog[];
   retakeRequests: RetakeRequest[];
   onUnlockExam: (logId: string, unlockedBy: string) => void;
+  onUpdateActivityLog?: (updatedLog: ExamActivityLog) => void;
+  onDeleteActivityLog?: (logId: string) => void;
   onRespondRetake: (
     requestId: string,
     decision: 'approved' | 'declined',
@@ -49,11 +54,72 @@ export const ActivityLogRetakesView: React.FC<ActivityLogRetakesViewProps> = ({
   activityLogs,
   retakeRequests,
   onUnlockExam,
+  onUpdateActivityLog,
+  onDeleteActivityLog,
   onRespondRetake,
 }) => {
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [retakeDates, setRetakeDates] = useState<Record<string, string>>({});
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'locked' | 'submitted' | 'in_progress'>('ALL');
+  const [confirmDeleteLogId, setConfirmDeleteLogId] = useState<string | null>(null);
+  const [editingLog, setEditingLog] = useState<ExamActivityLog | null>(null);
+  const [editStatus, setEditStatus] = useState<'in_progress' | 'locked' | 'submitted'>('in_progress');
+  const [editTabSwitches, setEditTabSwitches] = useState<number>(0);
+  const [editDurationSec, setEditDurationSec] = useState<number>(0);
+  const [editScore, setEditScore] = useState<string>('');
+  const [editTotalItems, setEditTotalItems] = useState<string>('');
+
+  const openEditLogModal = (log: ExamActivityLog) => {
+    setEditingLog(log);
+    setEditStatus(log.isLocked ? 'locked' : log.status);
+    setEditTabSwitches(log.tabSwitchCount);
+    setEditDurationSec(log.durationSeconds);
+    setEditScore(log.score !== undefined ? String(log.score) : '');
+    setEditTotalItems(log.totalItems !== undefined ? String(log.totalItems) : '');
+  };
+
+  const handleSaveLogEdit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingLog || !onUpdateActivityLog) return;
+
+    const safeTabs = Math.max(0, Math.round(Number(editTabSwitches) || 0));
+    const safeDuration = Math.max(0, Math.round(Number(editDurationSec) || 0));
+    const parsedScore = editScore.trim() === '' ? undefined : Math.max(0, Number(editScore));
+    const parsedTotal = editTotalItems.trim() === '' ? undefined : Math.max(0, Number(editTotalItems));
+    const validScore =
+      parsedScore !== undefined && Number.isFinite(parsedScore) ? parsedScore : undefined;
+    const validTotal =
+      parsedTotal !== undefined && Number.isFinite(parsedTotal) && parsedTotal > 0
+        ? parsedTotal
+        : undefined;
+    const clampedScore =
+      validScore !== undefined && validTotal !== undefined
+        ? Math.min(validTotal, validScore)
+        : validScore;
+    const computedPct =
+      clampedScore !== undefined && validTotal !== undefined
+        ? Math.round(((clampedScore / validTotal) * 100 + Number.EPSILON) * 100) / 100
+        : editingLog.percentage;
+
+    const updated: ExamActivityLog = {
+      ...editingLog,
+      status: editStatus,
+      isLocked: editStatus === 'locked',
+      tabSwitchCount: safeTabs,
+      durationSeconds: safeDuration,
+      score: clampedScore,
+      totalItems: validTotal ?? editingLog.totalItems,
+      percentage: computedPct,
+      passed: computedPct !== undefined ? computedPct >= 75 : editingLog.passed,
+      submitTime:
+        editStatus === 'submitted'
+          ? editingLog.submitTime || new Date().toISOString()
+          : editingLog.submitTime,
+    };
+
+    onUpdateActivityLog(updated);
+    setEditingLog(null);
+  };
 
   const scopedLogs = useMemo(() => {
     const base =
@@ -300,6 +366,55 @@ export const ActivityLogRetakesView: React.FC<ActivityLogRetakesViewProps> = ({
                     Unlock &amp; Resume Exam
                   </button>
                 )}
+
+                {(onUpdateActivityLog || onDeleteActivityLog) && (
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-100">
+                    {confirmDeleteLogId === log.id ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDeleteActivityLog?.(log.id);
+                            setConfirmDeleteLogId(null);
+                          }}
+                          className="px-2.5 py-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteLogId(null)}
+                          className="px-2.5 py-1 text-[11px] font-medium text-stone-600 hover:bg-stone-100 rounded cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {onUpdateActivityLog && (
+                          <button
+                            type="button"
+                            onClick={() => openEditLogModal(log)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-stone-700 bg-stone-100 hover:bg-[#FDF5F7] hover:text-[#661224] rounded cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Edit
+                          </button>
+                        )}
+                        {onDeleteActivityLog && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteLogId(log.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Delete
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             ))
           )}
@@ -412,6 +527,56 @@ export const ActivityLogRetakesView: React.FC<ActivityLogRetakesViewProps> = ({
                           >
                             {expandedLogId === log.id ? 'Hide Audit Details' : 'View Audit Details'}
                           </button>
+                          {(onUpdateActivityLog || onDeleteActivityLog) && (
+                            <div className="flex items-center justify-center gap-1 pt-1 border-t border-stone-100 w-full">
+                              {confirmDeleteLogId === log.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onDeleteActivityLog?.(log.id);
+                                      setConfirmDeleteLogId(null);
+                                    }}
+                                    className="px-2 py-0.5 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                                  >
+                                    Delete
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteLogId(null)}
+                                    className="px-2 py-0.5 text-[11px] font-medium text-stone-600 hover:bg-stone-100 rounded cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  {onUpdateActivityLog && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditLogModal(log)}
+                                      title="Edit activity log"
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-stone-600 hover:text-[#661224] hover:bg-[#FDF5F7] rounded transition-colors cursor-pointer"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                      <span>Edit</span>
+                                    </button>
+                                  )}
+                                  {onDeleteActivityLog && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteLogId(log.id)}
+                                      title="Delete activity log"
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-stone-500 hover:text-red-700 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      <span>Delete</span>
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -477,6 +642,127 @@ export const ActivityLogRetakesView: React.FC<ActivityLogRetakesViewProps> = ({
           </table>
         </div>
       </section>
+
+      {/* ==================== EDIT ACTIVITY LOG MODAL ==================== */}
+      {editingLog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto">
+          <div className="w-full max-w-md bg-white rounded-xl border border-stone-200 shadow-2xl overflow-hidden my-auto">
+            <div className="bg-[#661224] text-white px-5 py-3.5 flex items-center justify-between border-b-2 border-[#C99422]">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-[#FBF1D6]" />
+                <h3 className="text-sm font-bold">Edit Examination Activity Log</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingLog(null)}
+                className="p-1 rounded text-[#FBF1D6] hover:bg-white/15 cursor-pointer"
+                aria-label="Close edit activity log modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveLogEdit} className="p-5 space-y-3.5">
+              <div className="rounded-md bg-[#FAF8F8] border border-stone-200 px-3 py-2 text-xs">
+                <div className="font-bold text-stone-900">{editingLog.studentName}</div>
+                <div className="text-[11px] text-stone-600">
+                  LRN: <span className="font-mono">{editingLog.studentLrn}</span> · {editingLog.subjectHeader} ({editingLog.section})
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-stone-700 mb-1">
+                  Exam Session Status
+                </label>
+                <select
+                  value={editStatus}
+                  onChange={(e) =>
+                    setEditStatus(e.target.value as 'in_progress' | 'locked' | 'submitted')
+                  }
+                  className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                >
+                  <option value="in_progress">In Progress (Active)</option>
+                  <option value="locked">Locked (Anti-Cheating Freeze)</option>
+                  <option value="submitted">Submitted (Completed)</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    Tab Switches
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editTabSwitches}
+                    onChange={(e) => setEditTabSwitches(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    Duration (seconds)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editDurationSec}
+                    onChange={(e) => setEditDurationSec(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    Score (optional)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editScore}
+                    onChange={(e) => setEditScore(e.target.value)}
+                    placeholder="—"
+                    className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    Total Items (optional)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={editTotalItems}
+                    onChange={(e) => setEditTotalItems(e.target.value)}
+                    placeholder="—"
+                    className="w-full px-3 py-2 text-xs font-mono border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-stone-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingLog(null)}
+                  className="px-3.5 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Save Changes
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
