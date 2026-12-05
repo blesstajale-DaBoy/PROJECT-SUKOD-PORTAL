@@ -39,6 +39,10 @@ import {
 } from '../types/assessment';
 import { formatSubjectDisplayTitle } from '../utils/calculations';
 import { hashPortalPassword } from '../utils/passwordAuth';
+import {
+  AutoCloudSyncCard,
+  AutoCloudSyncSharedProps,
+} from './AutoCloudSyncControl';
 import { TeacherInitialAssignment } from './GrenadeLoginScreen';
 
 function buildTeacherSubjectHeader(
@@ -92,6 +96,7 @@ interface SuperAdminSystemViewProps {
   onDeleteTeacherAccount: (accountId: string) => void;
   backupData: Omit<PortalBackupPayload, 'version' | 'exportedAt'>;
   onRestoreBackup: (payload: PortalBackupPayload) => void;
+  autoCloudSync?: AutoCloudSyncSharedProps;
 }
 
 export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
@@ -107,6 +112,7 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
   onDeleteTeacherAccount,
   backupData,
   onRestoreBackup,
+  autoCloudSync,
 }) => {
   const [accountRole, setAccountRole] = useState<'teacher' | 'super_admin'>('teacher');
   const [name, setName] = useState('');
@@ -808,6 +814,9 @@ export const SuperAdminSystemView: React.FC<SuperAdminSystemViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* ==================== AUTO CLOUD SYNC (REAL-TIME FIRESTORE) ==================== */}
+      {autoCloudSync && <AutoCloudSyncCard {...autoCloudSync} />}
 
       {/* ==================== SUKOD SYSTEM INFORMATION (ADMIN DEPLOYMENT VERSION VERIFICATION) ==================== */}
       {(() => {

@@ -2,10 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
+  Cloud,
   Eye,
   EyeOff,
   GraduationCap,
   KeyRound,
+  Loader2,
   LogIn,
   Plus,
   RotateCcw,
@@ -83,6 +85,7 @@ interface GrenadeLoginScreenProps {
       emailMessage: string;
     }
   ) => void;
+  onGoogleFirebaseSignIn?: (selectedRole: 'super_admin' | 'teacher') => Promise<void>;
 }
 
 type GrenadePhase = 'armed' | 'detonating' | 'revealed';
@@ -220,6 +223,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   onRegisterStudentAndLogin,
   onUpdateAccountPassword,
   onUpdateStudentPassword,
+  onGoogleFirebaseSignIn,
 }) => {
   const [phase, setPhase] = useState<GrenadePhase>('armed');
   const [pullPx, setPullPx] = useState(0);
@@ -240,6 +244,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   const [staffPassword, setStaffPassword] = useState('');
   const [showStaffPassword, setShowStaffPassword] = useState(false);
   const [staffSubmitting, setStaffSubmitting] = useState(false);
+  const [googleSigningIn, setGoogleSigningIn] = useState(false);
   const [staffError, setStaffError] = useState<string | null>(null);
 
   // Add Account form state (scoped to selected role: Super Admin or Teacher)
@@ -1782,7 +1787,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
 
                       <button
                         type="submit"
-                        disabled={staffSubmitting}
+                        disabled={staffSubmitting || googleSigningIn}
                         className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors cursor-pointer"
                       >
                         <LogIn className="w-4 h-4" />
@@ -1792,6 +1797,49 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                           ? 'Sign In as Super Admin'
                           : 'Sign In to Teacher Account'}
                       </button>
+
+                      {onGoogleFirebaseSignIn && (
+                        <div className="space-y-2.5 pt-1">
+                          <div className="relative flex items-center justify-center">
+                            <div className="border-t border-stone-200 w-full" />
+                            <span className="bg-white px-2.5 text-[10px] font-semibold uppercase tracking-wider text-stone-400">
+                              or
+                            </span>
+                            <div className="border-t border-stone-200 w-full" />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={staffSubmitting || googleSigningIn}
+                            onClick={async () => {
+                              setStaffError(null);
+                              setGoogleSigningIn(true);
+                              try {
+                                await onGoogleFirebaseSignIn(loginMode);
+                              } catch (err) {
+                                setStaffError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Google Firebase sign-in failed. Please try again.'
+                                );
+                              } finally {
+                                setGoogleSigningIn(false);
+                              }
+                            }}
+                            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-stone-800 bg-[#FAF8F8] border border-stone-300 rounded-md hover:bg-stone-100 hover:border-[#661224]/40 disabled:opacity-60 transition-colors cursor-pointer"
+                          >
+                            {googleSigningIn ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-[#661224]" />
+                            ) : (
+                              <Cloud className="w-4 h-4 text-[#661224]" />
+                            )}
+                            <span>
+                              {googleSigningIn
+                                ? 'Connecting Firebase Google Account...'
+                                : 'Continue with Google (Firebase Cloud Sync)'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
                     </form>
                   ) : (
                     <form onSubmit={handleAddAccountSubmit} className="space-y-3.5">

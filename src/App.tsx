@@ -83,17 +83,25 @@ import {
 } from './components/GrenadeLoginScreen';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { PortalBannerManagerModal } from './components/PortalBannerManagerModal';
-import { auth } from './firebase';
 import {
+  AutoCloudSyncControl,
+  AutoCloudSyncSharedProps,
+} from './components/AutoCloudSyncControl';
+import { auth, BOOTSTRAPPED_ADMIN_EMAIL } from './firebase';
+import {
+  CloudSyncStatus,
   deleteAccountFromCloud,
   deleteActivityLogFromCloud,
   deleteAssessmentFromCloud,
   deleteScheduleFromCloud,
   deleteStudentFromCloud,
   ensureUserProfile,
+  formatCloudSyncError,
   FullWorkspacePayload,
   pushFullWorkspaceToCloud,
   sanitizeFirestoreId,
+  signInWithGoogleForCloudSync,
+  signOutCloudSync,
   subscribeToCloudWorkspace,
   syncAccountToCloud,
   syncActivityLogToCloud,
@@ -332,8 +340,22 @@ export default function App() {
   const [authenticatedAccountId, setAuthenticatedAccountId] = useState<string | null>(null);
   const [directStudentLogin, setDirectStudentLogin] = useState<StudentRecord | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [autoCloudSyncEnabled, setAutoCloudSyncEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('sukod_auto_cloud_sync_enabled_v1');
+      if (saved === 'false') return false;
+      return true;
+    } catch {
+      return true;
+    }
+  });
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('disconnected');
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [cloudSyncBusy, setCloudSyncBusy] = useState<boolean>(false);
+  const [cloudUnsyncedCount, setCloudUnsyncedCount] = useState<number>(0);
 
-  // Latest local state ref for initial empty cloud seed
+  // Latest local state ref for initial empty cloud seed & sync
   const latestWorkspaceRef = useRef<FullWorkspacePayload>({
     schoolName,
     schoolYear,
@@ -362,24 +384,37 @@ export default function App() {
   // Notification banner
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Firebase Auth listener (silent background sync when a verified session exists)
+  // Firebase Auth listener (activates Auto Cloud Sync whenever a verified session exists)
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
+      if (!user) {
+        setCloudSyncStatus('disconnected');
+      }
     });
     return () => unsubscribe();
   }, []);
 
   const cloudAdminMigrationDoneRef = useRef<boolean>(false);
+  const lastCloudPushedFingerprintRef = useRef<string>('');
+  const cloudReconnectPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Bidirectional Real-Time Cloud Sync when an authenticated session is present
+  // Bidirectional Real-Time Auto Cloud Sync when connected & enabled
   useEffect(() => {
     if (!firebaseUser || !firebaseUser.emailVerified) {
+      setCloudSyncStatus('disconnected');
+      return;
+    }
+    if (!autoCloudSyncEnabled) {
+      setCloudSyncStatus('paused');
       return;
     }
 
     let cancelled = false;
     let unsubCloud: (() => void) | null = null;
+
+    setCloudSyncStatus('connecting');
+    setCloudSyncError(null);
 
     void (async () => {
       try {
@@ -388,6 +423,7 @@ export default function App() {
 
         unsubCloud = subscribeToCloudWorkspace(firebaseUser, {
           onHydrate: (partial) => {
+            applyingRemoteUpdateRef.current = true;
             if (partial.schoolName) setSchoolName(partial.schoolName);
             if (partial.schoolYear) setSchoolYear(partial.schoolYear);
             if ('portalBanner' in partial) {
@@ -420,20 +456,35 @@ export default function App() {
             if (partial.retakeRequests) setRetakeRequests(partial.retakeRequests);
           },
           onInitialEmpty: async () => {
-            await pushFullWorkspaceToCloud(
+            const res = await pushFullWorkspaceToCloud(
               latestWorkspaceRef.current,
               firebaseUser,
               false
             );
+            lastCloudPushedFingerprintRef.current = computeWorkspaceFingerprint(
+              latestWorkspaceRef.current
+            );
+            setCloudUnsyncedCount(0);
+            setLastCloudSyncAt(res.syncedAt);
           },
           onSyncMeta: (meta) => {
+            if (cancelled) return;
+            setCloudSyncStatus(meta.status);
+            if (meta.lastSyncedAt) {
+              setLastCloudSyncAt(meta.lastSyncedAt);
+            }
             if (meta.error) {
+              setCloudSyncError(meta.error);
               console.error('Cloud sync notice:', meta.error);
+            } else if (meta.status === 'synced') {
+              setCloudSyncError(null);
             }
           },
         });
       } catch (err) {
         if (!cancelled) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(formatCloudSyncError(err));
           console.error('Unable to initialize cloud sync:', err);
         }
       }
@@ -443,16 +494,201 @@ export default function App() {
       cancelled = true;
       if (unsubCloud) unsubCloud();
     };
-  }, [firebaseUser]);
+  }, [firebaseUser, autoCloudSyncEnabled]);
+
+  // Debounced automatic push of pending local edits when connecting or resuming Auto Cloud Sync
+  useEffect(() => {
+    if (cloudReconnectPushTimerRef.current) {
+      clearTimeout(cloudReconnectPushTimerRef.current);
+      cloudReconnectPushTimerRef.current = null;
+    }
+
+    if (
+      !autoCloudSyncEnabled ||
+      !firebaseUser ||
+      !firebaseUser.emailVerified ||
+      cloudUnsyncedCount === 0 ||
+      cloudSyncBusy
+    ) {
+      return;
+    }
+
+    cloudReconnectPushTimerRef.current = setTimeout(() => {
+      cloudReconnectPushTimerRef.current = null;
+      const snapshot = latestWorkspaceRef.current;
+      const fp = computeWorkspaceFingerprint(snapshot);
+      if (fp === lastCloudPushedFingerprintRef.current) {
+        setCloudUnsyncedCount(0);
+        return;
+      }
+
+      setCloudSyncStatus('syncing');
+      void pushFullWorkspaceToCloud(snapshot, firebaseUser, false)
+        .then((res) => {
+          lastCloudPushedFingerprintRef.current = fp;
+          setCloudUnsyncedCount(0);
+          setLastCloudSyncAt(res.syncedAt);
+          setCloudSyncStatus('synced');
+          setCloudSyncError(null);
+        })
+        .catch((err) => {
+          setCloudSyncStatus('error');
+          setCloudSyncError(formatCloudSyncError(err));
+        });
+    }, 1500);
+
+    return () => {
+      if (cloudReconnectPushTimerRef.current) {
+        clearTimeout(cloudReconnectPushTimerRef.current);
+        cloudReconnectPushTimerRef.current = null;
+      }
+    };
+  }, [autoCloudSyncEnabled, firebaseUser, cloudUnsyncedCount, cloudSyncBusy]);
 
   const runCloudSync = useCallback(
-    (task: (user: User) => Promise<void>) => {
-      if (!firebaseUser || !firebaseUser.emailVerified) return;
-      void task(firebaseUser).catch((err) => {
-        console.error('Auto Cloud Sync write failed:', err);
+    (task: (user: User) => Promise<unknown>) => {
+      if (!firebaseUser || !firebaseUser.emailVerified || !autoCloudSyncEnabled) {
+        setCloudUnsyncedCount((prev) => prev + 1);
+        return;
+      }
+      setCloudSyncStatus('syncing');
+      void task(firebaseUser)
+        .then(() => {
+          lastCloudPushedFingerprintRef.current = computeWorkspaceFingerprint(
+            latestWorkspaceRef.current
+          );
+          setCloudSyncStatus('synced');
+          setLastCloudSyncAt(new Date().toISOString());
+          setCloudSyncError(null);
+        })
+        .catch((err) => {
+          setCloudSyncStatus('error');
+          setCloudSyncError(formatCloudSyncError(err));
+          console.error('Auto Cloud Sync write failed:', err);
+        });
+    },
+    [firebaseUser, autoCloudSyncEnabled]
+  );
+
+  const handleConnectGoogleCloudSync = useCallback(() => {
+    if (cloudSyncBusy) return;
+    setCloudSyncBusy(true);
+    setCloudSyncError(null);
+    setCloudSyncStatus('connecting');
+
+    void signInWithGoogleForCloudSync()
+      .then((user) => {
+        setAutoCloudSyncEnabled(true);
+        try {
+          localStorage.setItem('sukod_auto_cloud_sync_enabled_v1', 'true');
+        } catch {
+          // Ignore storage error
+        }
+        setNotice(
+          `Auto Cloud Sync connected to ${user.email || user.displayName || 'Google Account'}.`
+        );
+      })
+      .catch((err) => {
+        const msg = formatCloudSyncError(err);
+        setCloudSyncError(msg);
+        setCloudSyncStatus(firebaseUser ? 'error' : 'disconnected');
+      })
+      .finally(() => {
+        setCloudSyncBusy(false);
       });
+  }, [cloudSyncBusy, firebaseUser]);
+
+  const handleDisconnectGoogleCloudSync = useCallback(() => {
+    if (cloudSyncBusy) return;
+    setCloudSyncBusy(true);
+    setCloudSyncError(null);
+
+    void signOutCloudSync()
+      .then(() => {
+        setCloudSyncStatus('disconnected');
+        setNotice('Disconnected from Google Auto Cloud Sync. Local edits remain saved on this device.');
+      })
+      .catch((err) => {
+        setCloudSyncError(formatCloudSyncError(err));
+      })
+      .finally(() => {
+        setCloudSyncBusy(false);
+      });
+  }, [cloudSyncBusy]);
+
+  const handleToggleAutoCloudSync = useCallback(
+    (enabled: boolean) => {
+      setAutoCloudSyncEnabled(enabled);
+      try {
+        localStorage.setItem('sukod_auto_cloud_sync_enabled_v1', String(enabled));
+      } catch {
+        // Ignore storage error
+      }
+      if (!enabled) {
+        setCloudSyncStatus(firebaseUser ? 'paused' : 'disconnected');
+        setNotice('Auto Cloud Sync paused. Edits will remain saved locally until resumed.');
+      } else if (firebaseUser && firebaseUser.emailVerified) {
+        setCloudSyncError(null);
+        setNotice('Auto Cloud Sync resumed. Live cloud synchronization is active.');
+      }
     },
     [firebaseUser]
+  );
+
+  const handleManualCloudSyncNow = useCallback(() => {
+    if (!firebaseUser || !firebaseUser.emailVerified || cloudSyncBusy) return;
+    setCloudSyncBusy(true);
+    setCloudSyncStatus('syncing');
+    setCloudSyncError(null);
+
+    const snapshot = latestWorkspaceRef.current;
+    void pushFullWorkspaceToCloud(snapshot, firebaseUser, false)
+      .then((res) => {
+        lastCloudPushedFingerprintRef.current = computeWorkspaceFingerprint(snapshot);
+        setCloudUnsyncedCount(0);
+        setLastCloudSyncAt(res.syncedAt);
+        setCloudSyncStatus('synced');
+        setNotice(
+          `Cloud sync completed (${res.syncedCount} workspace records synchronized).`
+        );
+      })
+      .catch((err) => {
+        setCloudSyncStatus('error');
+        setCloudSyncError(formatCloudSyncError(err));
+      })
+      .finally(() => {
+        setCloudSyncBusy(false);
+      });
+  }, [firebaseUser, cloudSyncBusy]);
+
+  const autoCloudSyncProps: AutoCloudSyncSharedProps = useMemo(
+    () => ({
+      firebaseUser,
+      autoCloudSyncEnabled,
+      status: cloudSyncStatus,
+      lastSyncedAt: lastCloudSyncAt,
+      error: cloudSyncError,
+      busy: cloudSyncBusy,
+      pendingLocalChanges: cloudUnsyncedCount,
+      onConnectGoogle: handleConnectGoogleCloudSync,
+      onDisconnectGoogle: handleDisconnectGoogleCloudSync,
+      onToggleAutoSync: handleToggleAutoCloudSync,
+      onSyncNow: handleManualCloudSyncNow,
+      onDismissError: () => setCloudSyncError(null),
+    }),
+    [
+      firebaseUser,
+      autoCloudSyncEnabled,
+      cloudSyncStatus,
+      lastCloudSyncAt,
+      cloudSyncError,
+      cloudSyncBusy,
+      cloudUnsyncedCount,
+      handleConnectGoogleCloudSync,
+      handleDisconnectGoogleCloudSync,
+      handleToggleAutoCloudSync,
+      handleManualCloudSyncNow,
+    ]
   );
 
   // ==================== AUTOMATIC REAL-TIME AUTO-SYNC ON PREVIEW CHANGES ====================
@@ -2685,6 +2921,81 @@ export default function App() {
         onRegisterStudentAndLogin={handleRegisterStudentFromLogin}
         onUpdateAccountPassword={handleUpdateAccountPassword}
         onUpdateStudentPassword={handleUpdateStudentPassword}
+        onGoogleFirebaseSignIn={async (selectedRole) => {
+          try {
+            setCloudSyncBusy(true);
+            setCloudSyncError(null);
+            setCloudSyncStatus('connecting');
+            const user = await signInWithGoogleForCloudSync();
+            setAutoCloudSyncEnabled(true);
+            try {
+              localStorage.setItem('sukod_auto_cloud_sync_enabled_v1', 'true');
+            } catch {
+              // Ignore storage error
+            }
+
+            const email = (user.email || '').trim().toLowerCase();
+            const isBootstrappedAdmin =
+              email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+
+            // Match existing portal account by email or bootstrapped admin fallback
+            let matched = accounts.find(
+              (a) => (a.email || '').trim().toLowerCase() === email
+            );
+
+            if (!matched && isBootstrappedAdmin) {
+              matched = accounts.find((a) => a.role === 'super_admin');
+            }
+
+            if (selectedRole === 'super_admin' && matched && matched.role !== 'super_admin' && !isBootstrappedAdmin) {
+              throw new Error(
+                `Signed in as ${user.email}, which is registered as a Teacher account. Please switch to the Teacher tab and continue with Google.`
+              );
+            }
+
+            if (!matched) {
+              if (selectedRole === 'super_admin' && !isBootstrappedAdmin) {
+                throw new Error(
+                  `Google account ${user.email} is not registered as a Super Admin. Switch to Teacher or sign in with ${BOOTSTRAPPED_ADMIN_EMAIL}.`
+                );
+              }
+
+              const newTeacherAcc: UserAccount = {
+                id: `teacher-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                name: user.displayName || email.split('@')[0] || 'Teacher',
+                role: isBootstrappedAdmin && selectedRole === 'super_admin' ? 'super_admin' : 'teacher',
+                title:
+                  isBootstrappedAdmin && selectedRole === 'super_admin'
+                    ? 'Super Admin — School Portal Coordinator'
+                    : 'Teacher I',
+                email,
+                department: 'JHS',
+                assignedSubjects:
+                  allAvailableSubjects.length > 0 ? [allAvailableSubjects[0]] : ['ENGLISH - 7'],
+              };
+              setAccounts((prev) => [...prev, newTeacherAcc]);
+              void syncAccountToCloud(newTeacherAcc, user).catch((syncErr) => {
+                console.error('Initial teacher account cloud sync failed:', syncErr);
+              });
+              matched = newTeacherAcc;
+            }
+
+            setDirectStudentLogin(null);
+            setAuthenticatedAccountId(matched.id);
+            handleAccountSwitch(matched.id);
+            setIsPortalUnlocked(true);
+            setNotice(
+              `Signed in with Google (${user.email}) — Firebase Auto Cloud Sync is active.`
+            );
+          } catch (err) {
+            const msg = formatCloudSyncError(err);
+            setCloudSyncError(msg);
+            setCloudSyncStatus('disconnected');
+            throw new Error(msg);
+          } finally {
+            setCloudSyncBusy(false);
+          }
+        }}
       />
     );
   }
@@ -3536,6 +3847,8 @@ export default function App() {
                   <span className="hidden sm:inline md:hidden">Upload Test</span>
                   <span className="sm:hidden">Upload</span>
                 </button>
+
+                <AutoCloudSyncControl {...autoCloudSyncProps} />
               </>
             )}
 
@@ -3869,7 +4182,9 @@ export default function App() {
               onSelectSubject={setSelectedSubjectHeader}
               examPackage={activeExamPackage}
               allExamPackages={examPackages}
-              isCloudConnected={Boolean(firebaseUser && firebaseUser.emailVerified)}
+              isCloudConnected={Boolean(
+                firebaseUser && firebaseUser.emailVerified && autoCloudSyncEnabled
+              )}
               currentUserName={activeAccount.name || firebaseUser?.displayName || 'Teacher'}
               onSavePackage={handleSaveExamPackage}
               onLaunchExamForSubject={() => {
@@ -3958,6 +4273,7 @@ export default function App() {
                 retakeRequests,
               }}
               onRestoreBackup={handleRestoreBackup}
+              autoCloudSync={autoCloudSyncProps}
             />
           )}
 
