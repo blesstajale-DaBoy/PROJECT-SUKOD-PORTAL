@@ -44,6 +44,14 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == uid;
     }
 
+    function isPortalWorkspace(val) {
+      return val is string && val == 'sukod-bnhs-main';
+    }
+
+    function isExistingPortalDoc() {
+      return !('workspaceId' in existing()) || isPortalWorkspace(existing().workspaceId);
+    }
+
     function isValidOptionalString(data, key, maxLen) {
       return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
     }
@@ -104,18 +112,22 @@ service cloud.firestore {
     }
 
     function isValidPortalConfig(data, docId) {
-      return data.keys().hasAll(['id', 'ownerUid', 'schoolYear', 'updatedBy', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasAll(['id', 'workspaceId', 'ownerUid', 'schoolYear', 'updatedBy', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
-          'id', 'ownerUid', 'schoolName', 'schoolYear',
-          'bannerUrl', 'bannerSourceType', 'bannerSourceName', 'bannerGoogleUrl',
+          'id', 'workspaceId', 'ownerUid', 'schoolName', 'schoolYear',
+          'bannerUrl', 'bannerVersion', 'bannerChunkCount',
+          'bannerSourceType', 'bannerSourceName', 'bannerGoogleUrl',
           'bannerAltText', 'bannerWidth', 'bannerHeight', 'bannerUpdatedAt',
           'updatedBy', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
+        isPortalWorkspace(data.workspaceId) &&
         isValidId(data.ownerUid) &&
         isValidOptionalString(data, 'schoolName', 140) &&
         data.schoolYear is string && data.schoolYear.size() >= 4 && data.schoolYear.size() <= 40 &&
         isValidOptionalString(data, 'bannerUrl', 500) &&
+        isValidOptionalString(data, 'bannerVersion', 64) &&
+        (!('bannerChunkCount' in data) || (data.bannerChunkCount is number && data.bannerChunkCount >= 0 && data.bannerChunkCount <= 80)) &&
         (!('bannerSourceType' in data) || (data.bannerSourceType is string && data.bannerSourceType in ['local', 'google', ''])) &&
         isValidOptionalString(data, 'bannerSourceName', 200) &&
         isValidOptionalString(data, 'bannerGoogleUrl', 500) &&
@@ -128,15 +140,36 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    function isValidPortalAccount(data, docId) {
-      return data.keys().hasAll(['id', 'ownerUid', 'name', 'role', 'title', 'assignedSubjects', 'createdAt', 'updatedAt']) &&
+    function isValidPortalBannerChunk(data, docId) {
+      return data.keys().hasAll([
+          'id', 'workspaceId', 'ownerUid', 'bannerVersion',
+          'chunkIndex', 'totalChunks', 'chunkData', 'createdAt', 'updatedAt'
+        ]) &&
         data.keys().hasOnly([
-          'id', 'ownerUid', 'name', 'role', 'title', 'department',
+          'id', 'workspaceId', 'ownerUid', 'bannerVersion',
+          'chunkIndex', 'totalChunks', 'chunkData', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == docId &&
+        isPortalWorkspace(data.workspaceId) &&
+        isValidId(data.ownerUid) &&
+        isValidId(data.bannerVersion) && data.bannerVersion.size() <= 64 &&
+        data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex < 80 &&
+        data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 80 &&
+        data.chunkData is string && data.chunkData.size() >= 1 && data.chunkData.size() <= 280000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPortalAccount(data, docId) {
+      return data.keys().hasAll(['id', 'workspaceId', 'ownerUid', 'name', 'role', 'title', 'assignedSubjects', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'workspaceId', 'ownerUid', 'name', 'role', 'title', 'department',
           'adviserSection', 'adviserGradeLevel', 'adviserStrand',
           'assignedSubjects', 'contactEmail', 'passwordHash', 'passwordUpdatedAt',
           'profile', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
+        isPortalWorkspace(data.workspaceId) &&
         isValidId(data.ownerUid) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.role is string && data.role in ['super_admin', 'teacher', 'student'] &&
@@ -156,15 +189,16 @@ service cloud.firestore {
 
     function isValidStudentRecord(data, docId) {
       return data.keys().hasAll([
-          'id', 'ownerUid', 'lrn', 'fullName', 'sex', 'department',
+          'id', 'workspaceId', 'ownerUid', 'lrn', 'fullName', 'sex', 'department',
           'gradeLevel', 'section', 'adviserId', 'password', 'registeredAt', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'ownerUid', 'lrn', 'fullName', 'sex', 'department',
+          'id', 'workspaceId', 'ownerUid', 'lrn', 'fullName', 'sex', 'department',
           'gradeLevel', 'strand', 'section', 'adviserId', 'contactEmail',
           'password', 'registeredAt', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
+        isPortalWorkspace(data.workspaceId) &&
         isValidId(data.ownerUid) &&
         data.lrn is string && data.lrn.size() >= 6 && data.lrn.size() <= 24 &&
         data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 140 &&
@@ -183,19 +217,20 @@ service cloud.firestore {
 
     function isValidSectionAssessment(data, docId) {
       return data.keys().hasAll([
-          'id', 'ownerUid', 'subject', 'department', 'gradeLevel', 'subjectHeader',
+          'id', 'workspaceId', 'ownerUid', 'subject', 'department', 'gradeLevel', 'subjectHeader',
           'term', 'schoolYear', 'section', 'teacherId', 'teacherProfile', 'examStatus',
           'totalItems', 'actualTakers', 'minScore', 'maxScore', 'average', 'median',
           'stdDeviation', 'mps', 'proficiency', 'updatedAtStr', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'ownerUid', 'subject', 'department', 'gradeLevel', 'shsCategory', 'subjectHeader',
+          'id', 'workspaceId', 'ownerUid', 'subject', 'department', 'gradeLevel', 'shsCategory', 'subjectHeader',
           'term', 'schoolYear', 'section', 'teacherId', 'teacherProfile', 'examStatus',
           'totalItems', 'actualTakers', 'minScore', 'maxScore', 'average', 'median',
           'stdDeviation', 'mps', 'proficiency', 'studentSubmissions', 'itemResults',
           'sourceFileName', 'rawUploaded', 'updatedAtStr', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
+        isPortalWorkspace(data.workspaceId) &&
         isValidId(data.ownerUid) &&
         data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
         data.department is string && data.department in ['JHS', 'SHS'] &&
@@ -228,17 +263,18 @@ service cloud.firestore {
 
     function isValidExamPackage(data, docId) {
       return data.keys().hasAll([
-          'id', 'ownerUid', 'subjectHeader', 'subject', 'department', 'gradeLevel',
+          'id', 'workspaceId', 'ownerUid', 'subjectHeader', 'subject', 'department', 'gradeLevel',
           'term', 'tosEntries', 'questions', 'updatedAtStr', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'ownerUid', 'subjectHeader', 'subject', 'department', 'gradeLevel',
+          'id', 'workspaceId', 'ownerUid', 'subjectHeader', 'subject', 'department', 'gradeLevel',
           'shsCategory', 'term', 'targetItemCount', 'examTitle', 'examInstructions',
           'tosEntries', 'tosSourceName', 'questions', 'questionnaireSourceName',
           'sourceFingerprint', 'tosSourceFingerprint', 'importMetadata',
           'updatedAtStr', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
+        isPortalWorkspace(data.workspaceId) &&
         isValidId(data.ownerUid) &&
         data.subjectHeader is string && data.subjectHeader.size() >= 1 && data.subjectHeader.size() <= 120 &&
         data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
@@ -263,20 +299,21 @@ service cloud.firestore {
 
     function isValidScheduleConfig(data, docId) {
       return data.keys().hasAll([
-          'id', 'ownerUid', 'sectionAssessmentId', 'subjectHeader', 'subject', 'section',
+          'id', 'workspaceId', 'ownerUid', 'sectionAssessmentId', 'subjectHeader', 'subject', 'section',
           'department', 'gradeLevel', 'term', 'startDateTime', 'endDateTime',
           'totalTimeLimitMinutes', 'perQuestionTimeLimitMinutes', 'passingScorePct',
           'allowRetake', 'randomizeQuestions', 'assignedStudentLrns', 'isActive',
           'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'ownerUid', 'sectionAssessmentId', 'subjectHeader', 'subject', 'section',
+          'id', 'workspaceId', 'ownerUid', 'sectionAssessmentId', 'subjectHeader', 'subject', 'section',
           'department', 'gradeLevel', 'shsCategory', 'term', 'startDateTime', 'endDateTime',
           'totalTimeLimitMinutes', 'perQuestionTimeLimitMinutes', 'passingScorePct',
           'allowRetake', 'retakeDateTime', 'randomizeQuestions', 'assignedStudentLrns', 'isActive',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
+        isPortalWorkspace(data.workspaceId) &&
         isValidId(data.ownerUid) &&
         data.sectionAssessmentId is string && data.sectionAssessmentId.size() >= 1 && data.sectionAssessmentId.size() <= 128 &&
         data.subjectHeader is string && data.subjectHeader.size() >= 1 && data.subjectHeader.size() <= 120 &&
@@ -302,14 +339,14 @@ service cloud.firestore {
 
     function isValidActivityLog(data, docId) {
       return data.keys().hasAll([
-          'id', 'ownerUid', 'studentLrn', 'studentName', 'studentSex', 'section',
+          'id', 'workspaceId', 'ownerUid', 'studentLrn', 'studentName', 'studentSex', 'section',
           'subjectHeader', 'subject', 'term', 'sectionAssessmentId', 'loginTime',
           'startTime', 'durationSeconds', 'tabSwitchCount', 'lockEvents', 'isLocked',
           'timePerQuestionSec', 'retakeAttemptNumber', 'ipAddress', 'deviceInfo',
           'status', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'ownerUid', 'studentLrn', 'studentName', 'studentSex', 'section',
+          'id', 'workspaceId', 'ownerUid', 'studentLrn', 'studentName', 'studentSex', 'section',
           'subjectHeader', 'subject', 'term', 'sectionAssessmentId', 'loginTime',
           'startTime', 'submitTime', 'durationSeconds', 'tabSwitchCount', 'warningIssuedAt',
           'lockEvents', 'isLocked', 'timePerQuestionSec', 'savedAnswers', 'savedDisplayOrder',
@@ -317,6 +354,7 @@ service cloud.firestore {
           'ipAddress', 'deviceInfo', 'status', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
+        isPortalWorkspace(data.workspaceId) &&
         isValidId(data.ownerUid) &&
         data.studentLrn is string && data.studentLrn.size() <= 24 &&
         data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 140 &&
@@ -351,17 +389,18 @@ service cloud.firestore {
 
     function isValidRetakeRequest(data, docId) {
       return data.keys().hasAll([
-          'id', 'ownerUid', 'studentLrn', 'studentName', 'section', 'subjectHeader',
+          'id', 'workspaceId', 'ownerUid', 'studentLrn', 'studentName', 'section', 'subjectHeader',
           'subject', 'term', 'sectionAssessmentId', 'previousScore', 'previousTotal',
           'previousPct', 'requestedAt', 'status', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'ownerUid', 'studentLrn', 'studentName', 'section', 'subjectHeader',
+          'id', 'workspaceId', 'ownerUid', 'studentLrn', 'studentName', 'section', 'subjectHeader',
           'subject', 'term', 'sectionAssessmentId', 'previousScore', 'previousTotal',
           'previousPct', 'requestedAt', 'status', 'scheduledRetakeDateTime',
           'reviewedBy', 'teacherNote', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
+        isPortalWorkspace(data.workspaceId) &&
         isValidId(data.ownerUid) &&
         data.studentLrn is string && data.studentLrn.size() <= 24 &&
         data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 140 &&
@@ -432,215 +471,242 @@ service cloud.firestore {
       }
     }
 
-    // 3. Portal Configuration (School Year)
+    // 3. Portal Configuration (School Name, School Year, Active GIF Banner Metadata)
     match /portal_config/{configId} {
-      allow get: if isVerifiedUser() && isValidId(configId) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(configId) &&
+      allow get: if isSignedIn() && isValidId(configId) && isExistingPortalDoc();
+      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow create: if isSignedIn() && isValidId(configId) &&
         isValidPortalConfig(incoming(), configId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(configId) &&
+      allow update: if isSignedIn() && isValidId(configId) &&
         isValidPortalConfig(incoming(), configId) &&
+        isExistingPortalDoc() &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (existing().ownerUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['schoolYear', 'updatedBy', 'updatedAt']))
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'workspaceId', 'schoolName', 'schoolYear',
+            'bannerUrl', 'bannerVersion', 'bannerChunkCount',
+            'bannerSourceType', 'bannerSourceName', 'bannerGoogleUrl',
+            'bannerAltText', 'bannerWidth', 'bannerHeight', 'bannerUpdatedAt',
+            'updatedBy', 'updatedAt'
+          ])
         );
-      allow delete: if isVerifiedUser() && isValidId(configId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow delete: if isSignedIn() && isValidId(configId) && isExistingPortalDoc();
     }
 
-    // 4. Portal Accounts (Faculty / Advisers)
-    match /accounts/{accountId} {
-      allow get: if isVerifiedUser() && isValidId(accountId) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(accountId) &&
-        isValidPortalAccount(incoming(), accountId) &&
+    // 3b. Portal GIF Banner Binary Chunks (Syncs Preview uploaded GIFs directly into Live Published)
+    match /portal_banner_chunks/{chunkId} {
+      allow get: if isSignedIn() && isValidId(chunkId) && isExistingPortalDoc();
+      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow create: if isSignedIn() && isValidId(chunkId) &&
+        isValidPortalBannerChunk(incoming(), chunkId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(accountId) &&
-        isValidPortalAccount(incoming(), accountId) &&
+      allow update: if isSignedIn() && isValidId(chunkId) &&
+        isValidPortalBannerChunk(incoming(), chunkId) &&
+        isExistingPortalDoc() &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (existing().ownerUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'role', 'title', 'department', 'adviserSection',
-              'adviserGradeLevel', 'adviserStrand', 'assignedSubjects',
-              'contactEmail', 'passwordHash', 'passwordUpdatedAt', 'profile', 'updatedAt'
-            ]))
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'workspaceId', 'bannerVersion', 'chunkIndex', 'totalChunks', 'chunkData', 'updatedAt'
+          ])
         );
-      allow delete: if isVerifiedUser() && isValidId(accountId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow delete: if isSignedIn() && isValidId(chunkId) && isExistingPortalDoc();
+    }
+
+    // 4. Portal Accounts (Faculty / Advisers / Admins)
+    match /accounts/{accountId} {
+      allow get: if isSignedIn() && isValidId(accountId) && isExistingPortalDoc();
+      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow create: if isSignedIn() && isValidId(accountId) &&
+        isValidPortalAccount(incoming(), accountId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(accountId) &&
+        isValidPortalAccount(incoming(), accountId) &&
+        isExistingPortalDoc() &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'workspaceId', 'name', 'role', 'title', 'department', 'adviserSection',
+            'adviserGradeLevel', 'adviserStrand', 'assignedSubjects',
+            'contactEmail', 'passwordHash', 'passwordUpdatedAt', 'profile', 'updatedAt'
+          ])
+        );
+      allow delete: if isSignedIn() && isValidId(accountId) && isExistingPortalDoc();
     }
 
     // 5. Student Registry
     match /students/{studentId} {
-      allow get: if isVerifiedUser() && isValidId(studentId) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(studentId) &&
+      allow get: if isSignedIn() && isValidId(studentId) && isExistingPortalDoc();
+      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow create: if isSignedIn() && isValidId(studentId) &&
         isValidStudentRecord(incoming(), studentId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(studentId) &&
+      allow update: if isSignedIn() && isValidId(studentId) &&
         isValidStudentRecord(incoming(), studentId) &&
+        isExistingPortalDoc() &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (existing().ownerUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'lrn', 'fullName', 'sex', 'department', 'gradeLevel', 'strand',
-              'section', 'adviserId', 'contactEmail', 'password', 'registeredAt', 'updatedAt'
-            ]))
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'workspaceId', 'lrn', 'fullName', 'sex', 'department', 'gradeLevel', 'strand',
+            'section', 'adviserId', 'contactEmail', 'password', 'registeredAt', 'updatedAt'
+          ])
         );
-      allow delete: if isVerifiedUser() && isValidId(studentId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow delete: if isSignedIn() && isValidId(studentId) && isExistingPortalDoc();
     }
 
     // 6. Section Assessments
     match /assessments/{assessmentId} {
-      allow get: if isVerifiedUser() && isValidId(assessmentId) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(assessmentId) &&
+      allow get: if isSignedIn() && isValidId(assessmentId) && isExistingPortalDoc();
+      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow create: if isSignedIn() && isValidId(assessmentId) &&
         isValidSectionAssessment(incoming(), assessmentId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(assessmentId) &&
+      allow update: if isSignedIn() && isValidId(assessmentId) &&
         isValidSectionAssessment(incoming(), assessmentId) &&
+        isExistingPortalDoc() &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (existing().ownerUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'subject', 'department', 'gradeLevel', 'shsCategory', 'subjectHeader',
-              'term', 'schoolYear', 'section', 'teacherId', 'teacherProfile', 'examStatus',
-              'totalItems', 'actualTakers', 'minScore', 'maxScore', 'average', 'median',
-              'stdDeviation', 'mps', 'proficiency', 'studentSubmissions', 'itemResults',
-              'sourceFileName', 'rawUploaded', 'updatedAtStr', 'updatedAt'
-            ]))
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'workspaceId', 'subject', 'department', 'gradeLevel', 'shsCategory', 'subjectHeader',
+            'term', 'schoolYear', 'section', 'teacherId', 'teacherProfile', 'examStatus',
+            'totalItems', 'actualTakers', 'minScore', 'maxScore', 'average', 'median',
+            'stdDeviation', 'mps', 'proficiency', 'studentSubmissions', 'itemResults',
+            'sourceFileName', 'rawUploaded', 'updatedAtStr', 'updatedAt'
+          ])
         );
-      allow delete: if isVerifiedUser() && isValidId(assessmentId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow delete: if isSignedIn() && isValidId(assessmentId) && isExistingPortalDoc();
     }
 
     // 7. TOS & Test Questionnaire Packages
     match /exam_packages/{packageId} {
-      allow get: if isVerifiedUser() && isValidId(packageId) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(packageId) &&
+      allow get: if isSignedIn() && isValidId(packageId) && isExistingPortalDoc();
+      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow create: if isSignedIn() && isValidId(packageId) &&
         isValidExamPackage(incoming(), packageId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(packageId) &&
+      allow update: if isSignedIn() && isValidId(packageId) &&
         isValidExamPackage(incoming(), packageId) &&
+        isExistingPortalDoc() &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (existing().ownerUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'subjectHeader', 'subject', 'department', 'gradeLevel', 'shsCategory',
-              'term', 'targetItemCount', 'examTitle', 'examInstructions',
-              'tosEntries', 'tosSourceName', 'questions', 'questionnaireSourceName',
-              'sourceFingerprint', 'tosSourceFingerprint', 'importMetadata',
-              'updatedAtStr', 'updatedAt'
-            ]))
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'workspaceId', 'subjectHeader', 'subject', 'department', 'gradeLevel', 'shsCategory',
+            'term', 'targetItemCount', 'examTitle', 'examInstructions',
+            'tosEntries', 'tosSourceName', 'questions', 'questionnaireSourceName',
+            'sourceFingerprint', 'tosSourceFingerprint', 'importMetadata',
+            'updatedAtStr', 'updatedAt'
+          ])
         );
-      allow delete: if isVerifiedUser() && isValidId(packageId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow delete: if isSignedIn() && isValidId(packageId) && isExistingPortalDoc();
     }
 
     // 8. Exam Schedules
     match /schedules/{scheduleId} {
-      allow get: if isVerifiedUser() && isValidId(scheduleId) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(scheduleId) &&
+      allow get: if isSignedIn() && isValidId(scheduleId) && isExistingPortalDoc();
+      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow create: if isSignedIn() && isValidId(scheduleId) &&
         isValidScheduleConfig(incoming(), scheduleId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(scheduleId) &&
+      allow update: if isSignedIn() && isValidId(scheduleId) &&
         isValidScheduleConfig(incoming(), scheduleId) &&
+        isExistingPortalDoc() &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (existing().ownerUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'sectionAssessmentId', 'subjectHeader', 'subject', 'section',
-              'department', 'gradeLevel', 'shsCategory', 'term', 'startDateTime', 'endDateTime',
-              'totalTimeLimitMinutes', 'perQuestionTimeLimitMinutes', 'passingScorePct',
-              'allowRetake', 'retakeDateTime', 'randomizeQuestions', 'assignedStudentLrns',
-              'isActive', 'updatedAt'
-            ]))
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'workspaceId', 'sectionAssessmentId', 'subjectHeader', 'subject', 'section',
+            'department', 'gradeLevel', 'shsCategory', 'term', 'startDateTime', 'endDateTime',
+            'totalTimeLimitMinutes', 'perQuestionTimeLimitMinutes', 'passingScorePct',
+            'allowRetake', 'retakeDateTime', 'randomizeQuestions', 'assignedStudentLrns',
+            'isActive', 'updatedAt'
+          ])
         );
-      allow delete: if isVerifiedUser() && isValidId(scheduleId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow delete: if isSignedIn() && isValidId(scheduleId) && isExistingPortalDoc();
     }
 
-    // 9. Exam Activity Logs (with Terminal State Locking once submitted)
+    // 9. Exam Activity Logs
     match /activity_logs/{logId} {
-      allow get: if isVerifiedUser() && isValidId(logId) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(logId) &&
+      allow get: if isSignedIn() && isValidId(logId) && isExistingPortalDoc();
+      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow create: if isSignedIn() && isValidId(logId) &&
         isValidActivityLog(incoming(), logId) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(logId) &&
+      allow update: if isSignedIn() && isValidId(logId) &&
         isValidActivityLog(incoming(), logId) &&
+        isExistingPortalDoc() &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (existing().ownerUid == request.auth.uid &&
-            existing().status != 'submitted' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'submitTime', 'durationSeconds', 'tabSwitchCount', 'warningIssuedAt',
-              'lockEvents', 'isLocked', 'timePerQuestionSec', 'savedAnswers',
-              'savedDisplayOrder', 'score', 'totalItems', 'percentage', 'passed',
-              'status', 'updatedAt'
-            ]))
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'workspaceId', 'submitTime', 'durationSeconds', 'tabSwitchCount', 'warningIssuedAt',
+            'lockEvents', 'isLocked', 'timePerQuestionSec', 'savedAnswers',
+            'savedDisplayOrder', 'score', 'totalItems', 'percentage', 'passed',
+            'status', 'updatedAt'
+          ])
         );
-      allow delete: if isVerifiedUser() && isValidId(logId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow delete: if isSignedIn() && isValidId(logId) && isExistingPortalDoc();
     }
 
-    // 10. Retake Requests (with Terminal State Locking once approved/declined)
+    // 10. Retake Requests
     match /retake_requests/{requestId} {
-      allow get: if isVerifiedUser() && isValidId(requestId) && (isAdmin() || existing().ownerUid == request.auth.uid);
-      allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedUser() && isValidId(requestId) &&
+      allow get: if isSignedIn() && isValidId(requestId) && isExistingPortalDoc();
+      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow create: if isSignedIn() && isValidId(requestId) &&
         isValidRetakeRequest(incoming(), requestId) &&
         incoming().ownerUid == request.auth.uid &&
-        (incoming().status == 'pending' || isAdmin()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(requestId) &&
+      allow update: if isSignedIn() && isValidId(requestId) &&
         isValidRetakeRequest(incoming(), requestId) &&
+        isExistingPortalDoc() &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (existing().ownerUid == request.auth.uid &&
-            existing().status == 'pending' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'scheduledRetakeDateTime', 'reviewedBy', 'teacherNote', 'updatedAt'
-            ]))
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'workspaceId', 'status', 'scheduledRetakeDateTime', 'reviewedBy', 'teacherNote', 'updatedAt'
+          ])
         );
-      allow delete: if isVerifiedUser() && isValidId(requestId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow delete: if isSignedIn() && isValidId(requestId) && isExistingPortalDoc();
     }
   }
 }

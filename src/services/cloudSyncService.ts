@@ -1,4 +1,4 @@
-import { signInWithPopup, signOut, User } from 'firebase/auth';
+import { signInAnonymously, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -42,9 +42,27 @@ export type CloudSyncStatus =
   | 'paused'
   | 'error';
 
+export const PORTAL_WORKSPACE_ID = 'sukod-bnhs-main';
+const BANNER_CHUNK_CHAR_SIZE = 200_000;
+const MAX_BANNER_CHUNKS = 80;
+
+export function isAnonymousAuthDisabledError(err: unknown): boolean {
+  const raw = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    raw.includes('auth/admin-restricted-operation') ||
+    raw.includes('auth/operation-not-allowed')
+  );
+}
+
 export function formatCloudSyncError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err || '');
   const lower = raw.toLowerCase();
+  if (
+    lower.includes('auth/admin-restricted-operation') ||
+    lower.includes('auth/operation-not-allowed')
+  ) {
+    return 'Enable Anonymous sign-in once in Firebase Console (Authentication → Sign-in method → Anonymous) so Auto Cloud Sync runs automatically without Google login.';
+  }
   if (lower.includes('resource-exhausted') || lower.includes('quota exceeded')) {
     return 'Firestore daily free-tier quota exceeded. Auto Cloud Sync paused — wait for the daily reset or upgrade your Firebase plan.';
   }
@@ -58,7 +76,7 @@ export function formatCloudSyncError(err: unknown): string {
     return 'Sign-in popup was blocked by the browser. Please allow popups for this site and try again.';
   }
   if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
-    return 'Cloud permission denied for one or more records. Verify your signed-in Google account permissions.';
+    return 'Cloud permission denied for one or more records. Please verify Firestore rules or reconnect Auto Cloud Sync.';
   }
   if (lower.includes('offline') || lower.includes('unavailable')) {
     return 'Unable to reach Cloud Firestore right now. Changes are safely saved locally and will sync when back online.';
@@ -72,6 +90,18 @@ export function formatCloudSyncError(err: unknown): string {
     }
   }
   return raw || 'Cloud synchronization encountered an unexpected error.';
+}
+
+/**
+ * Automatically establishes a Firebase Auth session without requiring Google login
+ * by silently using Firebase Anonymous Authentication when no session is active.
+ */
+export async function ensureAutoCloudSession(): Promise<User> {
+  if (auth.currentUser) {
+    return auth.currentUser;
+  }
+  const cred = await signInAnonymously(auth);
+  return cred.user;
 }
 
 export async function signInWithGoogleForCloudSync(): Promise<User> {
@@ -120,6 +150,8 @@ export const CLOUD_COLLECTIONS = {
   activityLogs: 'activity_logs',
   retakeRequests: 'retake_requests',
 } as const;
+
+export const BANNER_CHUNKS_COLLECTION = 'portal_banner_chunks';
 
 export function isBootstrappedAdminUser(user: User | null): boolean {
   return Boolean(
@@ -192,8 +224,13 @@ function serializePortalConfig(
 ) {
   const docId = 'main';
   const mutable: Record<string, unknown> = {
+    workspaceId: PORTAL_WORKSPACE_ID,
     schoolYear: clampStr(schoolYear || 'SY 2026–2027', 40, 'SY 2026–2027'),
-    updatedBy: clampStr(user.displayName || user.email || 'Portal User', 120, 'Portal User'),
+    updatedBy: clampStr(
+      user.displayName || user.email || 'SUKOD Auto Sync',
+      120,
+      'SUKOD Auto Sync'
+    ),
   };
   if (typeof options?.schoolName === 'string' && options.schoolName.trim().length > 0) {
     mutable.schoolName = clampStr(options.schoolName.trim(), 140);
@@ -202,6 +239,11 @@ function serializePortalConfig(
     const b = options.portalBanner;
     if (b && b.url) {
       mutable.bannerUrl = clampStr(b.url, 500);
+      mutable.bannerVersion = clampStr(b.bannerVersion || '', 64);
+      mutable.bannerChunkCount = Math.min(
+        MAX_BANNER_CHUNKS,
+        Math.max(0, Math.round(safeNum(b.chunkCount, 0)))
+      );
       mutable.bannerSourceType = b.sourceType === 'google' ? 'google' : 'local';
       mutable.bannerSourceName = clampStr(b.sourceName || 'portal-banner.gif', 200);
       mutable.bannerGoogleUrl = clampStr(b.googleUrl || '', 500);
@@ -211,6 +253,8 @@ function serializePortalConfig(
       mutable.bannerUpdatedAt = clampStr(b.updatedAt || new Date().toISOString(), 64);
     } else if (b === null) {
       mutable.bannerUrl = '';
+      mutable.bannerVersion = '';
+      mutable.bannerChunkCount = 0;
       mutable.bannerSourceType = '';
       mutable.bannerSourceName = '';
       mutable.bannerGoogleUrl = '';
@@ -239,6 +283,7 @@ function serializePortalConfig(
 function serializeAccount(acc: UserAccount, ownerUid: string) {
   const docId = sanitizeFirestoreId(acc.id, 'acc');
   const mutable: Record<string, unknown> = {
+    workspaceId: PORTAL_WORKSPACE_ID,
     name: clampStr(acc.name || 'Teacher', 120, 'Teacher'),
     role: ['super_admin', 'teacher', 'student'].includes(acc.role) ? acc.role : 'teacher',
     title: clampStr(acc.title || 'Faculty', 160, 'Faculty'),
@@ -277,6 +322,7 @@ function serializeStudent(st: StudentRecord, ownerUid: string) {
   const docId = sanitizeFirestoreId(st.id, 'stu');
   const lrnClean = clampStr(st.lrn || '000000', 24, '000000');
   const mutable: Record<string, unknown> = {
+    workspaceId: PORTAL_WORKSPACE_ID,
     lrn: lrnClean.length >= 6 ? lrnClean : lrnClean.padEnd(6, '0'),
     fullName: clampStr(st.fullName || 'Learner', 140, 'Learner'),
     sex: st.sex === 'Female' ? 'Female' : 'Male',
@@ -309,6 +355,7 @@ function serializeStudent(st: StudentRecord, ownerUid: string) {
 function serializeAssessment(rec: SectionAssessment, ownerUid: string) {
   const docId = sanitizeFirestoreId(rec.id, 'sec');
   const mutable: Record<string, unknown> = {
+    workspaceId: PORTAL_WORKSPACE_ID,
     subject: clampStr(rec.subject || 'SUBJECT', 100, 'SUBJECT'),
     department: rec.department === 'SHS' ? 'SHS' : 'JHS',
     gradeLevel: clampStr(rec.gradeLevel || 'Grade 7', 32, 'Grade 7'),
@@ -361,6 +408,7 @@ function serializeExamPackage(pkg: SubjectExamPackage, ownerUid: string) {
     'pkg'
   );
   const mutable: Record<string, unknown> = {
+    workspaceId: PORTAL_WORKSPACE_ID,
     subjectHeader: clampStr(pkg.subjectHeader || 'SUBJECT', 120, 'SUBJECT'),
     subject: clampStr(pkg.subject || 'SUBJECT', 100, 'SUBJECT'),
     department: pkg.department === 'SHS' ? 'SHS' : 'JHS',
@@ -407,6 +455,7 @@ function serializeExamPackage(pkg: SubjectExamPackage, ownerUid: string) {
 function serializeSchedule(sch: ExamScheduleConfig, ownerUid: string) {
   const docId = sanitizeFirestoreId(sch.id, 'sch');
   const mutable: Record<string, unknown> = {
+    workspaceId: PORTAL_WORKSPACE_ID,
     sectionAssessmentId: sanitizeFirestoreId(sch.sectionAssessmentId, 'sec'),
     subjectHeader: clampStr(sch.subjectHeader || 'SUBJECT', 120, 'SUBJECT'),
     subject: clampStr(sch.subject || 'SUBJECT', 100, 'SUBJECT'),
@@ -448,6 +497,7 @@ function serializeSchedule(sch: ExamScheduleConfig, ownerUid: string) {
 function serializeActivityLog(log: ExamActivityLog, ownerUid: string) {
   const docId = sanitizeFirestoreId(log.id, 'log');
   const mutableOnUpdate: Record<string, unknown> = {
+    workspaceId: PORTAL_WORKSPACE_ID,
     durationSeconds: Math.max(0, safeNum(log.durationSeconds, 0)),
     tabSwitchCount: Math.max(0, safeNum(log.tabSwitchCount, 0)),
     lockEvents: deepClean((log.lockEvents || []).slice(0, 50)),
@@ -508,6 +558,7 @@ function serializeActivityLog(log: ExamActivityLog, ownerUid: string) {
 function serializeRetakeRequest(req: RetakeRequest, ownerUid: string) {
   const docId = sanitizeFirestoreId(req.id, 'retake');
   const mutableOnUpdate: Record<string, unknown> = {
+    workspaceId: PORTAL_WORKSPACE_ID,
     status: ['pending', 'approved', 'declined'].includes(req.status) ? req.status : 'pending',
   };
   if (req.scheduledRetakeDateTime) {
@@ -734,7 +785,7 @@ function reqNum(v: unknown): number {
 // ==================== PROFILE & ADMIN BOOTSTRAP ====================
 
 export async function ensureUserProfile(user: User): Promise<void> {
-  if (!user.emailVerified) return;
+  if (user.isAnonymous || !user.emailVerified) return;
   const userRef = doc(db, 'users', user.uid);
   const privateRef = doc(db, 'users', user.uid, 'private', 'info');
   const displayName = clampStr(user.displayName || user.email || 'Portal User', 120, 'Portal User');
@@ -775,14 +826,11 @@ export async function ensureUserProfile(user: User): Promise<void> {
 
 const CLOUD_COLLECTION_QUERY_LIMIT = 250;
 
-function scopedCollectionQuery(colName: string, user: User) {
+function scopedCollectionQuery(colName: string, _user: User) {
   const colRef = collection(db, colName);
-  if (isBootstrappedAdminUser(user)) {
-    return query(colRef, limit(CLOUD_COLLECTION_QUERY_LIMIT));
-  }
   return query(
     colRef,
-    where('ownerUid', '==', user.uid),
+    where('workspaceId', '==', PORTAL_WORKSPACE_ID),
     limit(CLOUD_COLLECTION_QUERY_LIMIT)
   );
 }
@@ -810,7 +858,11 @@ export function subscribeToCloudWorkspace(
     if (!initialSeedChecked && loadedCollections.size === 8) {
       initialSeedChecked = true;
       const totalDocs = Object.values(counts).reduce((sum, n) => sum + n, 0);
-      if (totalDocs === 0) {
+      const coreDocs =
+        (counts[CLOUD_COLLECTIONS.accounts] || 0) +
+        (counts[CLOUD_COLLECTIONS.assessments] || 0) +
+        (counts[CLOUD_COLLECTIONS.students] || 0);
+      if (totalDocs === 0 || coreDocs === 0) {
         callbacks.onSyncMeta({ status: 'syncing' });
         void callbacks
           .onInitialEmpty()
@@ -823,7 +875,7 @@ export function subscribeToCloudWorkspace(
           .catch((err) => {
             callbacks.onSyncMeta({
               status: 'error',
-              error: err instanceof Error ? err.message : 'Initial cloud seed failed.',
+              error: formatCloudSyncError(err),
             });
           });
         return;
@@ -883,6 +935,14 @@ export function subscribeToCloudWorkspace(
                     : undefined,
                 width: typeof data.bannerWidth === 'number' && data.bannerWidth > 0 ? data.bannerWidth : 2210,
                 height: typeof data.bannerHeight === 'number' && data.bannerHeight > 0 ? data.bannerHeight : 315,
+                bannerVersion:
+                  typeof data.bannerVersion === 'string' && data.bannerVersion.trim()
+                    ? data.bannerVersion.trim()
+                    : undefined,
+                chunkCount:
+                  typeof data.bannerChunkCount === 'number' && data.bannerChunkCount > 0
+                    ? Math.round(data.bannerChunkCount)
+                    : undefined,
                 updatedAt:
                   typeof data.bannerUpdatedAt === 'string' && data.bannerUpdatedAt.trim()
                     ? data.bannerUpdatedAt.trim()
@@ -1172,6 +1232,132 @@ export async function syncRetakeRequestToCloud(
 }
 
 /**
+ * Stores an uploaded 2210×315 GIF banner as bounded chunks in Firestore so
+ * Live Published and all devices display the exact banner uploaded in Preview mode.
+ */
+export async function syncBannerBinaryToCloud(
+  bannerVersion: string,
+  rawBase64: string,
+  user: User
+): Promise<number> {
+  const cleanVer = sanitizeFirestoreId(bannerVersion, 'bver').slice(0, 64);
+  const cleaned = rawBase64.replace(/^data:image\/gif;base64,/i, '').trim();
+  if (!cleaned) return 0;
+
+  const chunks: string[] = [];
+  for (let i = 0; i < cleaned.length; i += BANNER_CHUNK_CHAR_SIZE) {
+    chunks.push(cleaned.slice(i, i + BANNER_CHUNK_CHAR_SIZE));
+  }
+  if (chunks.length > MAX_BANNER_CHUNKS) {
+    throw new Error(
+      'GIF banner exceeds the maximum cloud sync size (~11 MB). Please compress the GIF slightly or use a public Google Drive link.'
+    );
+  }
+
+  try {
+    // Write new version chunks first so readers never see partial data
+    for (let i = 0; i < chunks.length; i += 20) {
+      const batch = writeBatch(db);
+      const end = Math.min(i + 20, chunks.length);
+      for (let idx = i; idx < end; idx++) {
+        const docId = sanitizeFirestoreId(`banner_${cleanVer}_${idx}`, 'bchunk');
+        const ref = doc(db, BANNER_CHUNKS_COLLECTION, docId);
+        batch.set(ref, {
+          id: docId,
+          workspaceId: PORTAL_WORKSPACE_ID,
+          ownerUid: user.uid,
+          bannerVersion: cleanVer,
+          chunkIndex: idx,
+          totalChunks: chunks.length,
+          chunkData: chunks[idx],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+
+    // Best-effort cleanup of older banner chunks to keep Firestore storage tidy
+    try {
+      const existingSnap = await getDocs(
+        query(
+          collection(db, BANNER_CHUNKS_COLLECTION),
+          where('workspaceId', '==', PORTAL_WORKSPACE_ID),
+          limit(MAX_BANNER_CHUNKS * 2)
+        )
+      );
+      const staleDocs = existingSnap.docs.filter(
+        (d) => String(d.data().bannerVersion || '') !== cleanVer
+      );
+      for (let i = 0; i < staleDocs.length; i += 400) {
+        const delBatch = writeBatch(db);
+        staleDocs.slice(i, i + 400).forEach((d) => delBatch.delete(d.ref));
+        await delBatch.commit();
+      }
+    } catch {
+      // Non-blocking cleanup
+    }
+
+    return chunks.length;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, BANNER_CHUNKS_COLLECTION);
+  }
+}
+
+/**
+ * Fetches all chunks of a specific bannerVersion via exact point reads
+ * (zero composite indexes required) and returns the reassembled base64 GIF string.
+ */
+export async function fetchBannerBinaryFromCloud(
+  bannerVersion: string,
+  chunkCount: number
+): Promise<string | null> {
+  const cleanVer = sanitizeFirestoreId(bannerVersion, 'bver').slice(0, 64);
+  const count = Math.min(MAX_BANNER_CHUNKS, Math.max(0, Math.round(chunkCount)));
+  if (!cleanVer || count <= 0) return null;
+
+  try {
+    const snaps = await Promise.all(
+      Array.from({ length: count }, (_, idx) => {
+        const docId = sanitizeFirestoreId(`banner_${cleanVer}_${idx}`, 'bchunk');
+        return getDoc(doc(db, BANNER_CHUNKS_COLLECTION, docId));
+      })
+    );
+
+    const parts: string[] = [];
+    for (const snap of snaps) {
+      if (!snap.exists()) return null;
+      const chunkData = snap.data()?.chunkData;
+      if (typeof chunkData !== 'string' || !chunkData) return null;
+      parts.push(chunkData);
+    }
+    return parts.join('');
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `${BANNER_CHUNKS_COLLECTION}/${cleanVer}`);
+  }
+}
+
+export async function deleteBannerBinaryFromCloud(): Promise<void> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, BANNER_CHUNKS_COLLECTION),
+        where('workspaceId', '==', PORTAL_WORKSPACE_ID),
+        limit(MAX_BANNER_CHUNKS * 2)
+      )
+    );
+    if (snap.empty) return;
+    for (let i = 0; i < snap.docs.length; i += 400) {
+      const delBatch = writeBatch(db);
+      snap.docs.slice(i, i + 400).forEach((d) => delBatch.delete(d.ref));
+      await delBatch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, BANNER_CHUNKS_COLLECTION);
+  }
+}
+
+/**
  * Uploads a full workspace (used for first-time empty cloud seeding,
  * Auto Cloud Sync manual/reconnect upsert, Super Admin backup restore, or sample reset).
  * Preserves immutable `createdAt` fields by using `batch.update` on existing docs
@@ -1182,10 +1368,8 @@ export async function pushFullWorkspaceToCloud(
   user: User,
   clearExistingFirst = false
 ): Promise<{ syncedCount: number; syncedAt: string }> {
-  const isAdmin = isBootstrappedAdminUser(user);
-
   try {
-    const existingOwnersByCol = new Map<string, Map<string, string>>();
+    const existingIdsByCol = new Map<string, Set<string>>();
 
     if (clearExistingFirst) {
       const cols = Object.values(CLOUD_COLLECTIONS);
@@ -1206,22 +1390,21 @@ export async function pushFullWorkspaceToCloud(
         if (count > 0) await delBatch.commit();
       }
     } else {
-      // One bounded read per collection to determine existing docs & preserve createdAt
+      // One bounded read per collection to determine existing workspace docs & preserve createdAt
       const cols = Object.values(CLOUD_COLLECTIONS);
       await Promise.all(
         cols.map(async (colName) => {
           const snap = await getDocs(scopedCollectionQuery(colName, user));
-          const map = new Map<string, string>();
+          const set = new Set<string>();
           for (const d of snap.docs) {
-            const owner = typeof d.data().ownerUid === 'string' ? d.data().ownerUid : '';
-            map.set(d.id, owner);
+            set.add(d.id);
           }
-          existingOwnersByCol.set(colName, map);
+          existingIdsByCol.set(colName, set);
         })
       );
     }
 
-    const ops: Array<{
+    const rawOps: Array<{
       col: string;
       docId: string;
       createData: Record<string, unknown>;
@@ -1232,7 +1415,7 @@ export async function pushFullWorkspaceToCloud(
       schoolName: payload.schoolName,
       portalBanner: payload.portalBanner,
     });
-    ops.push({
+    rawOps.push({
       col: CLOUD_COLLECTIONS.portalConfig,
       docId: cfg.docId,
       createData: cfg.createData,
@@ -1241,7 +1424,7 @@ export async function pushFullWorkspaceToCloud(
 
     for (const acc of payload.accounts) {
       const s = serializeAccount(acc, user.uid);
-      ops.push({
+      rawOps.push({
         col: CLOUD_COLLECTIONS.accounts,
         docId: s.docId,
         createData: s.createData,
@@ -1250,7 +1433,7 @@ export async function pushFullWorkspaceToCloud(
     }
     for (const st of payload.students) {
       const s = serializeStudent(st, user.uid);
-      ops.push({
+      rawOps.push({
         col: CLOUD_COLLECTIONS.students,
         docId: s.docId,
         createData: s.createData,
@@ -1259,7 +1442,7 @@ export async function pushFullWorkspaceToCloud(
     }
     for (const rec of payload.assessments) {
       const s = serializeAssessment(rec, user.uid);
-      ops.push({
+      rawOps.push({
         col: CLOUD_COLLECTIONS.assessments,
         docId: s.docId,
         createData: s.createData,
@@ -1268,7 +1451,7 @@ export async function pushFullWorkspaceToCloud(
     }
     for (const pkg of payload.examPackages) {
       const s = serializeExamPackage(pkg, user.uid);
-      ops.push({
+      rawOps.push({
         col: CLOUD_COLLECTIONS.examPackages,
         docId: s.docId,
         createData: s.createData,
@@ -1277,7 +1460,7 @@ export async function pushFullWorkspaceToCloud(
     }
     for (const sch of payload.schedules) {
       const s = serializeSchedule(sch, user.uid);
-      ops.push({
+      rawOps.push({
         col: CLOUD_COLLECTIONS.schedules,
         docId: s.docId,
         createData: s.createData,
@@ -1286,7 +1469,7 @@ export async function pushFullWorkspaceToCloud(
     }
     for (const log of payload.activityLogs) {
       const s = serializeActivityLog(log, user.uid);
-      ops.push({
+      rawOps.push({
         col: CLOUD_COLLECTIONS.activityLogs,
         docId: s.docId,
         createData: s.createData,
@@ -1295,7 +1478,7 @@ export async function pushFullWorkspaceToCloud(
     }
     for (const req of payload.retakeRequests) {
       const s = serializeRetakeRequest(req, user.uid);
-      ops.push({
+      rawOps.push({
         col: CLOUD_COLLECTIONS.retakeRequests,
         docId: s.docId,
         createData: s.createData,
@@ -1303,9 +1486,42 @@ export async function pushFullWorkspaceToCloud(
       });
     }
 
+    // Deduplicate by col/docId so a single batch never writes the same doc twice
+    const dedupMap = new Map<string, (typeof rawOps)[number]>();
+    for (const op of rawOps) {
+      dedupMap.set(`${op.col}/${op.docId}`, op);
+    }
+    const ops = Array.from(dedupMap.values());
+
+    // Detect any pre-existing legacy docs (created before workspaceId was added) by exact docId
+    // so we use batch.update (preserving immutable createdAt & ownerUid) instead of batch.set
+    const missingFromWorkspaceQuery = ops.filter(
+      (op) => !existingIdsByCol.get(op.col)?.has(op.docId)
+    );
+    for (let i = 0; i < missingFromWorkspaceQuery.length; i += 25) {
+      const slice = missingFromWorkspaceQuery.slice(i, i + 25);
+      await Promise.all(
+        slice.map(async (op) => {
+          try {
+            const snap = await getDoc(doc(db, op.col, op.docId));
+            if (snap.exists()) {
+              let set = existingIdsByCol.get(op.col);
+              if (!set) {
+                set = new Set<string>();
+                existingIdsByCol.set(op.col, set);
+              }
+              set.add(op.docId);
+            }
+          } catch {
+            // If unreadable, let the write path report the exact path error
+          }
+        })
+      );
+    }
+
     let syncedCount = 0;
 
-    // Commit in batches of 400
+    // Commit in batches of 400 with per-doc fallback on batch error
     for (let i = 0; i < ops.length; i += 400) {
       const chunk = ops.slice(i, i + 400);
       const batch = writeBatch(db);
@@ -1313,24 +1529,28 @@ export async function pushFullWorkspaceToCloud(
 
       for (const op of chunk) {
         const ref = doc(db, op.col, op.docId);
-        const existingMap = existingOwnersByCol.get(op.col);
-        const exists = !clearExistingFirst && existingMap?.has(op.docId);
+        const existingSet = existingIdsByCol.get(op.col);
+        const exists = Boolean(existingSet?.has(op.docId));
 
         if (exists) {
-          const existingOwner = existingMap?.get(op.docId) || '';
-          if (!isAdmin && existingOwner && existingOwner !== user.uid) {
-            continue;
-          }
           batch.update(ref, op.updateData);
         } else {
           batch.set(ref, op.createData);
         }
         chunkOps += 1;
-        syncedCount += 1;
       }
 
       if (chunkOps > 0) {
-        await batch.commit();
+        try {
+          await batch.commit();
+          syncedCount += chunkOps;
+        } catch {
+          // Fall back to individual upserts so valid docs sync and any failing doc reports its exact path
+          for (const op of chunk) {
+            await upsertRecord(op.col, op.docId, op.createData, op.updateData);
+            syncedCount += 1;
+          }
+        }
       }
     }
 

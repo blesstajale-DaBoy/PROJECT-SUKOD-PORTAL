@@ -87,25 +87,28 @@ import {
   AutoCloudSyncControl,
   AutoCloudSyncSharedProps,
 } from './components/AutoCloudSyncControl';
-import { auth, BOOTSTRAPPED_ADMIN_EMAIL } from './firebase';
+import { auth } from './firebase';
 import {
   CloudSyncStatus,
   deleteAccountFromCloud,
   deleteActivityLogFromCloud,
   deleteAssessmentFromCloud,
+  deleteBannerBinaryFromCloud,
   deleteScheduleFromCloud,
   deleteStudentFromCloud,
+  ensureAutoCloudSession,
   ensureUserProfile,
+  fetchBannerBinaryFromCloud,
   formatCloudSyncError,
   FullWorkspacePayload,
+  isAnonymousAuthDisabledError,
   pushFullWorkspaceToCloud,
   sanitizeFirestoreId,
-  signInWithGoogleForCloudSync,
-  signOutCloudSync,
   subscribeToCloudWorkspace,
   syncAccountToCloud,
   syncActivityLogToCloud,
   syncAssessmentToCloud,
+  syncBannerBinaryToCloud,
   syncExamPackageToCloud,
   syncPortalConfigToCloud,
   syncRetakeRequestToCloud,
@@ -207,6 +210,14 @@ function loadStoredPortalBanner(key: string): PortalBannerConfig | null {
         altText: typeof parsed.altText === 'string' ? parsed.altText : undefined,
         width: typeof parsed.width === 'number' ? parsed.width : 2210,
         height: typeof parsed.height === 'number' ? parsed.height : 315,
+        bannerVersion:
+          typeof parsed.bannerVersion === 'string' && parsed.bannerVersion.trim()
+            ? parsed.bannerVersion.trim()
+            : undefined,
+        chunkCount:
+          typeof parsed.chunkCount === 'number' && parsed.chunkCount > 0
+            ? Math.round(parsed.chunkCount)
+            : undefined,
         updatedAt:
           typeof parsed.updatedAt === 'string' && parsed.updatedAt.trim()
             ? parsed.updatedAt
@@ -217,6 +228,31 @@ function loadStoredPortalBanner(key: string): PortalBannerConfig | null {
   } catch {
     return null;
   }
+}
+
+function base64ToGifBlobUrl(base64: string): string {
+  const clean = base64.replace(/^data:image\/[^;]+;base64,/i, '').replace(/\s+/g, '');
+  const binaryString = atob(clean);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: 'image/gif' });
+  return URL.createObjectURL(blob);
+}
+
+async function blobToRawBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const idx = result.indexOf(',');
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Unable to read banner binary data.'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 function normalizePortalAccounts(list: UserAccount[]): {
@@ -335,25 +371,29 @@ export default function App() {
     isNew: boolean;
   }>({ open: false, record: null, isNew: false });
 
-  // Interactive Grenade Login Gate & Background Cloud Sync State
+  // Interactive Grenade Login Gate & Always-On Background Cloud Sync State
   const [isPortalUnlocked, setIsPortalUnlocked] = useState<boolean>(false);
   const [authenticatedAccountId, setAuthenticatedAccountId] = useState<string | null>(null);
   const [directStudentLogin, setDirectStudentLogin] = useState<StudentRecord | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [autoCloudSyncEnabled, setAutoCloudSyncEnabled] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('sukod_auto_cloud_sync_enabled_v1');
-      if (saved === 'false') return false;
-      return true;
-    } catch {
-      return true;
-    }
-  });
-  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('disconnected');
+  const autoCloudSyncEnabled = true;
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('connecting');
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [cloudSyncBusy, setCloudSyncBusy] = useState<boolean>(false);
   const [cloudUnsyncedCount, setCloudUnsyncedCount] = useState<number>(0);
+  const [needsAnonymousAuthSetup, setNeedsAnonymousAuthSetup] = useState<boolean>(false);
+  const [resolvedBannerImgSrc, setResolvedBannerImgSrc] = useState<string | null>(null);
+
+  const bannerBlobUrlRef = useRef<string | null>(null);
+  const hydratedBannerVersionRef = useRef<string>('');
+  const backfilledBannerUrlRef = useRef<string>('');
+  const pendingBannerUploadRef = useRef<{
+    banner: PortalBannerConfig;
+    base64: string;
+  } | null>(null);
+  const cloudHydratedRef = useRef<boolean>(false);
+  const autoConnectAttemptedRef = useRef<boolean>(false);
 
   // Latest local state ref for initial empty cloud seed & sync
   const latestWorkspaceRef = useRef<FullWorkspacePayload>({
@@ -384,29 +424,107 @@ export default function App() {
   // Notification banner
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Firebase Auth listener (activates Auto Cloud Sync whenever a verified session exists)
+  // Revoke any banner Blob ObjectURL on unmount
   useEffect(() => {
+    return () => {
+      if (bannerBlobUrlRef.current) {
+        URL.revokeObjectURL(bannerBlobUrlRef.current);
+        bannerBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  // Firebase Auth listener — automatically signs in silently (Anonymous Auth, no Google login)
+  useEffect(() => {
+    let active = true;
     const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
-      if (!user) {
+      if (!active) return;
+      if (user) {
+        setFirebaseUser(user);
+        setNeedsAnonymousAuthSetup(false);
+        return;
+      }
+
+      setFirebaseUser(null);
+      if (!autoConnectAttemptedRef.current) {
+        autoConnectAttemptedRef.current = true;
+        setCloudSyncStatus('connecting');
+        void ensureAutoCloudSession().catch((err) => {
+          if (!active) return;
+          if (isAnonymousAuthDisabledError(err)) {
+            setNeedsAnonymousAuthSetup(true);
+          }
+          setCloudSyncStatus('error');
+          setCloudSyncError(formatCloudSyncError(err));
+          console.error('Automatic Firebase session setup failed:', err);
+        });
+      } else {
         setCloudSyncStatus('disconnected');
       }
     });
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   const cloudAdminMigrationDoneRef = useRef<boolean>(false);
   const lastCloudPushedFingerprintRef = useRef<string>('');
   const cloudReconnectPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Bidirectional Real-Time Auto Cloud Sync when connected & enabled
+  // Helper: ensures any local or pending GIF banner binary is uploaded to Firestore chunks
+  const uploadPendingOrLocalBannerBinary = useCallback(
+    async (
+      banner: PortalBannerConfig | null | undefined,
+      user: User
+    ): Promise<PortalBannerConfig | null | undefined> => {
+      if (!banner) return banner;
+
+      const pending = pendingBannerUploadRef.current;
+      if (pending && pending.base64) {
+        const ver =
+          pending.banner.bannerVersion ||
+          banner.bannerVersion ||
+          `b${Date.now()}`;
+        const chunkCount = await syncBannerBinaryToCloud(ver, pending.base64, user);
+        pendingBannerUploadRef.current = null;
+        if (chunkCount > 0) {
+          return { ...banner, bannerVersion: ver, chunkCount };
+        }
+        return banner;
+      }
+
+      // Auto-backfill a banner that was previously uploaded to Preview container disk before cloud chunk sync
+      if (
+        (!banner.chunkCount || banner.chunkCount <= 0) &&
+        banner.url.startsWith('/api/banner/image')
+      ) {
+        try {
+          const resp = await fetch(banner.url, { cache: 'no-store' });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            if (blob.size > 0) {
+              const rawBase64 = await blobToRawBase64(blob);
+              const ver = banner.bannerVersion || `b${Date.now()}`;
+              const chunkCount = await syncBannerBinaryToCloud(ver, rawBase64, user);
+              if (chunkCount > 0) {
+                return { ...banner, bannerVersion: ver, chunkCount };
+              }
+            }
+          }
+        } catch {
+          // Non-blocking fallback (e.g., on Live container where local disk image does not exist)
+        }
+      }
+
+      return banner;
+    },
+    []
+  );
+
+  // Bidirectional Real-Time Always-On Auto Cloud Sync (Preview <-> Live Published)
   useEffect(() => {
-    if (!firebaseUser || !firebaseUser.emailVerified) {
-      setCloudSyncStatus('disconnected');
-      return;
-    }
-    if (!autoCloudSyncEnabled) {
-      setCloudSyncStatus('paused');
+    if (!firebaseUser) {
       return;
     }
 
@@ -423,6 +541,7 @@ export default function App() {
 
         unsubCloud = subscribeToCloudWorkspace(firebaseUser, {
           onHydrate: (partial) => {
+            cloudHydratedRef.current = true;
             applyingRemoteUpdateRef.current = true;
             if (partial.schoolName) setSchoolName(partial.schoolName);
             if (partial.schoolYear) setSchoolYear(partial.schoolYear);
@@ -456,14 +575,29 @@ export default function App() {
             if (partial.retakeRequests) setRetakeRequests(partial.retakeRequests);
           },
           onInitialEmpty: async () => {
+            const current = latestWorkspaceRef.current;
+            const enrichedBanner = await uploadPendingOrLocalBannerBinary(
+              current.portalBanner,
+              firebaseUser
+            );
+            const seedPayload: FullWorkspacePayload = {
+              ...current,
+              portalBanner: enrichedBanner ?? null,
+            };
+            if (
+              enrichedBanner &&
+              enrichedBanner.chunkCount &&
+              enrichedBanner.chunkCount !== current.portalBanner?.chunkCount
+            ) {
+              setPortalBanner(enrichedBanner);
+            }
             const res = await pushFullWorkspaceToCloud(
-              latestWorkspaceRef.current,
+              seedPayload,
               firebaseUser,
               false
             );
-            lastCloudPushedFingerprintRef.current = computeWorkspaceFingerprint(
-              latestWorkspaceRef.current
-            );
+            lastCloudPushedFingerprintRef.current =
+              computeWorkspaceFingerprint(seedPayload);
             setCloudUnsyncedCount(0);
             setLastCloudSyncAt(res.syncedAt);
           },
@@ -494,9 +628,94 @@ export default function App() {
       cancelled = true;
       if (unsubCloud) unsubCloud();
     };
-  }, [firebaseUser, autoCloudSyncEnabled]);
+  }, [firebaseUser, uploadPendingOrLocalBannerBinary]);
 
-  // Debounced automatic push of pending local edits when connecting or resuming Auto Cloud Sync
+  // Hydrate cloud-chunked GIF banner into a local Blob ObjectURL so Preview and Live Published
+  // render the exact animated 2210×315 GIF even across separate containers.
+  useEffect(() => {
+    if (!portalBanner) {
+      if (bannerBlobUrlRef.current) {
+        URL.revokeObjectURL(bannerBlobUrlRef.current);
+        bannerBlobUrlRef.current = null;
+      }
+      hydratedBannerVersionRef.current = '';
+      setResolvedBannerImgSrc(null);
+      return;
+    }
+
+    if (
+      portalBanner.bannerVersion &&
+      portalBanner.chunkCount &&
+      portalBanner.chunkCount > 0
+    ) {
+      if (
+        hydratedBannerVersionRef.current === portalBanner.bannerVersion &&
+        bannerBlobUrlRef.current
+      ) {
+        return;
+      }
+      if (!firebaseUser) return;
+
+      let active = true;
+      const targetVersion = portalBanner.bannerVersion;
+      const targetChunkCount = portalBanner.chunkCount;
+
+      void fetchBannerBinaryFromCloud(targetVersion, targetChunkCount)
+        .then((rawBase64) => {
+          if (!active || !rawBase64) return;
+          const nextBlobUrl = base64ToGifBlobUrl(rawBase64);
+          if (bannerBlobUrlRef.current) {
+            URL.revokeObjectURL(bannerBlobUrlRef.current);
+          }
+          bannerBlobUrlRef.current = nextBlobUrl;
+          hydratedBannerVersionRef.current = targetVersion;
+          setResolvedBannerImgSrc(nextBlobUrl);
+        })
+        .catch((err) => {
+          console.error('Unable to hydrate cloud GIF banner chunks:', err);
+        });
+
+      return () => {
+        active = false;
+      };
+    }
+
+    // Auto-backfill an existing local Preview banner (uploaded before cloud chunk sync) to Firestore
+    if (
+      firebaseUser &&
+      portalBanner.url.startsWith('/api/banner/image') &&
+      backfilledBannerUrlRef.current !== portalBanner.url
+    ) {
+      backfilledBannerUrlRef.current = portalBanner.url;
+      let active = true;
+      void uploadPendingOrLocalBannerBinary(portalBanner, firebaseUser)
+        .then((enriched) => {
+          if (!active || !enriched || !enriched.chunkCount) return;
+          setPortalBanner(enriched);
+          return syncPortalConfigToCloud(
+            {
+              schoolName: latestWorkspaceRef.current.schoolName,
+              schoolYear: latestWorkspaceRef.current.schoolYear,
+              portalBanner: enriched,
+            },
+            firebaseUser
+          );
+        })
+        .catch(() => {
+          // Non-blocking fallback
+        });
+
+      return () => {
+        active = false;
+      };
+    }
+  }, [
+    firebaseUser,
+    portalBanner,
+    uploadPendingOrLocalBannerBinary,
+  ]);
+
+  // Debounced automatic push of pending local edits when connecting to Auto Cloud Sync
   useEffect(() => {
     if (cloudReconnectPushTimerRef.current) {
       clearTimeout(cloudReconnectPushTimerRef.current);
@@ -504,10 +723,8 @@ export default function App() {
     }
 
     if (
-      !autoCloudSyncEnabled ||
       !firebaseUser ||
-      !firebaseUser.emailVerified ||
-      cloudUnsyncedCount === 0 ||
+      (cloudUnsyncedCount === 0 && !pendingBannerUploadRef.current) ||
       cloudSyncBusy
     ) {
       return;
@@ -516,26 +733,50 @@ export default function App() {
     cloudReconnectPushTimerRef.current = setTimeout(() => {
       cloudReconnectPushTimerRef.current = null;
       const snapshot = latestWorkspaceRef.current;
-      const fp = computeWorkspaceFingerprint(snapshot);
-      if (fp === lastCloudPushedFingerprintRef.current) {
-        setCloudUnsyncedCount(0);
-        return;
-      }
 
       setCloudSyncStatus('syncing');
-      void pushFullWorkspaceToCloud(snapshot, firebaseUser, false)
-        .then((res) => {
+      void (async () => {
+        try {
+          const enrichedBanner = await uploadPendingOrLocalBannerBinary(
+            snapshot.portalBanner,
+            firebaseUser
+          );
+          const payloadToPush: FullWorkspacePayload = {
+            ...snapshot,
+            portalBanner: enrichedBanner ?? null,
+          };
+          const fp = computeWorkspaceFingerprint(payloadToPush);
+          if (
+            fp === lastCloudPushedFingerprintRef.current &&
+            !enrichedBanner?.chunkCount
+          ) {
+            setCloudUnsyncedCount(0);
+            setCloudSyncStatus('synced');
+            return;
+          }
+          if (
+            enrichedBanner &&
+            enrichedBanner.chunkCount &&
+            enrichedBanner.chunkCount !== snapshot.portalBanner?.chunkCount
+          ) {
+            setPortalBanner(enrichedBanner);
+          }
+          const res = await pushFullWorkspaceToCloud(
+            payloadToPush,
+            firebaseUser,
+            false
+          );
           lastCloudPushedFingerprintRef.current = fp;
           setCloudUnsyncedCount(0);
           setLastCloudSyncAt(res.syncedAt);
           setCloudSyncStatus('synced');
           setCloudSyncError(null);
-        })
-        .catch((err) => {
+        } catch (err) {
           setCloudSyncStatus('error');
           setCloudSyncError(formatCloudSyncError(err));
-        });
-    }, 1500);
+        }
+      })();
+    }, 1200);
 
     return () => {
       if (cloudReconnectPushTimerRef.current) {
@@ -543,11 +784,11 @@ export default function App() {
         cloudReconnectPushTimerRef.current = null;
       }
     };
-  }, [autoCloudSyncEnabled, firebaseUser, cloudUnsyncedCount, cloudSyncBusy]);
+  }, [firebaseUser, cloudUnsyncedCount, cloudSyncBusy, uploadPendingOrLocalBannerBinary]);
 
   const runCloudSync = useCallback(
     (task: (user: User) => Promise<unknown>) => {
-      if (!firebaseUser || !firebaseUser.emailVerified || !autoCloudSyncEnabled) {
+      if (!firebaseUser) {
         setCloudUnsyncedCount((prev) => prev + 1);
         return;
       }
@@ -567,48 +808,28 @@ export default function App() {
           console.error('Auto Cloud Sync write failed:', err);
         });
     },
-    [firebaseUser, autoCloudSyncEnabled]
+    [firebaseUser]
   );
 
-  const handleConnectGoogleCloudSync = useCallback(() => {
+  const handleRetryAutoConnectCloudSync = useCallback(() => {
     if (cloudSyncBusy) return;
     setCloudSyncBusy(true);
     setCloudSyncError(null);
     setCloudSyncStatus('connecting');
 
-    void signInWithGoogleForCloudSync()
+    void ensureAutoCloudSession()
       .then((user) => {
-        setAutoCloudSyncEnabled(true);
-        try {
-          localStorage.setItem('sukod_auto_cloud_sync_enabled_v1', 'true');
-        } catch {
-          // Ignore storage error
-        }
+        setFirebaseUser(user);
+        setNeedsAnonymousAuthSetup(false);
         setNotice(
-          `Auto Cloud Sync connected to ${user.email || user.displayName || 'Google Account'}.`
+          'Always-On Auto Cloud Sync connected. Preview changes will automatically sync to Live Published.'
         );
       })
       .catch((err) => {
-        const msg = formatCloudSyncError(err);
-        setCloudSyncError(msg);
-        setCloudSyncStatus(firebaseUser ? 'error' : 'disconnected');
-      })
-      .finally(() => {
-        setCloudSyncBusy(false);
-      });
-  }, [cloudSyncBusy, firebaseUser]);
-
-  const handleDisconnectGoogleCloudSync = useCallback(() => {
-    if (cloudSyncBusy) return;
-    setCloudSyncBusy(true);
-    setCloudSyncError(null);
-
-    void signOutCloudSync()
-      .then(() => {
-        setCloudSyncStatus('disconnected');
-        setNotice('Disconnected from Google Auto Cloud Sync. Local edits remain saved on this device.');
-      })
-      .catch((err) => {
+        if (isAnonymousAuthDisabledError(err)) {
+          setNeedsAnonymousAuthSetup(true);
+        }
+        setCloudSyncStatus('error');
         setCloudSyncError(formatCloudSyncError(err));
       })
       .finally(() => {
@@ -616,50 +837,51 @@ export default function App() {
       });
   }, [cloudSyncBusy]);
 
-  const handleToggleAutoCloudSync = useCallback(
-    (enabled: boolean) => {
-      setAutoCloudSyncEnabled(enabled);
-      try {
-        localStorage.setItem('sukod_auto_cloud_sync_enabled_v1', String(enabled));
-      } catch {
-        // Ignore storage error
-      }
-      if (!enabled) {
-        setCloudSyncStatus(firebaseUser ? 'paused' : 'disconnected');
-        setNotice('Auto Cloud Sync paused. Edits will remain saved locally until resumed.');
-      } else if (firebaseUser && firebaseUser.emailVerified) {
-        setCloudSyncError(null);
-        setNotice('Auto Cloud Sync resumed. Live cloud synchronization is active.');
-      }
-    },
-    [firebaseUser]
-  );
-
   const handleManualCloudSyncNow = useCallback(() => {
-    if (!firebaseUser || !firebaseUser.emailVerified || cloudSyncBusy) return;
+    if (!firebaseUser || cloudSyncBusy) return;
     setCloudSyncBusy(true);
     setCloudSyncStatus('syncing');
     setCloudSyncError(null);
 
     const snapshot = latestWorkspaceRef.current;
-    void pushFullWorkspaceToCloud(snapshot, firebaseUser, false)
-      .then((res) => {
-        lastCloudPushedFingerprintRef.current = computeWorkspaceFingerprint(snapshot);
+    void (async () => {
+      try {
+        const enrichedBanner = await uploadPendingOrLocalBannerBinary(
+          snapshot.portalBanner,
+          firebaseUser
+        );
+        const payloadToPush: FullWorkspacePayload = {
+          ...snapshot,
+          portalBanner: enrichedBanner ?? null,
+        };
+        if (
+          enrichedBanner &&
+          enrichedBanner.chunkCount &&
+          enrichedBanner.chunkCount !== snapshot.portalBanner?.chunkCount
+        ) {
+          setPortalBanner(enrichedBanner);
+        }
+        const res = await pushFullWorkspaceToCloud(
+          payloadToPush,
+          firebaseUser,
+          false
+        );
+        lastCloudPushedFingerprintRef.current =
+          computeWorkspaceFingerprint(payloadToPush);
         setCloudUnsyncedCount(0);
         setLastCloudSyncAt(res.syncedAt);
         setCloudSyncStatus('synced');
         setNotice(
-          `Cloud sync completed (${res.syncedCount} workspace records synchronized).`
+          `Cloud sync completed (${res.syncedCount} workspace records synchronized between Preview and Live Published).`
         );
-      })
-      .catch((err) => {
+      } catch (err) {
         setCloudSyncStatus('error');
         setCloudSyncError(formatCloudSyncError(err));
-      })
-      .finally(() => {
+      } finally {
         setCloudSyncBusy(false);
-      });
-  }, [firebaseUser, cloudSyncBusy]);
+      }
+    })();
+  }, [firebaseUser, cloudSyncBusy, uploadPendingOrLocalBannerBinary]);
 
   const autoCloudSyncProps: AutoCloudSyncSharedProps = useMemo(
     () => ({
@@ -670,9 +892,8 @@ export default function App() {
       error: cloudSyncError,
       busy: cloudSyncBusy,
       pendingLocalChanges: cloudUnsyncedCount,
-      onConnectGoogle: handleConnectGoogleCloudSync,
-      onDisconnectGoogle: handleDisconnectGoogleCloudSync,
-      onToggleAutoSync: handleToggleAutoCloudSync,
+      needsAnonymousAuthSetup,
+      onRetryAutoConnect: handleRetryAutoConnectCloudSync,
       onSyncNow: handleManualCloudSyncNow,
       onDismissError: () => setCloudSyncError(null),
     }),
@@ -684,9 +905,8 @@ export default function App() {
       cloudSyncError,
       cloudSyncBusy,
       cloudUnsyncedCount,
-      handleConnectGoogleCloudSync,
-      handleDisconnectGoogleCloudSync,
-      handleToggleAutoCloudSync,
+      needsAnonymousAuthSetup,
+      handleRetryAutoConnectCloudSync,
       handleManualCloudSyncNow,
     ]
   );
@@ -786,7 +1006,10 @@ export default function App() {
       setSchoolName(normalizedPayload.schoolName || DEFAULT_SCHOOL_NAME);
       setSchoolYear(normalizedPayload.schoolYear);
       if ('portalBanner' in payload) {
-        setPortalBanner(normalizedPayload.portalBanner ?? null);
+        setPortalBanner((prev) => {
+          if (normalizedPayload.portalBanner) return normalizedPayload.portalBanner;
+          return cloudHydratedRef.current ? prev : null;
+        });
       }
       setAccounts(normalizedPayload.accounts);
       setStudents(normalizedPayload.students);
@@ -888,14 +1111,14 @@ export default function App() {
     };
   }, [applyRemoteWorkspacePayload, readLocalStorageWorkspace]);
 
-  // Hydrate server-persisted GIF banner metadata on mount so Teachers/Students always see the active banner
+  // Hydrate server-persisted GIF banner metadata on mount without ever wiping out a cloud-synced banner
   useEffect(() => {
     let active = true;
     void fetch('/api/banner/meta', { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { banner?: PortalBannerConfig | null } | null) => {
-        if (!active || !data || !('banner' in data)) return;
-        setPortalBanner(data.banner ?? null);
+        if (!active || !data || !data.banner) return;
+        setPortalBanner((prev) => (prev ? prev : data.banner ?? null));
       })
       .catch(() => {
         // Non-blocking fallback
@@ -1359,7 +1582,80 @@ export default function App() {
     setNotice(`Updated school header to ${cleanName} · ${cleanSy}.`);
   };
 
-  const handlePortalBannerChange = (nextBanner: PortalBannerConfig | null) => {
+  const handlePortalBannerChange = (
+    nextBanner: PortalBannerConfig | null,
+    bannerBase64?: string
+  ) => {
+    if (!nextBanner) {
+      if (bannerBlobUrlRef.current) {
+        URL.revokeObjectURL(bannerBlobUrlRef.current);
+        bannerBlobUrlRef.current = null;
+      }
+      hydratedBannerVersionRef.current = '';
+      pendingBannerUploadRef.current = null;
+      setResolvedBannerImgSrc(null);
+      setPortalBanner(null);
+
+      runCloudSync(async (user) => {
+        await deleteBannerBinaryFromCloud();
+        await syncPortalConfigToCloud(
+          { schoolName, schoolYear, portalBanner: null },
+          user
+        );
+      });
+      setNotice('Portal GIF banner deleted from Preview and Live Published views.');
+      return;
+    }
+
+    if (bannerBase64 && bannerBase64.trim()) {
+      const ver = nextBanner.bannerVersion || `b${Date.now()}`;
+      const stagedBanner: PortalBannerConfig = {
+        ...nextBanner,
+        bannerVersion: ver,
+      };
+      try {
+        const nextBlobUrl = base64ToGifBlobUrl(bannerBase64);
+        if (bannerBlobUrlRef.current) {
+          URL.revokeObjectURL(bannerBlobUrlRef.current);
+        }
+        bannerBlobUrlRef.current = nextBlobUrl;
+        hydratedBannerVersionRef.current = ver;
+        setResolvedBannerImgSrc(nextBlobUrl);
+      } catch {
+        // Fall back to banner URL
+      }
+
+      pendingBannerUploadRef.current = {
+        banner: stagedBanner,
+        base64: bannerBase64,
+      };
+      setPortalBanner(stagedBanner);
+
+      runCloudSync(async (user) => {
+        const uploadedChunkCount = await syncBannerBinaryToCloud(
+          ver,
+          bannerBase64,
+          user
+        );
+        const finalBanner: PortalBannerConfig = {
+          ...stagedBanner,
+          chunkCount: uploadedChunkCount > 0 ? uploadedChunkCount : stagedBanner.chunkCount,
+        };
+        pendingBannerUploadRef.current = null;
+        setPortalBanner(finalBanner);
+        await syncPortalConfigToCloud(
+          { schoolName, schoolYear, portalBanner: finalBanner },
+          user
+        );
+      });
+
+      setNotice(
+        `Portal GIF banner updated (${nextBanner.sourceName}) and synced to Cloud for both Preview and Live Published.`
+      );
+      return;
+    }
+
+    // Metadata-only edit (e.g., alt text update)
     setPortalBanner(nextBanner);
     runCloudSync((user) =>
       syncPortalConfigToCloud(
@@ -1368,9 +1664,7 @@ export default function App() {
       )
     );
     setNotice(
-      nextBanner
-        ? `Portal GIF banner updated (${nextBanner.sourceName}). Now visible across Admin, Teacher, and Student accounts.`
-        : 'Portal GIF banner deleted from all portal views.'
+      `Portal GIF banner details updated (${nextBanner.sourceName}) and synced to Cloud.`
     );
   };
 
@@ -2921,81 +3215,6 @@ export default function App() {
         onRegisterStudentAndLogin={handleRegisterStudentFromLogin}
         onUpdateAccountPassword={handleUpdateAccountPassword}
         onUpdateStudentPassword={handleUpdateStudentPassword}
-        onGoogleFirebaseSignIn={async (selectedRole) => {
-          try {
-            setCloudSyncBusy(true);
-            setCloudSyncError(null);
-            setCloudSyncStatus('connecting');
-            const user = await signInWithGoogleForCloudSync();
-            setAutoCloudSyncEnabled(true);
-            try {
-              localStorage.setItem('sukod_auto_cloud_sync_enabled_v1', 'true');
-            } catch {
-              // Ignore storage error
-            }
-
-            const email = (user.email || '').trim().toLowerCase();
-            const isBootstrappedAdmin =
-              email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
-
-            // Match existing portal account by email or bootstrapped admin fallback
-            let matched = accounts.find(
-              (a) => (a.email || '').trim().toLowerCase() === email
-            );
-
-            if (!matched && isBootstrappedAdmin) {
-              matched = accounts.find((a) => a.role === 'super_admin');
-            }
-
-            if (selectedRole === 'super_admin' && matched && matched.role !== 'super_admin' && !isBootstrappedAdmin) {
-              throw new Error(
-                `Signed in as ${user.email}, which is registered as a Teacher account. Please switch to the Teacher tab and continue with Google.`
-              );
-            }
-
-            if (!matched) {
-              if (selectedRole === 'super_admin' && !isBootstrappedAdmin) {
-                throw new Error(
-                  `Google account ${user.email} is not registered as a Super Admin. Switch to Teacher or sign in with ${BOOTSTRAPPED_ADMIN_EMAIL}.`
-                );
-              }
-
-              const newTeacherAcc: UserAccount = {
-                id: `teacher-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                name: user.displayName || email.split('@')[0] || 'Teacher',
-                role: isBootstrappedAdmin && selectedRole === 'super_admin' ? 'super_admin' : 'teacher',
-                title:
-                  isBootstrappedAdmin && selectedRole === 'super_admin'
-                    ? 'Super Admin — School Portal Coordinator'
-                    : 'Teacher I',
-                email,
-                department: 'JHS',
-                assignedSubjects:
-                  allAvailableSubjects.length > 0 ? [allAvailableSubjects[0]] : ['ENGLISH - 7'],
-              };
-              setAccounts((prev) => [...prev, newTeacherAcc]);
-              void syncAccountToCloud(newTeacherAcc, user).catch((syncErr) => {
-                console.error('Initial teacher account cloud sync failed:', syncErr);
-              });
-              matched = newTeacherAcc;
-            }
-
-            setDirectStudentLogin(null);
-            setAuthenticatedAccountId(matched.id);
-            handleAccountSwitch(matched.id);
-            setIsPortalUnlocked(true);
-            setNotice(
-              `Signed in with Google (${user.email}) — Firebase Auto Cloud Sync is active.`
-            );
-          } catch (err) {
-            const msg = formatCloudSyncError(err);
-            setCloudSyncError(msg);
-            setCloudSyncStatus('disconnected');
-            throw new Error(msg);
-          } finally {
-            setCloudSyncBusy(false);
-          }
-        }}
       />
     );
   }
@@ -3761,12 +3980,12 @@ export default function App() {
       {/* ==================== MAIN CONTENT WORKSPACE ==================== */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Official Portal GIF Banner (2210 × 315 px) — Above Welcome Content (Clean display only; Upload/Edit/Delete controls live exclusively in Portal Banner Manager) */}
-        {portalBanner?.url && (
+        {(resolvedBannerImgSrc || portalBanner?.url) && (
           <div className="no-print relative w-full bg-[#4A0B18] border-b border-[#C99422]/60 overflow-hidden">
             <div className="w-full max-w-[2210px] mx-auto aspect-[2210/315] relative overflow-hidden">
               <img
-                src={portalBanner.url}
-                alt={portalBanner.altText || `${schoolName} Portal Banner`}
+                src={resolvedBannerImgSrc || portalBanner?.url}
+                alt={portalBanner?.altText || `${schoolName} Portal Banner`}
                 width={2210}
                 height={315}
                 className="w-full h-full object-cover block"
@@ -4182,9 +4401,7 @@ export default function App() {
               onSelectSubject={setSelectedSubjectHeader}
               examPackage={activeExamPackage}
               allExamPackages={examPackages}
-              isCloudConnected={Boolean(
-                firebaseUser && firebaseUser.emailVerified && autoCloudSyncEnabled
-              )}
+              isCloudConnected={Boolean(firebaseUser)}
               currentUserName={activeAccount.name || firebaseUser?.displayName || 'Teacher'}
               onSavePackage={handleSaveExamPackage}
               onLaunchExamForSubject={() => {
@@ -4643,7 +4860,14 @@ export default function App() {
       {isSuperAdmin && (
         <PortalBannerManagerModal
           open={bannerModalOpen}
-          banner={portalBanner}
+          banner={
+            portalBanner
+              ? {
+                  ...portalBanner,
+                  url: resolvedBannerImgSrc || portalBanner.url,
+                }
+              : null
+          }
           schoolName={schoolName}
           onClose={() => setBannerModalOpen(false)}
           onBannerChange={handlePortalBannerChange}

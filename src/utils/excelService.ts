@@ -485,14 +485,40 @@ export async function parseAssessmentExcelFile(
 }
 
 /**
- * Converts all non-empty rows of an Excel/CSV buffer into clean tab-separated text
- * for fast text/AI fallback parsing when column headers are non-standard.
+ * Converts non-empty rows of an Excel/CSV buffer into clean tab-separated text.
+ * Supports optional target filtering ('tos' | 'questionnaire') for integrated workbooks.
  */
-export function extractSpreadsheetAsText(buffer: ArrayBuffer): string {
+export function extractSpreadsheetAsText(
+  buffer: ArrayBuffer,
+  target: 'all' | 'tos' | 'questionnaire' = 'all'
+): string {
   try {
     const wb = XLSX.read(buffer, { type: 'array' });
+    let sheetNames = [...wb.SheetNames];
+
+    if (target === 'tos') {
+      const explicitTosSheets = sheetNames.filter((n) => /\btos\b|table\s*of\s*spec|specif|competenc/i.test(n));
+      if (explicitTosSheets.length > 0) {
+        sheetNames = explicitTosSheets;
+      } else {
+        const filtered = sheetNames.filter(
+          (n) => !/guide|instruction|answer\s*key|^key$/i.test(n)
+        );
+        if (filtered.length > 0) sheetNames = filtered;
+      }
+    } else if (target === 'questionnaire') {
+      const explicitQSheets = sheetNames.filter((n) => /question|exam|test|quiz|item/i.test(n));
+      const answerSheets = sheetNames.filter((n) => /answer|key/i.test(n));
+      if (explicitQSheets.length > 0) {
+        sheetNames = Array.from(new Set([...explicitQSheets, ...answerSheets]));
+      } else {
+        const filtered = sheetNames.filter((n) => !/guide/i.test(n));
+        if (filtered.length > 0) sheetNames = filtered;
+      }
+    }
+
     const sections: string[] = [];
-    for (const sheetName of wb.SheetNames) {
+    for (const sheetName of sheetNames) {
       const sheet = wb.Sheets[sheetName];
       const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
         header: 1,
@@ -508,7 +534,13 @@ export function extractSpreadsheetAsText(buffer: ArrayBuffer): string {
         )
         .filter(Boolean);
       if (lines.length > 0) {
-        sections.push(lines.join('\n'));
+        if (sheetNames.length > 1 && /answer|key/i.test(sheetName)) {
+          sections.push(`ANSWER KEY\n${lines.join('\n')}`);
+        } else if (sheetNames.length > 1 && /\btos\b|spec/i.test(sheetName)) {
+          sections.push(`TABLE OF SPECIFICATIONS\n${lines.join('\n')}`);
+        } else {
+          sections.push(lines.join('\n'));
+        }
       }
     }
     return sections.join('\n\n').trim();
@@ -519,7 +551,7 @@ export function extractSpreadsheetAsText(buffer: ArrayBuffer): string {
 
 /**
  * Direct client-side spreadsheet parser for structured DepEd TOS Excel/CSV files
- * (handles multi-row title headers and both single "Item Placement" or cognitive-level item columns)
+ * (handles multi-sheet integrated workbooks, multi-row headers, cognitive item columns, and count-only TOS)
  */
 export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
   const wb = XLSX.read(buffer, { type: 'array' });
@@ -532,7 +564,20 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
     { key: 'creat', label: 'Creating' },
   ];
 
-  for (const sheetName of wb.SheetNames) {
+  // Prioritize dedicated TOS tabs first; skip Guide, Answer Key, and Questionnaire-only tabs
+  const orderedSheets = [...wb.SheetNames]
+    .filter((n) => !/^guide$|answer\s*key|^key$/i.test(n.trim()))
+    .sort((a, b) => {
+      const score = (name: string) =>
+        /\btos\b|table\s*of\s*spec|specif|competenc/i.test(name)
+          ? 0
+          : /question|exam|test\s*item/i.test(name)
+          ? 2
+          : 1;
+      return score(a) - score(b);
+    });
+
+  for (const sheetName of orderedSheets) {
     const sheet = wb.Sheets[sheetName];
     const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
       header: 1,
@@ -555,7 +600,20 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
         break;
       }
     }
-    if (headerIdx < 0) headerIdx = 0;
+    if (headerIdx < 0) {
+      // Skip non-TOS questionnaire sheets if no TOS header row was found
+      const firstFew = rows
+        .slice(0, 6)
+        .map((r) => r.map((c) => toCleanString(c).toLowerCase()).join(' '))
+        .join(' ');
+      if (
+        (firstFew.includes('choice a') || firstFew.includes('option a')) &&
+        !firstFew.includes('competenc')
+      ) {
+        continue;
+      }
+      headerIdx = 0;
+    }
 
     // Merge header row + sub-header row (DepEd TOS often has 2-row merged headers: Cognitive Process -> Remembering, Understanding, ...)
     const rowA = rows[headerIdx] || [];
@@ -596,6 +654,11 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
         !h.includes('number of') &&
         !h.includes('total')
     );
+    const countCol = headers.findIndex(
+      (h) =>
+        (h.includes('no. of item') || h.includes('no of item') || h.includes('number of item') || h === 'no. items') &&
+        !h.includes('placement')
+    );
     const levelCol = headers.findIndex(
       (h) => (h.includes('cognitive') || h.includes('domain') || h.includes('level')) && !h.includes('remember')
     );
@@ -612,10 +675,22 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
     });
 
     const entries: TOSEntry[] = [];
+    const countOnlyRows: Array<{
+      code: string;
+      comp: string;
+      count: number;
+      level: string;
+    }> = [];
+
     for (let r = dataStartIdx; r < rows.length; r++) {
       const row = rows[r];
       const joinedLower = row.map((c) => toCleanString(c).toLowerCase()).join(' ');
-      if (/^\s*total\b/.test(joinedLower) || joinedLower.includes('prepared by') || joinedLower.includes('checked by')) {
+      if (
+        /^\s*total\b/.test(joinedLower) ||
+        joinedLower.includes('prepared by') ||
+        joinedLower.includes('checked by') ||
+        joinedLower.includes('noted by')
+      ) {
         continue;
       }
 
@@ -644,7 +719,6 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
         for (const cc of cogCols) {
           const val = toCleanString(row[cc.idx]);
           if (!val || val.includes('%')) continue;
-          // Accept explicit ranges/lists or item numbers inside cognitive columns
           if (/^\d{1,3}\s*[-–—,]\s*\d{1,3}/.test(val) || /^\d{1,3}(?:\s*,\s*\d{1,3})+$/.test(val)) {
             for (const n of parseItemNumberList(val)) collected.add(n);
             matchedLabels.push(cc.label);
@@ -670,18 +744,43 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
         itemNumbers = Array.from(collected).sort((a, b) => a - b);
       }
 
-      if (itemNumbers.length === 0) continue;
-
-      entries.push({
-        id: `tos-xl-${r}-${Date.now()}`,
-        competencyCode: codeCol >= 0 ? toCleanString(row[codeCol]) : '',
-        competency: comp,
-        itemNumbers,
-        cognitiveLevel: detectedLevel,
-      });
+      const codeVal = codeCol >= 0 ? toCleanString(row[codeCol]) : '';
+      if (itemNumbers.length > 0) {
+        entries.push({
+          id: `tos-xl-${r}-${Date.now()}`,
+          competencyCode: codeVal,
+          competency: comp,
+          itemNumbers,
+          cognitiveLevel: detectedLevel,
+        });
+      } else if (countCol >= 0) {
+        const cnt = Math.round(toNumber(row[countCol]));
+        if (cnt > 0 && cnt <= 100) {
+          countOnlyRows.push({
+            code: codeVal,
+            comp,
+            count: cnt,
+            level: detectedLevel,
+          });
+        }
+      }
     }
 
     if (entries.length > 0) return entries;
+    if (countOnlyRows.length > 0) {
+      let cursor = 1;
+      return countOnlyRows.map((row, idx) => {
+        const nums: number[] = [];
+        for (let k = 0; k < row.count; k++) nums.push(cursor++);
+        return {
+          id: `tos-xl-cnt-${idx}-${Date.now()}`,
+          competencyCode: row.code || `LC-${idx + 1}`,
+          competency: row.comp,
+          itemNumbers: nums,
+          cognitiveLevel: row.level,
+        };
+      });
+    }
   }
 
   return [];
@@ -689,6 +788,7 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
 
 /**
  * Direct client-side spreadsheet parser for structured Questionnaire Excel/CSV files
+ * (automatically skips TOS/Guide sheets and applies any dedicated Answer Key tab)
  */
 export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQuestion[] {
   const wb = XLSX.read(buffer, { type: 'array' });
@@ -704,16 +804,28 @@ export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQu
       blankrows: false,
     });
     for (const row of keyRows) {
-      if (row.length < 2) continue;
-      const num = Math.round(toNumber(row[0]));
-      const ans = toCleanString(row[1]).toUpperCase().replace(/[^A-D]/g, '').charAt(0);
-      if (num > 0 && (ans === 'A' || ans === 'B' || ans === 'C' || ans === 'D')) {
-        externalAnswerKey.set(num, ans);
+      // Support multi-column answer key sheets like [1, "A", 26, "C"]
+      for (let c = 0; c + 1 < row.length; c += 2) {
+        const num = Math.round(toNumber(row[c]));
+        const rawAns = toCleanString(row[c + 1]).toUpperCase();
+        const ans =
+          rawAns === 'TRUE'
+            ? 'A'
+            : rawAns === 'FALSE'
+            ? 'B'
+            : rawAns.replace(/[^A-D]/g, '').charAt(0);
+        if (num > 0 && (ans === 'A' || ans === 'B' || ans === 'C' || ans === 'D')) {
+          externalAnswerKey.set(num, ans);
+        }
       }
     }
   }
 
-  for (const sheetName of wb.SheetNames) {
+  const candidateSheets = wb.SheetNames.filter(
+    (name) => !/^(?:guide|tos|table\s*of\s*spec|answer\s*key|key)$/i.test(name.trim())
+  );
+
+  for (const sheetName of candidateSheets) {
     const sheet = wb.Sheets[sheetName];
     const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
       header: 1,
@@ -788,12 +900,13 @@ export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQu
       questions.push({
         id: `q-xl-${r}-${Date.now()}`,
         itemNumber: itemNum,
+        originalQuestionNumber: itemNum,
         questionText: qText,
         choices: {
-          A: toCleanString(row[aCol]) || 'Option A',
-          B: toCleanString(row[bCol]) || 'Option B',
-          C: cCol >= 0 ? toCleanString(row[cCol]) || 'Option C' : 'Option C',
-          D: dCol >= 0 ? toCleanString(row[dCol]) || 'Option D' : 'Option D',
+          A: toCleanString(row[aCol]),
+          B: toCleanString(row[bCol]),
+          C: cCol >= 0 ? toCleanString(row[cCol]) : '',
+          D: dCol >= 0 ? toCleanString(row[dCol]) : '',
         },
         correctAnswer,
         answerVerified: hasExplicitAnswer,

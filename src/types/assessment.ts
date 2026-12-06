@@ -437,6 +437,8 @@ export interface PortalBannerConfig {
   altText?: string;
   width?: number;
   height?: number;
+  bannerVersion?: string;
+  chunkCount?: number;
   updatedAt: string;
 }
 

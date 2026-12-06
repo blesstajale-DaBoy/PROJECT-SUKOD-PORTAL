@@ -41,10 +41,13 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "schoolName": { "type": "string", "maxLength": 140 },
         "schoolYear": { "type": "string", "maxLength": 40 },
         "bannerUrl": { "type": "string", "maxLength": 500 },
+        "bannerVersion": { "type": "string", "maxLength": 64 },
+        "bannerChunkCount": { "type": "number" },
         "bannerSourceType": { "type": "string", "enum": ["local", "google", ""] },
         "bannerSourceName": { "type": "string", "maxLength": 200 },
         "bannerGoogleUrl": { "type": "string", "maxLength": 500 },
@@ -56,7 +59,24 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerUid", "schoolYear", "updatedBy", "createdAt", "updatedAt"]
+      "required": ["id", "workspaceId", "ownerUid", "schoolYear", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "PortalBannerChunk": {
+      "title": "PortalBannerChunk",
+      "description": "Chunked base64 slice of the active 2210x315 GIF portal banner synced between Preview and Live Published.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bannerVersion": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "chunkData": { "type": "string", "maxLength": 280000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "ownerUid", "bannerVersion", "chunkIndex", "totalChunks", "chunkData", "createdAt", "updatedAt"]
     },
     "PortalAccount": {
       "title": "PortalAccount",
@@ -64,6 +84,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["super_admin", "teacher", "student"] },
@@ -80,7 +101,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerUid", "name", "role", "title", "assignedSubjects", "createdAt", "updatedAt"]
+      "required": ["id", "workspaceId", "ownerUid", "name", "role", "title", "assignedSubjects", "createdAt", "updatedAt"]
     },
     "StudentRecord": {
       "title": "StudentRecord",
@@ -88,6 +109,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "lrn": { "type": "string", "maxLength": 24, "pattern": "^[0-9]{12}$" },
         "fullName": { "type": "string", "maxLength": 140 },
@@ -103,7 +125,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerUid", "lrn", "fullName", "sex", "department", "gradeLevel", "section", "adviserId", "password", "registeredAt", "createdAt", "updatedAt"]
+      "required": ["id", "workspaceId", "ownerUid", "lrn", "fullName", "sex", "department", "gradeLevel", "section", "adviserId", "password", "registeredAt", "createdAt", "updatedAt"]
     },
     "SectionAssessment": {
       "title": "SectionAssessment",
@@ -111,6 +133,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "subject": { "type": "string", "maxLength": 100 },
         "department": { "type": "string", "enum": ["JHS", "SHS"] },
@@ -140,7 +163,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerUid", "subject", "department", "gradeLevel", "subjectHeader", "term", "schoolYear", "section", "teacherId", "teacherProfile", "examStatus", "totalItems", "actualTakers", "minScore", "maxScore", "average", "median", "stdDeviation", "mps", "proficiency", "updatedAtStr", "createdAt", "updatedAt"]
+      "required": ["id", "workspaceId", "ownerUid", "subject", "department", "gradeLevel", "subjectHeader", "term", "schoolYear", "section", "teacherId", "teacherProfile", "examStatus", "totalItems", "actualTakers", "minScore", "maxScore", "average", "median", "stdDeviation", "mps", "proficiency", "updatedAtStr", "createdAt", "updatedAt"]
     },
     "SubjectExamPackage": {
       "title": "SubjectExamPackage",
@@ -148,6 +171,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "subjectHeader": { "type": "string", "maxLength": 120 },
         "subject": { "type": "string", "maxLength": 100 },
@@ -169,7 +193,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerUid", "subjectHeader", "subject", "department", "gradeLevel", "term", "tosEntries", "questions", "updatedAtStr", "createdAt", "updatedAt"]
+      "required": ["id", "workspaceId", "ownerUid", "subjectHeader", "subject", "department", "gradeLevel", "term", "tosEntries", "questions", "updatedAtStr", "createdAt", "updatedAt"]
     },
     "ExamScheduleConfig": {
       "title": "ExamScheduleConfig",
@@ -177,6 +201,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "sectionAssessmentId": { "type": "string", "maxLength": 128 },
         "subjectHeader": { "type": "string", "maxLength": 120 },
@@ -199,7 +224,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerUid", "sectionAssessmentId", "subjectHeader", "subject", "section", "department", "gradeLevel", "term", "startDateTime", "endDateTime", "totalTimeLimitMinutes", "perQuestionTimeLimitMinutes", "passingScorePct", "allowRetake", "randomizeQuestions", "assignedStudentLrns", "isActive", "createdAt", "updatedAt"]
+      "required": ["id", "workspaceId", "ownerUid", "sectionAssessmentId", "subjectHeader", "subject", "section", "department", "gradeLevel", "term", "startDateTime", "endDateTime", "totalTimeLimitMinutes", "perQuestionTimeLimitMinutes", "passingScorePct", "allowRetake", "randomizeQuestions", "assignedStudentLrns", "isActive", "createdAt", "updatedAt"]
     },
     "ExamActivityLog": {
       "title": "ExamActivityLog",
@@ -207,6 +232,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "studentLrn": { "type": "string", "maxLength": 24 },
         "studentName": { "type": "string", "maxLength": 140 },
@@ -238,7 +264,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerUid", "studentLrn", "studentName", "studentSex", "section", "subjectHeader", "subject", "term", "sectionAssessmentId", "loginTime", "startTime", "durationSeconds", "tabSwitchCount", "lockEvents", "isLocked", "timePerQuestionSec", "retakeAttemptNumber", "ipAddress", "deviceInfo", "status", "createdAt", "updatedAt"]
+      "required": ["id", "workspaceId", "ownerUid", "studentLrn", "studentName", "studentSex", "section", "subjectHeader", "subject", "term", "sectionAssessmentId", "loginTime", "startTime", "durationSeconds", "tabSwitchCount", "lockEvents", "isLocked", "timePerQuestionSec", "retakeAttemptNumber", "ipAddress", "deviceInfo", "status", "createdAt", "updatedAt"]
     },
     "RetakeRequest": {
       "title": "RetakeRequest",
@@ -246,6 +272,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "studentLrn": { "type": "string", "maxLength": 24 },
         "studentName": { "type": "string", "maxLength": 140 },
@@ -265,7 +292,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "ownerUid", "studentLrn", "studentName", "section", "subjectHeader", "subject", "term", "sectionAssessmentId", "previousScore", "previousTotal", "previousPct", "requestedAt", "status", "createdAt", "updatedAt"]
+      "required": ["id", "workspaceId", "ownerUid", "studentLrn", "studentName", "section", "subjectHeader", "subject", "term", "sectionAssessmentId", "previousScore", "previousTotal", "previousPct", "requestedAt", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -284,6 +311,10 @@
     "/portal_config/{configId}": {
       "schema": { "$ref": "#/entities/PortalConfig" },
       "description": "School year and portal metadata synced across preview and live publish."
+    },
+    "/portal_banner_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/PortalBannerChunk" },
+      "description": "Chunked base64 slices of the active GIF banner synced between preview and live publish."
     },
     "/accounts/{accountId}": {
       "schema": { "$ref": "#/entities/PortalAccount" },

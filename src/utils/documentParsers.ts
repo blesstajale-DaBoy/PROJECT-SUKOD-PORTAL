@@ -114,6 +114,25 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
 interface ZipEntryFiles {
   documentXml: string;
   numberingXml: string;
+  stylesXml: string;
+}
+
+export interface ExtractedEmbeddedImage {
+  fileName: string;
+  mimeType: string;
+  data: string; // raw base64
+}
+
+function uint8ToBase64Universal(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
 async function readDocxXmlEntries(arrayBuffer: ArrayBuffer): Promise<ZipEntryFiles> {
@@ -145,6 +164,7 @@ async function readDocxXmlEntries(arrayBuffer: ArrayBuffer): Promise<ZipEntryFil
   const endPos = centralDirOffset + centralDirSize;
   let documentXml = '';
   let numberingXml = '';
+  let stylesXml = '';
 
   while (pos + 46 <= endPos && pos + 46 <= bytes.length) {
     const sig = view.getUint32(pos, true);
@@ -160,7 +180,11 @@ async function readDocxXmlEntries(arrayBuffer: ArrayBuffer): Promise<ZipEntryFil
     const fileName = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
     pos += 46 + nameLen + extraLen + commentLen;
 
-    if (fileName === 'word/document.xml' || fileName === 'word/numbering.xml') {
+    if (
+      fileName === 'word/document.xml' ||
+      fileName === 'word/numbering.xml' ||
+      fileName === 'word/styles.xml'
+    ) {
       const localNameLen = view.getUint16(localHeaderOffset + 26, true);
       const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
       const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
@@ -176,11 +200,126 @@ async function readDocxXmlEntries(arrayBuffer: ArrayBuffer): Promise<ZipEntryFil
 
       if (fileName === 'word/document.xml') documentXml = xmlText;
       if (fileName === 'word/numbering.xml') numberingXml = xmlText;
-      if (documentXml && numberingXml) break;
+      if (fileName === 'word/styles.xml') stylesXml = xmlText;
+      if (documentXml && numberingXml && stylesXml) break;
     }
   }
 
-  return { documentXml, numberingXml };
+  return { documentXml, numberingXml, stylesXml };
+}
+
+/**
+ * Extracts substantive embedded images (PNG/JPEG/WEBP >= 12 KB) from a Word .docx archive
+ * so questionnaires made of pasted exam screenshots can be transcribed verbatim automatically.
+ */
+export async function extractDocxEmbeddedImages(
+  arrayBuffer: ArrayBuffer,
+  maxImages = 8
+): Promise<ExtractedEmbeddedImage[]> {
+  const bytes = new Uint8Array(arrayBuffer);
+  const view = new DataView(arrayBuffer);
+
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minOffset; i--) {
+    if (
+      bytes[i] === 0x50 &&
+      bytes[i + 1] === 0x4b &&
+      bytes[i + 2] === 0x05 &&
+      bytes[i + 3] === 0x06
+    ) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) return [];
+
+  const centralDirSize = view.getUint32(eocdOffset + 12, true);
+  const centralDirOffset = view.getUint32(eocdOffset + 16, true);
+  const decoder = new TextDecoder('utf-8');
+
+  let pos = centralDirOffset;
+  const endPos = centralDirOffset + centralDirSize;
+  const images: ExtractedEmbeddedImage[] = [];
+
+  while (pos + 46 <= endPos && pos + 46 <= bytes.length && images.length < maxImages) {
+    const sig = view.getUint32(pos, true);
+    if (sig !== 0x02014b50) break;
+
+    const compressionMethod = view.getUint16(pos + 10, true);
+    const compressedSize = view.getUint32(pos + 20, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localHeaderOffset = view.getUint32(pos + 42, true);
+
+    const fileName = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    const lower = fileName.toLowerCase();
+    if (
+      lower.startsWith('word/media/') &&
+      (lower.endsWith('.png') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.webp'))
+    ) {
+      const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+      const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+      const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+      const rawSlice = bytes.subarray(dataStart, dataStart + compressedSize);
+      try {
+        const imgBytes =
+          compressionMethod === 0
+            ? rawSlice
+            : compressionMethod === 8
+            ? await inflateRawBytes(rawSlice)
+            : null;
+        // Skip tiny icons/school logos (< 12 KB) and overly huge assets (> 6 MB)
+        if (imgBytes && imgBytes.byteLength >= 12 * 1024 && imgBytes.byteLength <= 6 * 1024 * 1024) {
+          const mimeType = lower.endsWith('.png')
+            ? 'image/png'
+            : lower.endsWith('.webp')
+            ? 'image/webp'
+            : 'image/jpeg';
+          images.push({
+            fileName: fileName.split('/').pop() || fileName,
+            mimeType,
+            data: uint8ToBase64Universal(imgBytes),
+          });
+        }
+      } catch {
+        // Skip corrupted image entry
+      }
+    }
+  }
+
+  return images;
+}
+
+function buildStyleNumberingMap(
+  stylesXml: string
+): Map<string, { numId: string; ilvl: number }> {
+  const map = new Map<string, { numId: string; ilvl: number }>();
+  if (!stylesXml) return map;
+  const styleRegex = /<w:style\b[^>]*w:styleId="([^"]+)"[^>]*>([\s\S]*?)<\/w:style>/g;
+  let sm: RegExpExecArray | null;
+  while ((sm = styleRegex.exec(stylesXml)) !== null) {
+    const styleId = sm[1];
+    const body = sm[2];
+    const numPrMatch = body.match(/<w:numPr\b[^>]*>([\s\S]*?)<\/w:numPr>/);
+    if (numPrMatch) {
+      const numIdMatch = numPrMatch[1].match(/<w:numId\b[^>]*w:val="(\d+)"/);
+      const ilvlMatch = numPrMatch[1].match(/<w:ilvl\b[^>]*w:val="(\d+)"/);
+      if (numIdMatch && numIdMatch[1] !== '0') {
+        map.set(styleId, {
+          numId: numIdMatch[1],
+          ilvl: ilvlMatch ? parseInt(ilvlMatch[1], 10) : 0,
+        });
+      }
+    }
+  }
+  return map;
 }
 
 function buildNumberingFormatMap(
@@ -250,10 +389,11 @@ function formatListMarker(fmt: string, count: number): string {
 export async function extractDocxTextFromBuffer(
   arrayBuffer: ArrayBuffer
 ): Promise<string> {
-  const { documentXml, numberingXml } = await readDocxXmlEntries(arrayBuffer);
+  const { documentXml, numberingXml, stylesXml } = await readDocxXmlEntries(arrayBuffer);
   if (!documentXml) return '';
 
   const numFormats = buildNumberingFormatMap(numberingXml);
+  const styleNumbering = buildStyleNumberingMap(stylesXml);
   const counters = new Map<string, number>();
 
   // First preserve table cell and row separators cleanly, then process each <w:p> paragraph
@@ -277,6 +417,7 @@ export async function extractDocxTextFromBuffer(
 
     const pInner = pm[1];
     const numPrMatch = pInner.match(/<w:numPr\b[^>]*>([\s\S]*?)<\/w:numPr>/);
+    const pStyleMatch = pInner.match(/<w:pStyle\b[^>]*w:val="([^"]+)"/);
 
     const rawParagraphText = decodeXmlEntities(
       pInner
@@ -290,34 +431,41 @@ export async function extractDocxTextFromBuffer(
     if (!rawParagraphText) continue;
 
     let prefix = '';
+    let resolvedNumId = '0';
+    let resolvedIlvl = 0;
+
     if (numPrMatch) {
       const ilvlMatch = numPrMatch[1].match(/<w:ilvl\b[^>]*w:val="(\d+)"/);
       const numIdMatch = numPrMatch[1].match(/<w:numId\b[^>]*w:val="(\d+)"/);
-      const ilvl = ilvlMatch ? parseInt(ilvlMatch[1], 10) : 0;
-      const numId = numIdMatch ? numIdMatch[1] : '0';
+      resolvedIlvl = ilvlMatch ? parseInt(ilvlMatch[1], 10) : 0;
+      resolvedNumId = numIdMatch ? numIdMatch[1] : '0';
+    } else if (pStyleMatch && styleNumbering.has(pStyleMatch[1])) {
+      const inherited = styleNumbering.get(pStyleMatch[1])!;
+      resolvedNumId = inherited.numId;
+      resolvedIlvl = inherited.ilvl;
+    }
 
-      if (numId !== '0') {
-        const fmtMap = numFormats.get(numId);
-        const fmt = fmtMap?.get(ilvl) || (ilvl === 0 ? 'decimal' : 'upperLetter');
+    if (resolvedNumId !== '0') {
+      const fmtMap = numFormats.get(resolvedNumId);
+      const fmt = fmtMap?.get(resolvedIlvl) || (resolvedIlvl === 0 ? 'decimal' : 'upperLetter');
 
-        // Reset sub-level counters when parent level increments
-        if (ilvl === 0) {
-          for (const key of Array.from(counters.keys())) {
-            if (key.startsWith(`${numId}:`) && key !== `${numId}:0`) {
-              counters.delete(key);
-            }
+      // Reset sub-level counters when parent level increments
+      if (resolvedIlvl === 0) {
+        for (const key of Array.from(counters.keys())) {
+          if (key.startsWith(`${resolvedNumId}:`) && key !== `${resolvedNumId}:0`) {
+            counters.delete(key);
           }
         }
-        const counterKey = `${numId}:${ilvl}`;
-        const nextVal = (counters.get(counterKey) || 0) + 1;
-        counters.set(counterKey, nextVal);
+      }
+      const counterKey = `${resolvedNumId}:${resolvedIlvl}`;
+      const nextVal = (counters.get(counterKey) || 0) + 1;
+      counters.set(counterKey, nextVal);
 
-        // Only prepend marker if paragraph text does not already start with a number or A-D choice
-        const alreadyNumbered =
-          /^(?:\d{1,3}\s*[.)]|[A-Da-d]\s*[.)]|\([A-Da-d]\))\s+/.test(rawParagraphText);
-        if (!alreadyNumbered) {
-          prefix = formatListMarker(fmt, nextVal);
-        }
+      // Only prepend marker if paragraph text does not already start with a number or A-D choice
+      const alreadyNumbered =
+        /^(?:[_.\-\s]*\d{1,3}\s*[.)]|[A-Da-d]\s*[.)]|\([A-Da-d]\))\s*/.test(rawParagraphText);
+      if (!alreadyNumbered) {
+        prefix = formatListMarker(fmt, nextVal);
       }
     }
 
@@ -393,9 +541,9 @@ function extractChoicesFromBlock(blockWithoutAns: string): {
   starredAnswer?: 'A' | 'B' | 'C' | 'D';
   foundChoiceCount: number;
 } {
-  // Match A/B/C/D choice markers at start of line, after tabs/spaces, supporting A., A), (A), A:, A - and compact A.Text
+  // Match A/B/C/D choice markers at start of line, after tabs/spaces, supporting A., A ., A), (A), [A], A:, A -, a., a), and compact A.Text
   const choiceRegex =
-    /(?:^|[\n\t]| {2,}|[ ])(?:\*?\s*)?(?:\(([A-Da-d])\)|([A-Da-d])(?:[.):]|-(?=\s)))(?:\s+|(?=[A-Z0-9"'(]))/g;
+    /(?:^|[\n\t]| {2,}|[ ])(?:\*?\s*)?(?:\(([A-Da-d])\)|\[([A-Da-d])\]|([A-Da-d])\s*(?:[.):]|-(?=\s)))(?:\s+|(?=[A-Za-z0-9"'(\u201C\u2018]))/g;
 
   interface ChoiceCandidate {
     letter: 'A' | 'B' | 'C' | 'D';
@@ -407,10 +555,10 @@ function extractChoicesFromBlock(blockWithoutAns: string): {
   const allCandidates: ChoiceCandidate[] = [];
   let cm: RegExpExecArray | null;
   while ((cm = choiceRegex.exec(blockWithoutAns)) !== null) {
-    const rawLetter = (cm[1] || cm[2] || '').toUpperCase() as 'A' | 'B' | 'C' | 'D';
+    const matchedLetterChar = cm[1] || cm[2] || cm[3] || '';
+    const rawLetter = matchedLetterChar.toUpperCase() as 'A' | 'B' | 'C' | 'D';
     if (!['A', 'B', 'C', 'D'].includes(rawLetter)) continue;
     // Skip lowercase single-letter mid-sentence false positives (e.g., "a.m." or "a-b")
-    const matchedLetterChar = cm[1] || cm[2] || '';
     const isLower = matchedLetterChar === matchedLetterChar.toLowerCase();
     const prevChar = cm.index > 0 ? blockWithoutAns[cm.index - 1] : '\n';
     const nextChunk = blockWithoutAns.slice(cm.index + cm[0].length, cm.index + cm[0].length + 4);
@@ -470,7 +618,11 @@ function extractChoicesFromBlock(blockWithoutAns: string): {
       if (isStarred && !starredAnswer) {
         starredAnswer = cp.letter;
       }
-      choices[cp.letter] = rawOpt.replace(/\*+$/, '').replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, ' ').trim();
+      choices[cp.letter] = rawOpt
+        .replace(/\*+$/, '')
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\s*\n\s*/g, ' ')
+        .trim();
     }
   } else if (/\btrue\s*(?:or|\/)\s*false\b/i.test(blockWithoutAns)) {
     choices.A = 'True';
@@ -487,9 +639,12 @@ function extractChoicesFromBlock(blockWithoutAns: string): {
   };
 }
 
+const HEADER_SKIP_REGEX =
+  /^(republic of the philippines|department of education|region\s+[ivx0-9]|division of|schools division|barobo national high school|name\s*[:_]|grade\s*(?:&|and)?\s*section\s*[:_]|section\s*[:_]|score\s*[:_]|date\s*[:_]|teacher\s*[:_]|subject\s*[:_]|directions?\s*[:.\-]|general\s+directions?\s*[:.\-]|instructions?\s*[:.\-]|periodical|quarterly\s+exam|summative\s+test|first\s+quarter|second\s+quarter|third\s+quarter|fourth\s+quarter|term\s+[123]|s\.?y\.?\s*\d{4}|page\s+\d+(?:\s+of\s+\d+)?$)/i;
+
 /**
  * Fallback parser when a questionnaire has A./B./C./D. choice blocks
- * without explicit 1., 2., 3. item numbers (common in unnumbered Word/PDF exports).
+ * without explicit 1., 2., 3. item numbers (common in unnumbered Word/PDF/Google Docs exports).
  */
 function parseChoiceAnchoredQuestions(
   mainBody: string,
@@ -509,9 +664,13 @@ function parseChoiceAnchoredQuestions(
   let collectingChoices = false;
 
   const flushQuestion = () => {
-    const stem = pendingStemLines.join(' ').replace(/\s+/g, ' ').trim();
+    const stem = pendingStemLines
+      .join(' ')
+      .replace(/^[_•▪●◦–\-*\s]+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     const hasChoices = Boolean(currentChoices.A && currentChoices.B);
-    if (stem.length >= 6 && hasChoices) {
+    if (stem.length >= 4 && hasChoices) {
       const itemNum = questions.length + 1;
       const detectedAnswer = currentAnswer || answerKeyMap.get(itemNum);
       questions.push({
@@ -529,7 +688,10 @@ function parseChoiceAnchoredQuestions(
         answerVerified: Boolean(detectedAnswer),
         verificationStatus: detectedAnswer ? 'approved' : 'needs_review',
         competency: itemCompetencyMap.get(itemNum) || '',
-        rawSourceSnippet: `${itemNum}. ${stem}\nA. ${currentChoices.A || ''}\nB. ${currentChoices.B || ''}\nC. ${currentChoices.C || ''}\nD. ${currentChoices.D || ''}`.slice(0, 600),
+        rawSourceSnippet: `${itemNum}. ${stem}\nA. ${currentChoices.A || ''}\nB. ${currentChoices.B || ''}\nC. ${currentChoices.C || ''}\nD. ${currentChoices.D || ''}`.slice(
+          0,
+          600
+        ),
       });
     }
     pendingStemLines = [];
@@ -538,7 +700,8 @@ function parseChoiceAnchoredQuestions(
     collectingChoices = false;
   };
 
-  const singleChoiceLineRegex = /^(?:\*?\s*)?(?:\(([A-Da-d])\)|([A-Da-d])[.):-])\s+(.+)$/;
+  const singleChoiceLineRegex =
+    /^(?:\*?\s*)?(?:\(([A-Da-d])\)|\[([A-Da-d])\]|([A-Da-d])\s*[.):-])\s*(.+)$/;
   const inlineAnswerRegex = /^(?:Answer|Ans|Correct\s*Answer|Key)\s*[:\-]\s*([A-D])\b/i;
 
   for (const line of lines) {
@@ -549,7 +712,7 @@ function parseChoiceAnchoredQuestions(
     }
 
     // Check if line contains multiple inline choices like "A. foo   B. bar   C. baz   D. qux"
-    if (/(?:^|\s)[A-a][.)]\s+.+\s+[B-b][.)]\s+/i.test(line)) {
+    if (/(?:^|\s)[Aa]\s*[.)]\s*.+\s+[Bb]\s*[.)]\s*/.test(line)) {
       const extracted = extractChoicesFromBlock(line);
       if (extracted.foundChoiceCount >= 2) {
         if (extracted.questionText) {
@@ -565,11 +728,11 @@ function parseChoiceAnchoredQuestions(
 
     const cm = line.match(singleChoiceLineRegex);
     if (cm) {
-      const letter = (cm[1] || cm[2]).toUpperCase() as 'A' | 'B' | 'C' | 'D';
+      const letter = (cm[1] || cm[2] || cm[3]).toUpperCase() as 'A' | 'B' | 'C' | 'D';
       if (letter === 'A' && collectingChoices && currentChoices.A) {
         flushQuestion();
       }
-      const val = cm[3].trim();
+      const val = cm[4].trim();
       if (line.startsWith('*') || val.endsWith('*')) {
         currentAnswer = letter;
       }
@@ -582,12 +745,7 @@ function parseChoiceAnchoredQuestions(
       flushQuestion();
     }
     // Skip obvious exam title/header lines before question stems
-    if (
-      pendingStemLines.length === 0 &&
-      /^(republic of the philippines|department of education|barobo national high school|directions?:|name:|grade|section:|score:|date:|periodical|quarterly|term\s+\d)/i.test(
-        line
-      )
-    ) {
+    if (pendingStemLines.length === 0 && HEADER_SKIP_REGEX.test(line)) {
       continue;
     }
     pendingStemLines.push(line);
@@ -601,36 +759,408 @@ function parseChoiceAnchoredQuestions(
 }
 
 /**
- * Deterministic fast parser for Test Questionnaire text (.docx, .pdf, .txt, .md, Google Docs).
+ * Universal verbatim fallback parser for questionnaires without standard 1., 2., 3. / A-D markers
+ * (e.g., bullet lists, Roman numerals, blank-line-separated prompts, Identification, True/False,
+ * Fill-in-the-blank, Short Answer, Essay, or spreadsheet/table rows).
+ * Preserves the exact original content verbatim so valid uploads are always accepted.
  */
-export function parseQuestionnaireTextLocally(
-  rawText: string,
-  tosEntries: TOSEntry[] = []
+function parseUnnumberedBlocksVerbatim(
+  mainBody: string,
+  answerKeyMap: Map<number, 'A' | 'B' | 'C' | 'D'>,
+  itemCompetencyMap: Map<number, string>
 ): ExamQuestion[] {
-  if (!rawText || !rawText.trim()) return [];
+  const normalized = mainBody.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return [];
 
-  // 1. Detect an Answer Key block at the end (if present)
+  const isSubstantiveLine = (line: string): boolean => {
+    const clean = line.replace(/^[_•▪●◦–\-*\s]+/, '').trim();
+    if (clean.length < 4) return false;
+    if (/^[_\-=*#.\s]+$/.test(clean)) return false;
+    return !HEADER_SKIP_REGEX.test(clean);
+  };
+
+  // Strategy A: Split by blank lines into multi-line blocks (preserves multi-line items & choices)
+  const rawParagraphBlocks = normalized
+    .split(/\n{2,}/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+
+  let candidateBlocks: string[] = [];
+
+  if (rawParagraphBlocks.length >= 2) {
+    candidateBlocks = rawParagraphBlocks.filter((block) => {
+      const firstLine = block.split('\n')[0]?.trim() || '';
+      return isSubstantiveLine(firstLine) || block.includes('\n');
+    });
+  }
+
+  // Strategy B: Split by bullet symbols, Roman numerals, or individual non-header lines
+  if (candidateBlocks.length === 0) {
+    const lines = normalized
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const substantiveLines = lines.filter(isSubstantiveLine);
+    if (substantiveLines.length > 0) {
+      candidateBlocks = substantiveLines;
+    } else if (lines.length > 0) {
+      // Ultimate acceptance: keep original uploaded content verbatim as item(s)
+      candidateBlocks = [lines.join('\n')];
+    }
+  }
+
+  const questions: ExamQuestion[] = [];
+  for (let i = 0; i < candidateBlocks.length && questions.length < 250; i++) {
+    const rawBlock = candidateBlocks[i];
+    // Strip only leading decorative bullet / Roman numeral marker while keeping exact wording
+    const cleanedBlock = rawBlock
+      .replace(/^(?:[•▪●◦]|[-*]\s+|(?=[IVX]{1,4}[.)]\s+)[IVX]{1,4}[.)]\s+)/i, '')
+      .trim();
+    if (!cleanedBlock) continue;
+
+    // Extract inline Answer: X if present
+    let inlineAns: 'A' | 'B' | 'C' | 'D' | undefined;
+    const ansMatch = cleanedBlock.match(
+      /(?:^|\n|\s)(?:Answer|Ans|Correct\s*Answer|Key)\s*[:\-]\s*([A-D])\b/i
+    );
+    if (ansMatch) {
+      inlineAns = ansMatch[1].toUpperCase() as 'A' | 'B' | 'C' | 'D';
+    }
+    const blockWithoutAns = cleanedBlock
+      .replace(/(?:^|\n|\s)(?:Answer|Ans|Correct\s*Answer|Key)\s*[:\-]\s*[A-D][^\n]*/gi, '')
+      .trim();
+
+    // Support tab-separated spreadsheet/table rows: [No?, Question, A, B, C, D, Ans?]
+    const tabCols = blockWithoutAns
+      .split('\t')
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    let questionText = '';
+    let choices: { A: string; B: string; C: string; D: string } = {
+      A: '',
+      B: '',
+      C: '',
+      D: '',
+    };
+    let starredAnswer: 'A' | 'B' | 'C' | 'D' | undefined;
+
+    if (tabCols.length >= 3 && !blockWithoutAns.includes('\n')) {
+      const startsWithNum = /^\d{1,3}[.)]?$/.test(tabCols[0]);
+      const offset = startsWithNum ? 1 : 0;
+      questionText = preserveVerbatimMultiline(tabCols[offset] || blockWithoutAns);
+      choices = {
+        A: tabCols[offset + 1] || '',
+        B: tabCols[offset + 2] || '',
+        C: tabCols[offset + 3] || '',
+        D: tabCols[offset + 4] || '',
+      };
+      const maybeAns = (tabCols[offset + 5] || '').trim().toUpperCase();
+      if (['A', 'B', 'C', 'D'].includes(maybeAns) && !inlineAns) {
+        inlineAns = maybeAns as 'A' | 'B' | 'C' | 'D';
+      }
+    } else {
+      const extracted = extractChoicesFromBlock(blockWithoutAns);
+      questionText = extracted.questionText || preserveVerbatimMultiline(blockWithoutAns);
+      choices = extracted.choices;
+      starredAnswer = extracted.starredAnswer;
+    }
+
+    if (!questionText) continue;
+    const itemNum = questions.length + 1;
+    const detectedAnswer = inlineAns || starredAnswer || answerKeyMap.get(itemNum);
+    questions.push({
+      id: `q-local-${Date.now()}-${questions.length}`,
+      itemNumber: itemNum,
+      originalQuestionNumber: itemNum,
+      questionText,
+      choices,
+      correctAnswer: detectedAnswer || 'A',
+      answerVerified: Boolean(detectedAnswer),
+      verificationStatus: detectedAnswer ? 'approved' : 'needs_review',
+      competency: itemCompetencyMap.get(itemNum) || '',
+      rawSourceSnippet: rawBlock.slice(0, 600),
+    });
+  }
+
+  return questions;
+}
+
+export interface IntegratedDocumentSections {
+  tosText: string;
+  questionnaireText: string;
+  answerKeyText: string;
+  hasTosSection: boolean;
+  hasQuestionnaireSection: boolean;
+  hasAnswerKeySection: boolean;
+}
+
+const TOS_SECTION_HEADER_RE =
+  /^\s*(?:(?:PART|SECTION|ANNEX|APPENDIX)\s+[A-Z0-9IVX]+\s*[:.\-–—]\s*)?(?:TABLE\s+OF\s+SPECIFICATIONS?(?:\s*\(?\s*T\.?O\.?S\.?\s*\)?)?|T\.O\.S\.|BLUEPRINT\s+OF\s+TEST|TEST\s+SPECIFICATIONS?)\b/i;
+
+const TOS_TABLE_HEADER_LINE_RE =
+  /(?:learning\s+competenc|most\s+essential\s+learning|melc|competency\s+code).*(?:item\s+placement|no\.?\s*of\s*items?|remember|understand|weight|%)/i;
+
+const ANSWER_KEY_HEADER_RE =
+  /^\s*(?:(?:PART|SECTION|ANNEX|APPENDIX)\s+[A-Z0-9IVX]+\s*[:.\-–—]\s*)?(?:ANSWER\s*KEYS?|KEY\s*TO\s*CORRECTIONS?|CORRECTION\s*KEY|SCORING\s*KEY|ANSWERS?)\s*(?:[:.\-–—]|$)/i;
+
+const QUESTIONNAIRE_SECTION_HEADER_RE =
+  /^\s*(?:(?:TEST\s+QUESTIONNAIRE|QUESTIONNAIRE|PERIODICAL\s+(?:EXAM(?:INATION)?|TEST)|QUARTERLY\s+(?:EXAM(?:INATION)?|TEST)|SUMMATIVE\s+(?:EXAM(?:INATION)?|TEST)|DIAGNOSTIC\s+(?:EXAM(?:INATION)?|TEST)|LONG\s+QUIZ|ACHIEVEMENT\s+TEST|GENERAL\s+DIRECTIONS?|DIRECTIONS?\s*[:.\-]|INSTRUCTIONS?\s*[:.\-]|PART\s*I\b|TEST\s*I\b|I\.\s*(?:MULTIPLE\s+CHOICE|TRUE\s+OR\s+FALSE|IDENTIFICATION|MATCHING|DIRECTIONS?)))/i;
+
+const CHOICE_LINE_PROBE_RE =
+  /^\s*(?:\*?\s*)?(?:\([A-Da-d]\)|\[[A-Da-d]\]|[A-Da-d]\s*[.)])\s+\S/;
+
+const ANSWER_KEY_LINE_PROBE_RE =
+  /^\s*(?:(?:\(?\d{1,3}\)?\s*(?:[.):\-]\s*|\s+)(?:[A-Da-d]|True|False)\b)[\s,;|\t]*)+$/i;
+
+/**
+ * Splits an integrated DepEd exam document (containing any combination of
+ * Table of Specifications (TOS), Test Questionnaire, and Answer Key in any order)
+ * into cleanly isolated sections so each uploader extracts ONLY what belongs to it.
+ */
+export function splitIntegratedExamDocument(rawText: string): IntegratedDocumentSections {
+  const normalized = (rawText || '').replace(/\r\n/g, '\n');
+  if (!normalized.trim()) {
+    return {
+      tosText: '',
+      questionnaireText: '',
+      answerKeyText: '',
+      hasTosSection: false,
+      hasQuestionnaireSection: false,
+      hasAnswerKeySection: false,
+    };
+  }
+
+  const lines = normalized.split('\n');
+
+  type SectionMode = 'unknown' | 'tos' | 'questionnaire' | 'answer_key';
+  let mode: SectionMode = 'unknown';
+
+  const tosLines: string[] = [];
+  const questionnaireLines: string[] = [];
+  const answerKeyLines: string[] = [];
+  const unknownLines: string[] = [];
+
+  let sawTosHeader = false;
+  let sawQuestionnaireHeader = false;
+  let sawAnswerKeyHeader = false;
+
+  const looksLikeNumberedQuestionStart = (line: string): boolean =>
+    /^\s*(?:_{2,}\s*|\[\s*\]\s*|\(\s*\)\s*)?(?:(?:Q(?:uestion)?|Item|No\.?)\s*#?\s*)?(?:\(\d{1,3}\)|\[\d{1,3}\]|\d{1,3}\s*[.):\-])\s+\S/i.test(
+      line
+    );
+
+  const looksLikeTosTableRow = (line: string): boolean =>
+    /\t/.test(line) && (/\d+%/.test(line) || /\t\d{1,3}\s*[-–—]\s*\d{1,3}\s*$/.test(line));
+
+  const looksLikeChoiceAhead = (idx: number): boolean => {
+    for (let j = idx + 1; j < Math.min(lines.length, idx + 8); j++) {
+      const probe = lines[j].trim();
+      if (!probe) continue;
+      if (CHOICE_LINE_PROBE_RE.test(probe)) return true;
+      if (/\bA\s*[.)]\s+\S+.*\bB\s*[.)]\s+\S+/.test(probe)) return true;
+      // Stop scanning if another numbered item, Total row, or major section header intervenes
+      if (
+        looksLikeNumberedQuestionStart(probe) ||
+        QUESTIONNAIRE_SECTION_HEADER_RE.test(probe) ||
+        TOS_SECTION_HEADER_RE.test(probe) ||
+        ANSWER_KEY_HEADER_RE.test(probe) ||
+        /^total\b/i.test(probe)
+      ) {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  const looksLikeAnswerKeyAhead = (idx: number): boolean => {
+    let hits = 0;
+    for (let j = idx + 1; j < Math.min(lines.length, idx + 8); j++) {
+      const probe = lines[j].trim();
+      if (!probe) continue;
+      if (ANSWER_KEY_LINE_PROBE_RE.test(probe)) hits++;
+    }
+    return hits >= 1;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    // Detect explicit TOS section start
+    if (
+      trimmed &&
+      (TOS_SECTION_HEADER_RE.test(trimmed) ||
+        (mode !== 'tos' && TOS_TABLE_HEADER_LINE_RE.test(trimmed)))
+    ) {
+      mode = 'tos';
+      sawTosHeader = true;
+      tosLines.push(rawLine);
+      continue;
+    }
+
+    // Detect explicit Answer Key section start
+    if (
+      trimmed &&
+      ANSWER_KEY_HEADER_RE.test(trimmed) &&
+      trimmed.length <= 70 &&
+      (looksLikeAnswerKeyAhead(i) || i > Math.floor(lines.length * 0.25))
+    ) {
+      mode = 'answer_key';
+      sawAnswerKeyHeader = true;
+      answerKeyLines.push(rawLine);
+      continue;
+    }
+
+    // Detect transition from TOS or Answer Key back into Test Questionnaire
+    if (trimmed && mode !== 'questionnaire') {
+      const isExplicitQHeader =
+        QUESTIONNAIRE_SECTION_HEADER_RE.test(trimmed) &&
+        !TOS_SECTION_HEADER_RE.test(trimmed) &&
+        !TOS_TABLE_HEADER_LINE_RE.test(trimmed);
+
+      const isQuestionWithChoices =
+        looksLikeNumberedQuestionStart(trimmed) &&
+        !looksLikeTosTableRow(trimmed) &&
+        !ANSWER_KEY_LINE_PROBE_RE.test(trimmed) &&
+        (looksLikeChoiceAhead(i) ||
+          /\bA\s*[.)]\s+\S+.*\bB\s*[.)]\s+\S+/.test(trimmed));
+
+      if (isExplicitQHeader || isQuestionWithChoices) {
+        // Avoid premature switch on exam title printed inside the TOS cover block (e.g., "TABLE OF SPECIFICATIONS / FIRST QUARTER EXAMINATION")
+        if (
+          mode === 'tos' &&
+          isExplicitQHeader &&
+          !isQuestionWithChoices &&
+          !/^(?:directions?|general\s+directions?|instructions?|part\s*i\b|test\s*i\b|test\s+questionnaire|questionnaire)/i.test(
+            trimmed
+          ) &&
+          tosLines.filter((l) => l.trim().length > 0).length <= 6
+        ) {
+          tosLines.push(rawLine);
+          continue;
+        }
+        mode = 'questionnaire';
+        sawQuestionnaireHeader = true;
+        questionnaireLines.push(rawLine);
+        continue;
+      }
+    }
+
+    if (mode === 'tos') {
+      tosLines.push(rawLine);
+    } else if (mode === 'answer_key') {
+      answerKeyLines.push(rawLine);
+    } else if (mode === 'questionnaire') {
+      questionnaireLines.push(rawLine);
+    } else {
+      unknownLines.push(rawLine);
+    }
+  }
+
+  // If unknown header lines appeared before Questionnaire started (e.g., school header + title),
+  // prepend them to questionnaireText unless there was no questionnaire section at all.
+  const combinedQuestionnaire =
+    sawQuestionnaireHeader || (!sawTosHeader && !sawAnswerKeyHeader)
+      ? [...unknownLines, ...questionnaireLines].join('\n').trim()
+      : unknownLines.join('\n').trim();
+
+  return {
+    tosText: tosLines.join('\n').trim(),
+    questionnaireText: combinedQuestionnaire,
+    answerKeyText: answerKeyLines.join('\n').trim(),
+    hasTosSection: sawTosHeader && tosLines.join('').trim().length > 0,
+    hasQuestionnaireSection:
+      sawQuestionnaireHeader || (!sawTosHeader && combinedQuestionnaire.length > 0),
+    hasAnswerKeySection: sawAnswerKeyHeader && answerKeyLines.join('').trim().length > 0,
+  };
+}
+
+/**
+ * Extracts item-number -> answer-letter mappings from an Answer Key block or section.
+ * Supports single-column, multi-column ("1. A  26. C"), tab-separated tables,
+ * dash/colon formats ("1-A", "1: B"), and True/False keys ("1. True" -> A, "2. False" -> B).
+ */
+export function extractAnswerKeyMap(keyBlock: string): Map<number, 'A' | 'B' | 'C' | 'D'> {
   const answerKeyMap = new Map<number, 'A' | 'B' | 'C' | 'D'>();
-  let mainBody = rawText;
+  if (!keyBlock || !keyBlock.trim()) return answerKeyMap;
 
-  const keyHeaderMatch = rawText.match(
-    /(?:^|\n)\s*(?:ANSWER\s*KEY|KEY\s*TO\s*CORRECTION|ANSWERS)\s*:?\s*\n([\s\S]+)$/i
-  );
-  if (keyHeaderMatch && keyHeaderMatch.index !== undefined) {
-    mainBody = rawText.slice(0, keyHeaderMatch.index).trim();
-    const keyBlock = keyHeaderMatch[1];
-    const keyRegex = /(\d{1,3})\s*(?:[.):\-]\s*|\s+)([A-D])\b/gi;
-    let m: RegExpExecArray | null;
-    while ((m = keyRegex.exec(keyBlock)) !== null) {
-      const num = parseInt(m[1], 10);
-      const ans = m[2].toUpperCase() as 'A' | 'B' | 'C' | 'D';
+  // Match "1. A", "1) B", "(1) C", "[1] D", "1 - A", "1: B", "1\tA", "1 A", "1.A"
+  const letterRegex =
+    /(?:^|[\s,;|(\[])(?:\(?(\d{1,3})\)?\s*(?:[.):\-–—]\s*|\t+|\s+))([A-D])(?=$|[\s,;|)\].])/gi;
+  let m: RegExpExecArray | null;
+  while ((m = letterRegex.exec(keyBlock)) !== null) {
+    const num = parseInt(m[1], 10);
+    const ans = m[2].toUpperCase() as 'A' | 'B' | 'C' | 'D';
+    if (num >= 1 && num <= 250) {
       answerKeyMap.set(num, ans);
     }
   }
 
+  // Also support True/False answer keys if no A-D letters were matched for an item
+  const tfRegex = /(?:^|[\s,;|])(\d{1,3})\s*(?:[.):\-–—]\s*|\t+|\s+)(TRUE|FALSE)\b/gi;
+  while ((m = tfRegex.exec(keyBlock)) !== null) {
+    const num = parseInt(m[1], 10);
+    if (num >= 1 && num <= 250 && !answerKeyMap.has(num)) {
+      answerKeyMap.set(num, m[2].toUpperCase() === 'TRUE' ? 'A' : 'B');
+    }
+  }
+
+  return answerKeyMap;
+}
+
+export interface ParseQuestionnaireOptions {
+  /**
+   * When true (default), accepts unnumbered / bulleted / non-multiple-choice questionnaires
+   * verbatim so teachers never hit a false "No numbered questions detected" rejection.
+   * Pass false on initial PDF/DOCX probes so scanned/image-embedded files can trigger OCR first.
+   */
+  allowUnnumberedFallback?: boolean;
+}
+
+/**
+ * Deterministic fast parser for Test Questionnaire text (.docx, .pdf, .txt, .md, Google Docs).
+ * Automatically isolates the Questionnaire section and applies any integrated Answer Key,
+ * excluding any Table of Specifications (TOS) section so TOS rows never pollute questions.
+ */
+export function parseQuestionnaireTextLocally(
+  rawText: string,
+  tosEntries: TOSEntry[] = [],
+  options: ParseQuestionnaireOptions = {}
+): ExamQuestion[] {
+  const { allowUnnumberedFallback = true } = options;
+  if (!rawText || !rawText.trim()) return [];
+
+  // 1. Cleanly separate integrated TOS / Questionnaire / Answer Key sections
+  const split = splitIntegratedExamDocument(rawText);
+  let mainBody = split.questionnaireText || rawText;
+  const answerKeyMap = extractAnswerKeyMap(split.answerKeyText);
+
+  // Also check if an inline trailing Answer Key header exists inside mainBody
+  const trailingKeyMatch = mainBody.match(
+    /(?:^|\n)\s*(?:ANSWER\s*KEYS?|KEY\s*TO\s*CORRECTIONS?|CORRECTION\s*KEY|ANSWERS)\s*:?\s*\n([\s\S]+)$/i
+  );
+  if (trailingKeyMatch && trailingKeyMatch.index !== undefined) {
+    mainBody = mainBody.slice(0, trailingKeyMatch.index).trim();
+    const extraKeys = extractAnswerKeyMap(trailingKeyMatch[1]);
+    extraKeys.forEach((ans, num) => {
+      if (!answerKeyMap.has(num)) answerKeyMap.set(num, ans);
+    });
+  }
+
+  // If the uploaded document had an embedded TOS and no external TOS was provided,
+  // use the embedded TOS purely to tag competencies on the extracted questions
+  const effectiveTos =
+    tosEntries.length > 0
+      ? tosEntries
+      : split.hasTosSection
+      ? parseTOSTextLocally(split.tosText, { allowFallback: false })
+      : [];
+
   // Build itemNumber -> competency lookup from TOS
   const itemCompetencyMap = new Map<number, string>();
-  for (const entry of tosEntries) {
+  for (const entry of effectiveTos) {
     const label = entry.competencyCode
       ? `${entry.competencyCode}: ${entry.competency}`
       : entry.competency;
@@ -639,106 +1169,156 @@ export function parseQuestionnaireTextLocally(
     }
   }
 
-  // 2. Split into numbered question blocks: "1. ...", "1) ...", "(1) ...", "1: ...", "1\t...", "Q1. ...", "Item 1:"
-  const normalized = mainBody.replace(/\r\n/g, '\n');
-  const startMatches: Array<{ index: number; itemNum: number; headerLen: number }> = [];
-  const itemStartRegex =
-    /(?:^|\n)[ \t]*(?:(?:Q(?:uestion)?|Item|No\.?)\s*#?\s*)?(?:\((\d{1,3})\)\s+|(\d{1,3})(?:[.):\-]\s+|\t+|[.)](?=[A-Z"'(\d])))/gi;
-  let sm: RegExpExecArray | null;
-  while ((sm = itemStartRegex.exec(normalized)) !== null) {
-    const num = parseInt(sm[1] || sm[2], 10);
-    if (num >= 1 && num <= 250) {
-      startMatches.push({
-        index: sm.index,
-        itemNum: num,
-        headerLen: sm[0].length,
+  const runPassesOnText = (bodyText: string, useUnnumberedFallback: boolean): ExamQuestion[] => {
+    const normalized = bodyText.replace(/\r\n/g, '\n');
+    const startMatches: Array<{ index: number; itemNum: number; headerLen: number }> = [];
+    const itemStartRegex =
+      /(?:^|\n)[ \t]*(?:_{2,}[ \t]*|\[\s*\][ \t]*|\(\s*\)[ \t]*|[•▪●◦–\-][ \t]*)?(?:(?:Q(?:uestion)?|Item|No\.?)\s*#?\s*)?(?:\((\d{1,3})\)\s*|\[(\d{1,3})\]\s*|(\d{1,3})(?:\s*[.):\-]\s+|\t+|\s*[.)](?=[A-Za-z"'(\u201C\u2018\d])))/gi;
+    let sm: RegExpExecArray | null;
+    while ((sm = itemStartRegex.exec(normalized)) !== null) {
+      const num = parseInt(sm[1] || sm[2] || sm[3], 10);
+      if (num >= 1 && num <= 250) {
+        startMatches.push({
+          index: sm.index,
+          itemNum: num,
+          headerLen: sm[0].length,
+        });
+      }
+    }
+
+    const questions: ExamQuestion[] = [];
+    const seenItemNumbers = new Set<number>();
+
+    for (let i = 0; i < startMatches.length; i++) {
+      const current = startMatches[i];
+      if (seenItemNumbers.has(current.itemNum)) continue;
+
+      const blockStart = current.index + current.headerLen;
+      const blockEnd = i + 1 < startMatches.length ? startMatches[i + 1].index : normalized.length;
+      const block = normalized.slice(blockStart, blockEnd).trim();
+      if (!block || block.length < 2) continue;
+
+      // Skip bare answer-key-only lines like "A" or "B" that accidentally remained
+      if (/^[A-D]$/i.test(block)) continue;
+
+      // Extract inline Answer: X if present
+      let inlineAns: 'A' | 'B' | 'C' | 'D' | undefined;
+      const ansMatch = block.match(
+        /(?:^|\n|\s)(?:Answer|Ans|Correct\s*Answer|Key)\s*[:\-]\s*([A-D])\b/i
+      );
+      if (ansMatch) {
+        inlineAns = ansMatch[1].toUpperCase() as 'A' | 'B' | 'C' | 'D';
+      }
+      const blockWithoutAns = block
+        .replace(
+          /(?:^|\n|\s)(?:Answer|Ans|Correct\s*Answer|Key)\s*[:\-]\s*[A-D][^\n]*/gi,
+          ''
+        )
+        .trim();
+
+      const extracted = extractChoicesFromBlock(blockWithoutAns);
+      if (!extracted.questionText) continue;
+
+      seenItemNumbers.add(current.itemNum);
+      const detectedAnswer =
+        inlineAns || extracted.starredAnswer || answerKeyMap.get(current.itemNum);
+      const rawOriginalSlice = normalized
+        .slice(current.index, blockEnd)
+        .trim()
+        .slice(0, 600);
+      questions.push({
+        id: `q-local-${Date.now()}-${questions.length}`,
+        itemNumber: current.itemNum,
+        originalQuestionNumber: current.itemNum,
+        questionText: extracted.questionText,
+        choices: extracted.choices,
+        correctAnswer: detectedAnswer || 'A',
+        answerVerified: Boolean(detectedAnswer),
+        verificationStatus: detectedAnswer ? 'approved' : 'needs_review',
+        competency: itemCompetencyMap.get(current.itemNum) || '',
+        rawSourceSnippet: rawOriginalSlice,
       });
     }
-  }
 
-  const questions: ExamQuestion[] = [];
-  const seenItemNumbers = new Set<number>();
-
-  for (let i = 0; i < startMatches.length; i++) {
-    const current = startMatches[i];
-    if (seenItemNumbers.has(current.itemNum)) continue;
-
-    const blockStart = current.index + current.headerLen;
-    const blockEnd = i + 1 < startMatches.length ? startMatches[i + 1].index : normalized.length;
-    const block = normalized.slice(blockStart, blockEnd).trim();
-    if (!block || block.length < 3) continue;
-
-    // Extract inline Answer: X if present
-    let inlineAns: 'A' | 'B' | 'C' | 'D' | undefined;
-    const ansMatch = block.match(
-      /(?:^|\n|\s)(?:Answer|Ans|Correct\s*Answer|Key)\s*[:\-]\s*([A-D])\b/i
+    const hasNumberedChoices = questions.some(
+      (q) => Boolean(q.choices.A.trim()) && Boolean(q.choices.B.trim())
     );
-    if (ansMatch) {
-      inlineAns = ansMatch[1].toUpperCase() as 'A' | 'B' | 'C' | 'D';
+    if (questions.length > 0 && hasNumberedChoices) {
+      return questions.sort((a, b) => a.itemNumber - b.itemNumber);
     }
-    const blockWithoutAns = block
-      .replace(
-        /(?:^|\n|\s)(?:Answer|Ans|Correct\s*Answer|Key)\s*[:\-]\s*[A-D][^\n]*/gi,
-        ''
-      )
-      .trim();
 
-    const extracted = extractChoicesFromBlock(blockWithoutAns);
-    if (!extracted.questionText) continue;
+    // Secondary choice-anchored pass (handles unnumbered Word/PDF/Google Docs with A/B/C/D options)
+    const anchored = parseChoiceAnchoredQuestions(
+      normalized,
+      answerKeyMap,
+      itemCompetencyMap
+    );
+    if (anchored.length > 0 && anchored.length >= questions.length) {
+      return anchored;
+    }
 
-    seenItemNumbers.add(current.itemNum);
-    const detectedAnswer =
-      inlineAns || extracted.starredAnswer || answerKeyMap.get(current.itemNum);
-    const rawOriginalSlice = normalized
-      .slice(current.index, blockEnd)
-      .trim()
-      .slice(0, 600);
-    questions.push({
-      id: `q-local-${Date.now()}-${questions.length}`,
-      itemNumber: current.itemNum,
-      originalQuestionNumber: current.itemNum,
-      questionText: extracted.questionText,
-      choices: extracted.choices,
-      correctAnswer: detectedAnswer || 'A',
-      answerVerified: Boolean(detectedAnswer),
-      verificationStatus: detectedAnswer ? 'approved' : 'needs_review',
-      competency: itemCompetencyMap.get(current.itemNum) || '',
-      rawSourceSnippet: rawOriginalSlice,
-    });
+    if (questions.length > 0) {
+      return questions.sort((a, b) => a.itemNumber - b.itemNumber);
+    }
+
+    // Tertiary & Ultimate Verbatim Fallback (unnumbered / bulleted / non-multiple-choice documents)
+    if (useUnnumberedFallback) {
+      return parseUnnumberedBlocksVerbatim(normalized, answerKeyMap, itemCompetencyMap);
+    }
+
+    return [];
+  };
+
+  const primary = runPassesOnText(mainBody, false);
+  if (primary.length > 0) return primary;
+
+  // If the splitter isolated an empty questionnaire section (e.g. non-standard heading),
+  // retry on rawText minus the answer key before running unnumbered fallback
+  if (mainBody !== rawText) {
+    const rawWithoutKey = split.hasAnswerKeySection
+      ? rawText.replace(split.answerKeyText, '').trim()
+      : rawText;
+    const secondary = runPassesOnText(rawWithoutKey, false);
+    if (secondary.length > 0) return secondary;
   }
 
-  const hasNumberedChoices = questions.some(
-    (q) => Boolean(q.choices.A.trim()) && Boolean(q.choices.B.trim())
-  );
-  if (questions.length > 0 && hasNumberedChoices) {
-    return questions.sort((a, b) => a.itemNumber - b.itemNumber);
+  if (allowUnnumberedFallback) {
+    return runPassesOnText(mainBody || rawText, true);
   }
 
-  // Secondary choice-anchored pass (handles unnumbered Word/PDF/Google Docs with A/B/C/D options)
-  const anchored = parseChoiceAnchoredQuestions(
-    normalized,
-    answerKeyMap,
-    itemCompetencyMap
-  );
-  if (anchored.length > 0 && anchored.length >= questions.length) {
-    return anchored;
-  }
+  return [];
+}
 
-  return questions.sort((a, b) => a.itemNumber - b.itemNumber);
+export interface ParseTOSOptions {
+  /**
+   * When true (default), guarantees that readable TOS or integrated documents are accepted
+   * cleanly without error by deriving item placements from item counts or competency clusters.
+   */
+  allowFallback?: boolean;
 }
 
 /**
  * Deterministic fast parser for Table of Specifications (TOS) text (.docx, .pdf, .txt, .md, Google Docs/Sheets).
+ * When given an integrated document (Questionnaire + TOS + Answer Key), automatically isolates
+ * and extracts ONLY the TOS section.
  */
-export function parseTOSTextLocally(rawText: string): TOSEntry[] {
+export function parseTOSTextLocally(
+  rawText: string,
+  options: ParseTOSOptions = {}
+): TOSEntry[] {
+  const { allowFallback = true } = options;
   if (!rawText || !rawText.trim()) return [];
-  const lines = rawText
+
+  // 1. Isolate ONLY the TOS section if the uploaded file is an integrated Questionnaire + TOS + Answer Key doc
+  const split = splitIntegratedExamDocument(rawText);
+  const targetText = split.hasTosSection ? split.tosText : rawText;
+
+  const rawLines = targetText
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map((l) => l.trim())
-    .filter((l) => l.length > 4);
+    .filter((l) => l.length > 2);
 
-  const entries: TOSEntry[] = [];
   const cognitiveWords = [
     'Remembering',
     'Understanding',
@@ -748,19 +1328,61 @@ export function parseTOSTextLocally(rawText: string): TOSEntry[] {
     'Creating',
   ];
 
-  const codePattern = /\b([A-Z]{2,6}\d{0,2}(?:\/\d{2})?[A-Z]{0,4}-[IVX]{1,4}[a-z]?-[a-z0-9-]+)\b/;
+  const codePattern = /\b([A-Z]{1,6}\d{0,2}(?:\/\d{2})?[A-Z]{0,4}-[IVX]{1,4}[a-z]?(?:-[a-z0-9]+)+)\b/;
 
-  for (const line of lines) {
-    // Skip obvious table header lines
-    if (
-      /^(learning\s+competenc|objectives?|topics?|total|no\.?\s+of|item\s+placement|table\s+of\s+specifications|republic of the philippines|department of education)/i.test(
-        line
-      )
-    ) {
+  const isTosSkipLine = (line: string): boolean =>
+    /^(learning\s+competenc|most\s+essential|objectives?|topics?|content\s+standard|performance\s+standard|total\b|grand\s+total|sub-?total|no\.?\s+of|number\s+of|item\s+placement|table\s+of\s+specifications?|t\.o\.s\.|republic of the philippines|department of education|region\s+[ivx0-9]|division of|schools division|barobo national high school|prepared\s+by|checked\s+by|noted\s+by|approved\s+by|cognitive\s+process|remembering\s+understanding|easy\s+average|percentage|weight|days\s+taught|hours\s+taught|s\.?y\.?\s*\d{4}|quarter\s+\d|first\s+quarter|second\s+quarter|third\s+quarter|fourth\s+quarter|answer\s*key|key\s*to\s*correction)/i.test(
+      line
+    );
+
+  // Skip lines that obviously belong to exam choices or answer keys when scanning non-headed docs
+  const isQuestionChoiceOrKeyLine = (line: string): boolean =>
+    CHOICE_LINE_PROBE_RE.test(line) ||
+    ANSWER_KEY_LINE_PROBE_RE.test(line) ||
+    /\bA\s*[.)]\s+\S+.*\bB\s*[.)]\s+\S+/.test(line);
+
+  const entries: TOSEntry[] = [];
+  const countBasedCandidates: Array<{
+    competencyCode: string;
+    competency: string;
+    itemCount: number;
+    cognitiveLevel: string;
+  }> = [];
+  const bareCompetencies: Array<{
+    competencyCode: string;
+    competency: string;
+    cognitiveLevel: string;
+  }> = [];
+
+  // Merge multi-line wrapped competency descriptions with their following numeric/item-placement line
+  const mergedLines: string[] = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const cur = rawLines[i];
+    if (isTosSkipLine(cur) || (!split.hasTosSection && isQuestionChoiceOrKeyLine(cur))) {
+      continue;
+    }
+    const next = rawLines[i + 1];
+    const curHasNumbers = /\d/.test(cur);
+    const nextIsNumericTail =
+      next &&
+      !isTosSkipLine(next) &&
+      (/^[\d\s%,.\-–—;&()]+$/.test(next) ||
+        /^(?:items?\s*#?\s*[:\-]?\s*)?\d{1,3}\s*[-–—,]\s*\d{1,3}/i.test(next));
+    if (!curHasNumbers && nextIsNumericTail) {
+      mergedLines.push(`${cur}\t${next}`);
+      i += 1;
+    } else {
+      mergedLines.push(cur);
+    }
+  }
+
+  for (const line of mergedLines) {
+    if (line.length <= 4) continue;
+    // Skip lines that look like full interrogative test questions when no explicit TOS header existed
+    if (!split.hasTosSection && /^\d{1,3}\s*[.)]\s+.+\?$/.test(line)) {
       continue;
     }
 
-    // Prefer tab-delimited or pipe-delimited rows (from DOCX/PDF/Sheet tables)
     const cells = line
       .split(/\t+|\s*\|\s*/)
       .map((c) => c.trim())
@@ -769,6 +1391,7 @@ export function parseTOSTextLocally(rawText: string): TOSEntry[] {
     let competency = '';
     let competencyCode = '';
     let itemNumbers: number[] = [];
+    let detectedCount = 0;
     let cognitiveLevel = 'Understanding';
 
     for (const cog of cognitiveWords) {
@@ -784,12 +1407,14 @@ export function parseTOSTextLocally(rawText: string): TOSEntry[] {
     }
 
     if (cells.length >= 2) {
-      const textCells = cells.filter((c) => /[a-zA-Z]{4,}/.test(c));
+      const textCells = cells.filter(
+        (c) => /[a-zA-Z]{4,}/.test(c) && !cognitiveWords.some((w) => w.toLowerCase() === c.toLowerCase())
+      );
       competency = textCells.sort((a, b) => b.length - a.length)[0] || '';
 
       const candidateItemNums = new Set<number>();
       for (const cell of cells) {
-        if (cell === competency) continue;
+        if (cell === competency || cell === competencyCode) continue;
         if (cell.includes('%')) continue;
         if (
           /^\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*[,;&]\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*$/.test(cell) ||
@@ -801,46 +1426,172 @@ export function parseTOSTextLocally(rawText: string): TOSEntry[] {
         }
       }
 
-      // If no range/comma cell found, inspect trailing numeric cell(s) after a percentage cell (DepEd TOS layout)
+      // Inspect trailing numeric cell(s) after a percentage cell (classic DepEd TOS layout)
       if (candidateItemNums.size === 0) {
         const pctIdx = cells.findIndex((c) => c.includes('%'));
-        const tailCells = pctIdx >= 0 ? cells.slice(pctIdx + 1) : cells.slice(-1);
+        const tailCells = pctIdx >= 0 ? cells.slice(pctIdx + 1) : cells.slice(-2);
         for (const tc of tailCells) {
-          if (/^\d{1,3}(?:\s*[-–—,;&\s]\s*\d{1,3})*$/.test(tc)) {
+          if (/^\d{1,3}\s*(?:[-–—,;&]\s*\d{1,3})+$/.test(tc)) {
             for (const n of expandItemPlacementSpec(tc)) {
               candidateItemNums.add(n);
             }
+          }
+        }
+        // If still no range/list, inspect single-item placement or item count in numeric tail cells
+        if (candidateItemNums.size === 0) {
+          const singleNums = tailCells
+            .map((tc) => (/^\d{1,3}$/.test(tc) ? parseInt(tc, 10) : 0))
+            .filter((n) => n > 0 && n <= 200);
+          if (singleNums.length >= 2) {
+            // Usually [No. of Items, Single Item Placement] or multiple cognitive item numbers
+            const lastNum = singleNums[singleNums.length - 1];
+            const firstNum = singleNums[0];
+            if (firstNum === 1 && lastNum >= 1) {
+              candidateItemNums.add(lastNum);
+            } else {
+              detectedCount = firstNum;
+            }
+          } else if (singleNums.length === 1) {
+            detectedCount = singleNums[0];
           }
         }
       }
 
       itemNumbers = Array.from(candidateItemNums).sort((a, b) => a - b);
     } else {
-      const itemsMatch = line.match(
-        /(?:items?\s*#?\s*[:\-]?\s*|\|\s*|\(\s*)(\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*,\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*|\d{1,3}(?:\s*,\s*\d{1,3})+)\s*\)?/i
-      );
-      if (itemsMatch) {
+      // Space-separated row (common in PDF text extraction of TOS tables!)
+      // Pattern A: Explicit "Items 1-5", "(1-5)", "| 1-5", or trailing range/list like "1-5", "1, 2, 3"
+      const itemsMatch =
+        line.match(
+          /(?:items?\s*#?\s*[:\-]?\s*|\|\s*|\(\s*)(\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*[,;&]\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*|\d{1,3}(?:\s*[,;&]\s*\d{1,3})+)\s*\)?/i
+        ) ||
+        line.match(
+          /\s+(\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*[,;&]\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*|\d{1,3}(?:\s*,\s*\d{1,3})+)\s*$/
+        );
+      if (itemsMatch && itemsMatch.index !== undefined) {
         itemNumbers = expandItemPlacementSpec(itemsMatch[1]);
-        competency = line.slice(0, itemsMatch.index).replace(/[|\-:]+$/, '').trim();
+        competency = line
+          .slice(0, itemsMatch.index)
+          .replace(/(?:\s+\d+(?:\.\d+)?%?){1,6}\s*$/, '')
+          .replace(/[|\-:]+$/, '')
+          .trim();
+      } else {
+        // Pattern B: Space-separated DepEd TOS row ending with "Days  Percent%  NoOfItems" (e.g. "Explain cells 4 10% 5")
+        const pctCountMatch = line.match(
+          /^(.{8,}?)\s+(?:\d+\s+)?\d+(?:\.\d+)?%\s+(\d{1,3})(?:\s+(\d{1,3}(?:\s*[-–—,]\s*\d{1,3})*))?\s*$/
+        );
+        if (pctCountMatch) {
+          competency = pctCountMatch[1].trim();
+          const numItems = parseInt(pctCountMatch[2], 10);
+          if (pctCountMatch[3]) {
+            itemNumbers = expandItemPlacementSpec(pctCountMatch[3]);
+          } else if (numItems > 0 && numItems <= 100) {
+            detectedCount = numItems;
+          }
+        } else if (split.hasTosSection && /[a-zA-Z]{6,}/.test(line)) {
+          competency = line
+            .replace(/^\d{1,2}\s*[.)]\s*/, '')
+            .replace(/(?:\s+\d+(?:\.\d+)?%?){1,6}\s*$/, '')
+            .trim();
+        }
       }
     }
 
+    // Strip leading row index like "1. " on TOS competencies
+    competency = competency.replace(/^\d{1,2}\s*[.)]\s+/, '').trim();
     if (competencyCode && competency.startsWith(competencyCode)) {
       competency = competency.slice(competencyCode.length).replace(/^[\s:\-–—]+/, '').trim();
     }
 
-    if (competency.length >= 6 && itemNumbers.length > 0) {
-      entries.push({
-        id: `tos-local-${Date.now()}-${entries.length}`,
-        competencyCode,
-        competency,
-        itemNumbers,
-        cognitiveLevel,
-      });
+    if (competency.length >= 5) {
+      if (itemNumbers.length > 0) {
+        entries.push({
+          id: `tos-local-${Date.now()}-${entries.length}`,
+          competencyCode,
+          competency,
+          itemNumbers,
+          cognitiveLevel,
+        });
+      } else if (detectedCount > 0 && detectedCount <= 100) {
+        countBasedCandidates.push({
+          competencyCode,
+          competency,
+          itemCount: detectedCount,
+          cognitiveLevel,
+        });
+      } else if (split.hasTosSection && competency.length >= 10) {
+        bareCompetencies.push({
+          competencyCode,
+          competency,
+          cognitiveLevel,
+        });
+      }
     }
   }
 
-  return entries;
+  if (entries.length > 0) {
+    return entries;
+  }
+
+  // 2. Count-based TOS rows (competencies had "No. of Items" without explicit "1-5" placement) -> sequentially assign 1..N
+  if (countBasedCandidates.length > 0) {
+    let cursor = 1;
+    return countBasedCandidates.map((cand, idx) => {
+      const nums: number[] = [];
+      for (let k = 0; k < cand.itemCount; k++) {
+        nums.push(cursor++);
+      }
+      return {
+        id: `tos-local-${Date.now()}-${idx}`,
+        competencyCode: cand.competencyCode || `LC-${idx + 1}`,
+        competency: cand.competency,
+        itemNumbers: nums,
+        cognitiveLevel: cand.cognitiveLevel,
+      };
+    });
+  }
+
+  if (!allowFallback) {
+    return [];
+  }
+
+  // 3. Fallback A: TOS section listed bare competencies without explicit numbers
+  if (bareCompetencies.length > 0) {
+    // Check if the integrated document also has questions so we know the total item count to distribute cleanly
+    const embeddedQs = split.hasQuestionnaireSection
+      ? parseQuestionnaireTextLocally(split.questionnaireText, [], {
+          allowUnnumberedFallback: false,
+        })
+      : [];
+    const totalItems = embeddedQs.length > 0 ? embeddedQs.length : bareCompetencies.length * 5;
+    const perComp = Math.max(1, Math.floor(totalItems / bareCompetencies.length));
+    let cursor = 1;
+    return bareCompetencies.slice(0, 40).map((cand, idx) => {
+      const isLast = idx === Math.min(bareCompetencies.length, 40) - 1;
+      const end = isLast ? Math.max(cursor, totalItems) : Math.min(totalItems, cursor + perComp - 1);
+      const nums: number[] = [];
+      for (let n = cursor; n <= end; n++) nums.push(n);
+      if (nums.length === 0) nums.push(cursor);
+      cursor = end + 1;
+      return {
+        id: `tos-local-${Date.now()}-${idx}`,
+        competencyCode: cand.competencyCode || `LC-${idx + 1}`,
+        competency: cand.competency,
+        itemNumbers: nums,
+        cognitiveLevel: cand.cognitiveLevel,
+      };
+    });
+  }
+
+  // 4. Fallback B: Integrated document had a Questionnaire (no formatted TOS table) -> generate TOS clusters ONLY
+  const fallbackQuestions = parseQuestionnaireTextLocally(rawText, [], {
+    allowUnnumberedFallback: true,
+  });
+  if (fallbackQuestions.length > 0) {
+    return buildTOSEntriesFromQuestions(fallbackQuestions);
+  }
+
+  return [];
 }
 
 /**

@@ -18,7 +18,7 @@ interface PortalBannerManagerModalProps {
   banner: PortalBannerConfig | null;
   schoolName: string;
   onClose: () => void;
-  onBannerChange: (nextBanner: PortalBannerConfig | null) => void;
+  onBannerChange: (nextBanner: PortalBannerConfig | null, bannerBase64?: string) => void;
 }
 
 const TARGET_WIDTH = 2210;
@@ -100,17 +100,18 @@ export const PortalBannerManagerModal: React.FC<PortalBannerManagerModalProps> =
       });
       const data = (await res.json().catch(() => ({}))) as {
         banner?: PortalBannerConfig;
+        bannerBase64?: string;
         error?: string;
       };
       if (!res.ok || !data.banner) {
         throw new Error(data.error || 'Failed to upload GIF banner.');
       }
-      onBannerChange(data.banner);
+      onBannerChange(data.banner, data.bannerBase64 || fileBase64);
       const dimNote =
         data.banner.width && data.banner.height
           ? ` (${data.banner.width} × ${data.banner.height} px)`
           : '';
-      setSuccessMsg(`Portal GIF banner uploaded successfully${dimNote}. Now live for Admin, Teacher, and Student accounts.`);
+      setSuccessMsg(`Portal GIF banner uploaded & auto-synced to Cloud${dimNote}. Now live for Preview and Live Published.`);
       setConfirmDelete(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to upload GIF banner.');
@@ -147,17 +148,18 @@ export const PortalBannerManagerModal: React.FC<PortalBannerManagerModalProps> =
       });
       const data = (await res.json().catch(() => ({}))) as {
         banner?: PortalBannerConfig;
+        bannerBase64?: string;
         error?: string;
       };
       if (!res.ok || !data.banner) {
         throw new Error(data.error || 'Could not load GIF banner from that Google link.');
       }
-      onBannerChange(data.banner);
+      onBannerChange(data.banner, data.bannerBase64);
       const dimNote =
         data.banner.width && data.banner.height
           ? ` (${data.banner.width} × ${data.banner.height} px)`
           : '';
-      setSuccessMsg(`Portal GIF banner loaded from Google link${dimNote}. Now live for Admin, Teacher, and Student accounts.`);
+      setSuccessMsg(`Portal GIF banner loaded & auto-synced to Cloud${dimNote}. Now live for Preview and Live Published.`);
       setConfirmDelete(false);
     } catch (err) {
       setErrorMsg(

@@ -43,6 +43,7 @@ import {
 } from '../utils/calculations';
 import {
   alignQuestionsWithTOS,
+  extractDocxEmbeddedImages,
   extractDocxTextFromBuffer,
   extractExamHeaderMetadata,
   extractTextFromLocalFile,
@@ -50,6 +51,7 @@ import {
   parseQuestionnaireTextLocally,
   parseTOSTextLocally,
   safeParseJsonResponse,
+  splitIntegratedExamDocument,
   validateExtractedQuestions,
 } from '../utils/documentParsers';
 import {
@@ -189,11 +191,21 @@ function classifyDocumentBuffer(
     bytes[1] === 0xcf &&
     bytes[2] === 0x11 &&
     bytes[3] === 0xe0;
-  if (isOle && (lowerName.endsWith('.doc') || lowerMime === 'application/msword')) {
-    return 'doc';
+  if (isOle) {
+    const oleProbe = new TextDecoder('latin1').decode(
+      bytes.subarray(0, Math.min(bytes.length, 131072))
+    );
+    if (
+      lowerName.endsWith('.doc') ||
+      lowerMime === 'application/msword' ||
+      oleProbe.includes('WordDocument') ||
+      oleProbe.includes('W\x00o\x00r\x00d\x00D\x00o\x00c')
+    ) {
+      return 'doc';
+    }
+    return 'xlsx';
   }
   if (
-    isOle ||
     lowerName.endsWith('.xlsx') ||
     lowerName.endsWith('.xls') ||
     lowerMime.includes('spreadsheet') ||
@@ -234,6 +246,13 @@ interface StreamResult<T> {
   errorText: string;
 }
 
+function hasSubstantiveReadableText(text: string): boolean {
+  const trimmed = (text || '').trim();
+  if (trimmed.length < 80) return false;
+  const words = trimmed.match(/[A-Za-z]{2,}/g);
+  return Boolean(words && words.length >= 12);
+}
+
 interface ExtractedQuestionnairePayload {
   questions: ExamQuestion[];
   resolvedName: string;
@@ -242,6 +261,7 @@ interface ExtractedQuestionnairePayload {
   examInstructions: string;
   rawExtractedText: string;
   sourceFingerprint?: string;
+  embeddedTosEntries?: TOSEntry[];
 }
 
 interface ExtractedTosPayload {
@@ -763,7 +783,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     };
   };
 
-  // ==================== HYBRID TOS EXTRACTOR (DETERMINISTIC FIRST -> STRICT SCANNED OCR FALLBACK) ====================
+  // ==================== HYBRID TOS EXTRACTOR (INSTANT DETERMINISTIC FIRST -> ONLY TOS SECTION) ====================
   const extractTosBuffer = async (params: {
     buffer: ArrayBuffer;
     fileBase64?: string;
@@ -788,16 +808,16 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     let extractedText = '';
     let extractionMode: 'deterministic' | 'ocr_vision' = 'deterministic';
 
-    // 1. Deterministic-first browser extraction
+    // 1. Instant deterministic browser extraction (isolates ONLY the TOS from integrated files)
     if (fileKind === 'xlsx') {
       onProgress({ message: 'Reading TOS spreadsheet verbatim...', count: 0 });
       entries = parseTOSSpreadsheetBuffer(buffer);
-      if (entries.length === 0) extractedText = extractSpreadsheetAsText(buffer);
+      if (entries.length === 0) extractedText = extractSpreadsheetAsText(buffer, 'tos');
     } else if (fileKind === 'docx') {
       onProgress({ message: 'Reading Word TOS table verbatim...', count: 0 });
       extractedText = await extractDocxTextFromBuffer(buffer).catch(() => '');
     } else if (fileKind === 'pdf') {
-      onProgress({ message: 'Checking PDF for selectable TOS text...', count: 0 });
+      onProgress({ message: 'Reading PDF TOS text...', count: 0 });
       extractedText = await extractPdfTextInBrowser(buffer).catch(() => '');
     } else if (fileKind === 'text') {
       extractedText = new TextDecoder('utf-8').decode(new Uint8Array(buffer)).trim();
@@ -807,92 +827,145 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     }
 
     if (entries.length === 0 && extractedText) {
-      entries = parseTOSTextLocally(extractedText);
+      entries = parseTOSTextLocally(extractedText, { allowFallback: false });
     }
 
-    // 2. Scanned PDF page rasterization -> Strict Verbatim OCR fallback
-    if (entries.length === 0 && fileKind === 'pdf' && !extractedText.trim() && backendAvailable) {
-      onProgress({
-        message: 'Scanned TOS PDF detected — preparing pages for strict verbatim OCR...',
-        count: 0,
-      });
-      const rendered = await renderPdfPagesToJpegChunks(buffer, {
-        pagesPerChunk: 4,
-        maxPages: 8,
-        onPageRendered: (done, total) =>
-          onProgress({ message: `Rendering scanned TOS page ${done} of ${total}...`, count: 0 }),
-      });
-      const allImages = rendered.chunks.flatMap((c) => c.images).slice(0, 8);
-      const res = await fetch('/api/parse-tos', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          inlineImages: allImages,
-          fileName: resolvedName,
-          subjectHeader,
-          stream: true,
-        }),
-      });
-      const parsed = await consumeExtractionStream<{
-        entries?: TOSEntry[];
-        fileName?: string;
-        error?: string;
-      }>(res, onProgress);
-      if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
-        entries = parsed.data.entries;
-        resolvedName = parsed.data.fileName || resolvedName;
-        extractionMode = 'ocr_vision';
-      } else if (parsed.data?.error || parsed.errorText) {
-        throw new Error(parsed.data?.error || parsed.errorText);
+    const hasReadableText = hasSubstantiveReadableText(extractedText);
+
+    // 2. Truly scanned / image-only PDF -> Fast Verbatim OCR fallback (never runs on text-based PDFs)
+    if (entries.length === 0 && fileKind === 'pdf' && !hasReadableText && backendAvailable) {
+      try {
+        onProgress({
+          message: 'Scanned TOS PDF detected — running verbatim OCR...',
+          count: 0,
+        });
+        const rendered = await renderPdfPagesToJpegChunks(buffer, {
+          pagesPerChunk: 4,
+          maxPages: 6,
+          onPageRendered: (done, total) =>
+            onProgress({ message: `Rendering scanned TOS page ${done} of ${total}...`, count: 0 }),
+        });
+        const allImages = rendered.chunks.flatMap((c) => c.images).slice(0, 6);
+        const res = await fetch('/api/parse-tos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            inlineImages: allImages,
+            fileName: resolvedName,
+            subjectHeader,
+            stream: true,
+          }),
+        });
+        const parsed = await consumeExtractionStream<{
+          entries?: TOSEntry[];
+          fileName?: string;
+          error?: string;
+        }>(res, onProgress);
+        if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
+          entries = parsed.data.entries;
+          resolvedName = parsed.data.fileName || resolvedName;
+          extractionMode = 'ocr_vision';
+        }
+      } catch {
+        // Fall through to deterministic fallback below
       }
     }
 
-    // 3. Server-side extraction for legacy .doc, JPG/PNG scans, or fallback text
+    // 2B. Screenshot-only Word (.docx) with no readable text -> OCR embedded images
+    if (entries.length === 0 && fileKind === 'docx' && !hasReadableText && backendAvailable) {
+      try {
+        const embeddedImages = await extractDocxEmbeddedImages(buffer, 4).catch(() => []);
+        if (embeddedImages.length > 0) {
+          onProgress({ message: 'Reading embedded TOS image verbatim...', count: 0 });
+          const res = await fetch('/api/parse-tos', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              inlineImages: embeddedImages.map((img) => ({
+                mimeType: img.mimeType,
+                data: img.data,
+              })),
+              fileName: resolvedName,
+              subjectHeader,
+              stream: false,
+            }),
+          });
+          const parsed = await safeParseJsonResponse<{
+            entries?: TOSEntry[];
+            fileName?: string;
+          }>(res);
+          if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
+            entries = parsed.data.entries;
+            resolvedName = parsed.data.fileName || resolvedName;
+            extractionMode = 'ocr_vision';
+          }
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    // 3. Server-side extraction ONLY for legacy .doc, JPG/PNG scans, or files without readable browser text
+    let serverTosError: string | null = null;
     if (
       entries.length === 0 &&
       backendAvailable &&
-      (fileKind === 'doc' || fileKind === 'image' || !extractedText)
+      (fileKind === 'doc' || fileKind === 'image' || !hasReadableText)
     ) {
-      onProgress({
-        message:
-          fileKind === 'image'
-            ? 'Scanned TOS image detected — running strict verbatim OCR...'
-            : 'Reading TOS document verbatim...',
-        count: 0,
-      });
-      const payloadBase64 = extractedText
-        ? undefined
-        : fileBase64 || arrayBufferToBase64(buffer);
-      const res = await fetch('/api/parse-tos', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileBase64: payloadBase64,
-          textContent: extractedText || undefined,
-          mimeType: mimeType || undefined,
-          fileName: resolvedName,
-          subjectHeader,
-          stream: true,
-        }),
-      });
-      const parsed = await consumeExtractionStream<{
-        entries?: TOSEntry[];
-        fileName?: string;
-        mode?: string;
-        error?: string;
-      }>(res, onProgress);
-      if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
-        entries = parsed.data.entries;
-        resolvedName = parsed.data.fileName || resolvedName;
-        if (parsed.data.mode === 'ocr_vision') extractionMode = 'ocr_vision';
-      } else if (parsed.data?.error || parsed.errorText) {
-        throw new Error(parsed.data?.error || parsed.errorText);
+      try {
+        onProgress({
+          message:
+            fileKind === 'image'
+              ? 'Scanned TOS image detected — running verbatim OCR...'
+              : 'Reading TOS document verbatim...',
+          count: 0,
+        });
+        const sendBinary = !hasReadableText || fileKind === 'doc' || fileKind === 'image';
+        const payloadBase64 = sendBinary
+          ? fileBase64 || arrayBufferToBase64(buffer)
+          : undefined;
+        const res = await fetch('/api/parse-tos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileBase64: payloadBase64,
+            textContent: !sendBinary ? extractedText : undefined,
+            mimeType: mimeType || undefined,
+            fileName: resolvedName,
+            subjectHeader,
+            stream: true,
+          }),
+        });
+        const parsed = await consumeExtractionStream<{
+          entries?: TOSEntry[];
+          fileName?: string;
+          mode?: string;
+          error?: string;
+        }>(res, onProgress);
+        if (parsed.ok && parsed.data?.entries && parsed.data.entries.length > 0) {
+          entries = parsed.data.entries;
+          resolvedName = parsed.data.fileName || resolvedName;
+          if (parsed.data.mode === 'ocr_vision') extractionMode = 'ocr_vision';
+        } else if (parsed.data?.error || parsed.errorText) {
+          serverTosError = parsed.data?.error || parsed.errorText || null;
+        }
+      } catch (err) {
+        serverTosError = err instanceof Error ? err.message : null;
       }
+    }
+
+    // 4. Instant guaranteed local TOS fallback (extracts ONLY TOS competencies/clusters without error)
+    if (entries.length === 0 && fileKind === 'xlsx' && !extractedText.trim()) {
+      extractedText = extractSpreadsheetAsText(buffer, 'tos');
+    }
+    if (entries.length === 0 && extractedText.trim()) {
+      entries = parseTOSTextLocally(extractedText, { allowFallback: true });
     }
 
     if (entries.length === 0) {
       throw new Error(
-        'No TOS learning competencies and item placement numbers were detected. Please ensure the TOS table includes Learning Competencies and Item Numbers (e.g., 1-5 or 1, 2, 3).'
+        serverTosError ||
+          'That file appears to be empty or unreadable. Please check that the document contains text or clear scanned pages.'
       );
     }
 
@@ -904,7 +977,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     };
   };
 
-  // ==================== HYBRID QUESTIONNAIRE EXTRACTOR (DETERMINISTIC FIRST -> STRICT SCANNED OCR FALLBACK) ====================
+  // ==================== HYBRID QUESTIONNAIRE EXTRACTOR (INSTANT DETERMINISTIC FIRST -> INTEGRATED-AWARE) ====================
   const extractQuestionnaireBuffer = async (params: {
     buffer: ArrayBuffer;
     fileBase64?: string;
@@ -928,23 +1001,26 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     const fileKind = classifyDocumentBuffer(buffer, mimeType, resolvedName);
     const sourceFingerprint = await hashArrayBuffer(buffer).catch(() => undefined);
     let questions: ExamQuestion[] = [];
+    let embeddedTosEntries: TOSEntry[] | undefined;
     let extractedText = '';
     let extractionMode: 'deterministic' | 'ocr_vision' | 'hybrid' = 'deterministic';
     let examTitle = '';
     let examInstructions = '';
 
-    // 1. Deterministic verbatim extraction FIRST (zero AI for text documents)
+    // 1. Instant deterministic verbatim extraction in browser (< 1 second, zero unnecessary network delay)
     if (fileKind === 'xlsx') {
       onProgress({ message: 'Reading spreadsheet questionnaire verbatim...', count: 0 });
       questions = parseQuestionnaireSpreadsheetBuffer(buffer);
+      const xlEmbeddedTos = parseTOSSpreadsheetBuffer(buffer);
+      if (xlEmbeddedTos.length > 0) embeddedTosEntries = xlEmbeddedTos;
       if (questions.length === 0) {
-        extractedText = extractSpreadsheetAsText(buffer);
+        extractedText = extractSpreadsheetAsText(buffer, 'questionnaire');
       }
     } else if (fileKind === 'docx') {
-      onProgress({ message: 'Reading Word (.docx) original questions & numbering...', count: 0 });
+      onProgress({ message: 'Reading Word (.docx) original questions & answer key...', count: 0 });
       extractedText = await extractDocxTextFromBuffer(buffer).catch(() => '');
     } else if (fileKind === 'pdf') {
-      onProgress({ message: 'Checking PDF for selectable text layer...', count: 0 });
+      onProgress({ message: 'Reading PDF questionnaire text...', count: 0 });
       extractedText = await extractPdfTextInBrowser(buffer).catch(() => '');
     } else if (fileKind === 'text') {
       extractedText = new TextDecoder('utf-8').decode(new Uint8Array(buffer)).trim();
@@ -954,54 +1030,140 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     }
 
     if (extractedText) {
-      const meta = extractExamHeaderMetadata(extractedText);
+      const split = splitIntegratedExamDocument(extractedText);
+      if (split.hasTosSection) {
+        const parsedEmbeddedTos = parseTOSTextLocally(split.tosText, { allowFallback: false });
+        if (parsedEmbeddedTos.length > 0) {
+          embeddedTosEntries = parsedEmbeddedTos;
+        }
+      }
+      const meta = extractExamHeaderMetadata(split.questionnaireText || extractedText);
       examTitle = meta.examTitle;
       examInstructions = meta.examInstructions;
     }
 
+    const effectiveTosHint =
+      tosForHint.length > 0 ? tosForHint : embeddedTosEntries || [];
+
     if (questions.length === 0 && extractedText) {
-      questions = parseQuestionnaireTextLocally(extractedText, tosForHint);
+      questions = parseQuestionnaireTextLocally(extractedText, effectiveTosHint, {
+        allowUnnumberedFallback: false,
+      });
     }
 
-    // 2. Scanned PDF (no selectable text) -> Parallel Page Rasterization + Strict Verbatim OCR
-    if (questions.length === 0 && fileKind === 'pdf' && !extractedText.trim() && backendAvailable) {
-      const pageCount = await inspectPdfPageCount(buffer).catch(() => 1);
-      onProgress({
-        message: `Scanned PDF detected (${pageCount} page${
-          pageCount === 1 ? '' : 's'
-        }) — preparing strict verbatim OCR...`,
-        count: 0,
-      });
-      const rendered = await renderPdfPagesToJpegChunks(buffer, {
-        pagesPerChunk: 2,
-        maxPages: 24,
-        onPageRendered: (done, total) =>
+    const hasReadableText = hasSubstantiveReadableText(extractedText);
+
+    // 2. Truly scanned / image-only PDF (no substantive selectable text) -> Parallel Page Rasterization + Verbatim OCR
+    if (questions.length === 0 && fileKind === 'pdf' && !hasReadableText && backendAvailable) {
+      try {
+        const pageCount = await inspectPdfPageCount(buffer).catch(() => 1);
+        onProgress({
+          message: `Scanned PDF detected (${pageCount} page${
+            pageCount === 1 ? '' : 's'
+          }) — running verbatim OCR...`,
+          count: 0,
+        });
+        const rendered = await renderPdfPagesToJpegChunks(buffer, {
+          pagesPerChunk: 2,
+          maxPages: 24,
+          onPageRendered: (done, total) =>
+            onProgress({
+              message: `Preparing scanned page ${done} of ${total} for verbatim OCR...`,
+              count: 0,
+            }),
+        });
+
+        const mergedQuestions: ExamQuestion[] = [];
+        const transcriptParts: string[] = [];
+
+        const chunks = rendered.chunks;
+        const concurrency = 3;
+        for (let i = 0; i < chunks.length; i += concurrency) {
+          const batch = chunks.slice(i, i + concurrency);
+          const batchResults = await Promise.all(
+            batch.map(async (chunk) => {
+              const label =
+                chunk.pageStart === chunk.pageEnd
+                  ? `Page ${chunk.pageStart}`
+                  : `Pages ${chunk.pageStart}–${chunk.pageEnd}`;
+              const res = await fetch('/api/parse-questionnaire', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  inlineImages: chunk.images,
+                  pageRangeLabel: label,
+                  fileName: resolvedName,
+                  subjectHeader,
+                  stream: false,
+                }),
+              });
+              const parsed = await safeParseJsonResponse<{
+                questions?: ExamQuestion[];
+                examTitle?: string;
+                examInstructions?: string;
+                rawExtractedText?: string;
+                error?: string;
+              }>(res);
+              if (!parsed.ok) {
+                throw new Error(
+                  parsed.data?.error || parsed.errorText || `OCR failed on ${label}.`
+                );
+              }
+              return parsed.data;
+            })
+          );
+
+          for (const data of batchResults) {
+            if (!data) continue;
+            if (!examTitle && data.examTitle) examTitle = data.examTitle;
+            if (!examInstructions && data.examInstructions) {
+              examInstructions = data.examInstructions;
+            }
+            if (data.rawExtractedText) transcriptParts.push(data.rawExtractedText);
+            if (Array.isArray(data.questions)) {
+              mergedQuestions.push(...data.questions);
+            }
+          }
           onProgress({
-            message: `Preparing scanned page ${done} of ${total} for verbatim OCR...`,
+            message: `Transcribed ${mergedQuestions.length} original items via verbatim OCR...`,
+            count: mergedQuestions.length,
+          });
+        }
+
+        if (mergedQuestions.length > 0) {
+          questions = mergedQuestions;
+          extractedText = transcriptParts.join('\n\n') || extractedText;
+          extractionMode = 'ocr_vision';
+        }
+      } catch {
+        // Fall through to deterministic fallback below
+      }
+    }
+
+    // 2B. Screenshot-only Word (.docx) with no substantive text -> Verbatim OCR on embedded images
+    if (questions.length === 0 && fileKind === 'docx' && !hasReadableText && backendAvailable) {
+      try {
+        const embeddedImages = await extractDocxEmbeddedImages(buffer, 8).catch(() => []);
+        if (embeddedImages.length > 0) {
+          onProgress({
+            message: `Found ${embeddedImages.length} embedded image${
+              embeddedImages.length === 1 ? '' : 's'
+            } in Word document — reading verbatim...`,
             count: 0,
-          }),
-      });
-
-      const mergedQuestions: ExamQuestion[] = [];
-      const transcriptParts: string[] = [];
-
-      // Process chunks concurrently (up to 3 at a time) to complete well under 5 minutes
-      const chunks = rendered.chunks;
-      const concurrency = 3;
-      for (let i = 0; i < chunks.length; i += concurrency) {
-        const batch = chunks.slice(i, i + concurrency);
-        const batchResults = await Promise.all(
-          batch.map(async (chunk) => {
-            const label =
-              chunk.pageStart === chunk.pageEnd
-                ? `Page ${chunk.pageStart}`
-                : `Pages ${chunk.pageStart}–${chunk.pageEnd}`;
+          });
+          const mergedQuestions: ExamQuestion[] = [];
+          const transcriptParts: string[] = [];
+          for (let i = 0; i < embeddedImages.length; i += 4) {
+            const slice = embeddedImages.slice(i, i + 4);
             const res = await fetch('/api/parse-questionnaire', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                inlineImages: chunk.images,
-                pageRangeLabel: label,
+                inlineImages: slice.map((img) => ({
+                  mimeType: img.mimeType,
+                  data: img.data,
+                })),
+                pageRangeLabel: `Embedded Images ${i + 1}–${i + slice.length}`,
                 fileName: resolvedName,
                 subjectHeader,
                 stream: false,
@@ -1012,94 +1174,113 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
               examTitle?: string;
               examInstructions?: string;
               rawExtractedText?: string;
-              error?: string;
             }>(res);
-            if (!parsed.ok) {
-              throw new Error(parsed.data?.error || parsed.errorText || `OCR failed on ${label}.`);
+            if (parsed.ok && parsed.data) {
+              if (!examTitle && parsed.data.examTitle) examTitle = parsed.data.examTitle;
+              if (!examInstructions && parsed.data.examInstructions) {
+                examInstructions = parsed.data.examInstructions;
+              }
+              if (parsed.data.rawExtractedText) {
+                transcriptParts.push(parsed.data.rawExtractedText);
+              }
+              if (Array.isArray(parsed.data.questions)) {
+                mergedQuestions.push(...parsed.data.questions);
+              }
             }
-            return parsed.data;
-          })
-        );
-
-        for (const data of batchResults) {
-          if (!data) continue;
-          if (!examTitle && data.examTitle) examTitle = data.examTitle;
-          if (!examInstructions && data.examInstructions) examInstructions = data.examInstructions;
-          if (data.rawExtractedText) transcriptParts.push(data.rawExtractedText);
-          if (Array.isArray(data.questions)) {
-            mergedQuestions.push(...data.questions);
+          }
+          if (mergedQuestions.length > 0) {
+            questions = mergedQuestions;
+            extractedText = transcriptParts.join('\n\n') || extractedText;
+            extractionMode = 'ocr_vision';
           }
         }
-        onProgress({
-          message: `Transcribed ${mergedQuestions.length} original items via verbatim OCR...`,
-          count: mergedQuestions.length,
-        });
+      } catch {
+        // Fall through
       }
-
-      questions = mergedQuestions;
-      extractedText = transcriptParts.join('\n\n');
-      extractionMode = 'ocr_vision';
     }
 
-    // 3. Server-side extraction for legacy .doc, JPG/PNG scans, or fallback
+    // 3. Server-side extraction ONLY for legacy binary .doc, JPG/PNG images, or files with no readable browser text
+    let serverErrorMessage: string | null = null;
     if (
       questions.length === 0 &&
       backendAvailable &&
-      (fileKind === 'doc' || fileKind === 'image' || !extractedText)
+      (fileKind === 'doc' || fileKind === 'image' || !hasReadableText)
     ) {
-      onProgress({
-        message:
-          fileKind === 'image'
-            ? 'Scanned image detected — running strict verbatim OCR transcription...'
-            : 'Reading original document text verbatim...',
-        count: 0,
-      });
-      const payloadBase64 = extractedText
-        ? undefined
-        : fileBase64 || arrayBufferToBase64(buffer);
+      try {
+        onProgress({
+          message:
+            fileKind === 'image'
+              ? 'Scanned image detected — running strict verbatim OCR transcription...'
+              : 'Reading original document content verbatim...',
+          count: 0,
+        });
+        const sendBinary = !hasReadableText || fileKind === 'doc' || fileKind === 'image' || fileKind === 'pdf';
+        const payloadBase64 = sendBinary
+          ? fileBase64 || arrayBufferToBase64(buffer)
+          : undefined;
 
-      const res = await fetch('/api/parse-questionnaire', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileBase64: payloadBase64,
-          textContent: extractedText || undefined,
-          mimeType: mimeType || undefined,
-          fileName: resolvedName,
-          subjectHeader,
-          tosEntries: tosForHint,
-          stream: true,
-        }),
-      });
-      const parsed = await consumeExtractionStream<{
-        questions?: ExamQuestion[];
-        fileName?: string;
-        examTitle?: string;
-        examInstructions?: string;
-        rawExtractedText?: string;
-        mode?: string;
-        error?: string;
-      }>(res, onProgress);
+        const res = await fetch('/api/parse-questionnaire', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileBase64: payloadBase64,
+            textContent: !sendBinary ? extractedText : undefined,
+            mimeType: mimeType || undefined,
+            fileName: resolvedName,
+            subjectHeader,
+            tosEntries: effectiveTosHint,
+            stream: true,
+          }),
+        });
+        const parsed = await consumeExtractionStream<{
+          questions?: ExamQuestion[];
+          fileName?: string;
+          examTitle?: string;
+          examInstructions?: string;
+          rawExtractedText?: string;
+          mode?: string;
+          error?: string;
+        }>(res, onProgress);
 
-      if (parsed.ok && parsed.data?.questions && parsed.data.questions.length > 0) {
-        questions = parsed.data.questions;
-        resolvedName = parsed.data.fileName || resolvedName;
-        if (!examTitle && parsed.data.examTitle) examTitle = parsed.data.examTitle;
-        if (!examInstructions && parsed.data.examInstructions) {
-          examInstructions = parsed.data.examInstructions;
+        if (parsed.ok && parsed.data?.questions && parsed.data.questions.length > 0) {
+          questions = parsed.data.questions;
+          resolvedName = parsed.data.fileName || resolvedName;
+          if (!examTitle && parsed.data.examTitle) examTitle = parsed.data.examTitle;
+          if (!examInstructions && parsed.data.examInstructions) {
+            examInstructions = parsed.data.examInstructions;
+          }
+          if (!extractedText && parsed.data.rawExtractedText) {
+            extractedText = parsed.data.rawExtractedText;
+            const splitSrv = splitIntegratedExamDocument(extractedText);
+            if (splitSrv.hasTosSection && !embeddedTosEntries) {
+              const parsedSrvTos = parseTOSTextLocally(splitSrv.tosText, { allowFallback: false });
+              if (parsedSrvTos.length > 0) embeddedTosEntries = parsedSrvTos;
+            }
+          }
+          if (parsed.data.mode === 'ocr_vision') extractionMode = 'ocr_vision';
+        } else if (parsed.data?.error || parsed.errorText) {
+          serverErrorMessage = parsed.data?.error || parsed.errorText || null;
         }
-        if (!extractedText && parsed.data.rawExtractedText) {
-          extractedText = parsed.data.rawExtractedText;
-        }
-        if (parsed.data.mode === 'ocr_vision') extractionMode = 'ocr_vision';
-      } else if (parsed.data?.error || parsed.errorText) {
-        throw new Error(parsed.data?.error || parsed.errorText);
+      } catch (err) {
+        serverErrorMessage = err instanceof Error ? err.message : null;
       }
+    }
+
+    // 4. Instant guaranteed local verbatim acceptance fallback (zero network wait, zero error on readable files)
+    if (questions.length === 0 && fileKind === 'xlsx' && !extractedText.trim()) {
+      extractedText = extractSpreadsheetAsText(buffer, 'questionnaire');
+    }
+
+    if (questions.length === 0 && extractedText.trim()) {
+      questions = parseQuestionnaireTextLocally(extractedText, effectiveTosHint, {
+        allowUnnumberedFallback: true,
+      });
     }
 
     if (questions.length === 0) {
       throw new Error(
-        'No numbered exam questions were detected in that document. Ensure items are numbered (1., 2., 3.) with choices (A., B., C., D.), arranged in a spreadsheet, or clearly legible if scanned.'
+        serverErrorMessage ||
+          'That file appears to be empty or unreadable. Please check that the document contains text or clear scanned pages.'
       );
     }
 
@@ -1118,6 +1299,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       examInstructions,
       rawExtractedText: extractedText.slice(0, 30000),
       sourceFingerprint,
+      embeddedTosEntries,
     };
   };
 
@@ -1235,6 +1417,13 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         resolvedTosName = extractedTos.resolvedName;
         resolvedTosFingerprint = extractedTos.sourceFingerprint;
         tosUsedOcr = extractedTos.extractionMode === 'ocr_vision';
+      } else if (extractedQ.embeddedTosEntries && extractedQ.embeddedTosEntries.length > 0) {
+        resolvedTosEntries = extractedQ.embeddedTosEntries;
+        resolvedTosName = `${extractedQ.resolvedName} (Integrated TOS)`;
+        resolvedTosMethod = qMethod;
+        setStageDetail(
+          `Detected integrated TOS (${extractedQ.embeddedTosEntries.length} competencies) inside uploaded document...`
+        );
       } else {
         setStageDetail(
           currentTos.length > 0
@@ -1269,6 +1458,10 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         ? buildFileCacheKey('questionnaire', extractedQ.sourceFingerprint)
         : undefined;
 
+      const hasDetectedOrUploadedTos =
+        hasTosSource ||
+        Boolean(extractedQ.embeddedTosEntries && extractedQ.embeddedTosEntries.length > 0);
+
       setStagedImport({
         sourceName: extractedQ.resolvedName,
         sourceMethod: qMethod,
@@ -1278,8 +1471,8 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         rawExtractedText: extractedQ.rawExtractedText,
         sourceFingerprint: extractedQ.sourceFingerprint,
         tosSourceFingerprint: resolvedTosFingerprint,
-        stagedTosEntries: hasTosSource ? resolvedTosEntries : undefined,
-        stagedTosSourceName: hasTosSource ? resolvedTosName : undefined,
+        stagedTosEntries: hasDetectedOrUploadedTos ? resolvedTosEntries : undefined,
+        stagedTosSourceName: hasDetectedOrUploadedTos ? resolvedTosName : undefined,
         stagedTosSourceMethod: resolvedTosMethod,
         duplicateMatch,
         questions: aligned.alignedQuestions,
@@ -1353,15 +1546,8 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         return;
       }
 
-      const fileBase64 =
-        file.type.startsWith('image/') ||
-        /\.(pdf|doc|png|jpe?g|webp)$/i.test(file.name.toLowerCase())
-          ? await fileToBase64(file)
-          : undefined;
-
       const extracted = await extractTosBuffer({
         buffer: fileBuffer,
-        fileBase64,
         mimeType: file.type,
         fileName: file.name,
         onProgress: (p) => setTosProgress(p),
@@ -1500,17 +1686,8 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         return;
       }
 
-      const lower = file.name.toLowerCase();
-      const needsRawBase64 =
-        lower.endsWith('.pdf') ||
-        lower.endsWith('.doc') ||
-        file.type.startsWith('image/') ||
-        /\.(png|jpe?g|webp)$/i.test(lower);
-      const fileBase64 = needsRawBase64 ? await fileToBase64(file) : undefined;
-
       const extracted = await extractQuestionnaireBuffer({
         buffer: fileBuffer,
-        fileBase64,
         mimeType: file.type,
         fileName: file.name,
         tosForHint: currentTos,
