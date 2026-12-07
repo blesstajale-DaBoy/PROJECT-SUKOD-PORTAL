@@ -660,7 +660,13 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
         !h.includes('placement')
     );
     const levelCol = headers.findIndex(
-      (h) => (h.includes('cognitive') || h.includes('domain') || h.includes('level')) && !h.includes('remember')
+      (h) => (h.includes('cognitive') || h.includes('domain') || h.includes('level') || h.includes('bloom') || h.includes('dimension')) && !h.includes('remember')
+    );
+    const ptsCol = headers.findIndex(
+      (h) =>
+        (h.includes('points') || h.includes('pts') || h.includes('score') || h.includes('weight')) &&
+        !h.includes('%') &&
+        !h.includes('percent')
     );
 
     const cogCols: Array<{ idx: number; label: string }> = [];
@@ -745,6 +751,17 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
       }
 
       const codeVal = codeCol >= 0 ? toCleanString(row[codeCol]) : '';
+      const rawPts = ptsCol >= 0 ? toOptionalNumber(row[ptsCol]) : undefined;
+      const computePointsPerItem = (itemCount: number): number => {
+        if (rawPts !== undefined && Number.isFinite(rawPts) && rawPts > 0) {
+          if (itemCount > 1 && rawPts >= itemCount) {
+            return Number((rawPts / itemCount).toFixed(2));
+          }
+          return Number(rawPts.toFixed(2));
+        }
+        return 1;
+      };
+
       if (itemNumbers.length > 0) {
         entries.push({
           id: `tos-xl-${r}-${Date.now()}`,
@@ -752,6 +769,7 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
           competency: comp,
           itemNumbers,
           cognitiveLevel: detectedLevel,
+          pointsPerItem: computePointsPerItem(itemNumbers.length),
         });
       } else if (countCol >= 0) {
         const cnt = Math.round(toNumber(row[countCol]));
@@ -778,6 +796,7 @@ export function parseTOSSpreadsheetBuffer(buffer: ArrayBuffer): TOSEntry[] {
           competency: row.comp,
           itemNumbers: nums,
           cognitiveLevel: row.level,
+          pointsPerItem: 1,
         };
       });
     }
@@ -874,6 +893,7 @@ export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQu
     );
     const compCol = headers.findIndex((h) => h.includes('competenc') || h.includes('topic'));
     const cogCol = headers.findIndex((h) => h.includes('cognitive') || h.includes('level') || h.includes('bloom'));
+    const ptsCol = headers.findIndex((h) => h.includes('points') || h.includes('pts') || h === 'score');
 
     if (qCol < 0 || aCol < 0 || bCol < 0) continue;
 
@@ -896,6 +916,8 @@ export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQu
         resolvedRaw === 'C' ||
         resolvedRaw === 'D';
       const correctAnswer: 'A' | 'B' | 'C' | 'D' = hasExplicitAnswer ? resolvedRaw : 'A';
+      const rawPts = ptsCol >= 0 ? toOptionalNumber(row[ptsCol]) : undefined;
+      const points = rawPts !== undefined && Number.isFinite(rawPts) && rawPts >= 0 ? rawPts : 1;
 
       questions.push({
         id: `q-xl-${r}-${Date.now()}`,
@@ -913,6 +935,7 @@ export function parseQuestionnaireSpreadsheetBuffer(buffer: ArrayBuffer): ExamQu
         verificationStatus: hasExplicitAnswer ? 'approved' : 'needs_review',
         competency: compCol >= 0 ? toCleanString(row[compCol]) : '',
         cognitiveLevel: cogCol >= 0 ? toCleanString(row[cogCol]) : undefined,
+        points,
       });
     }
     if (questions.length > 0) return questions;

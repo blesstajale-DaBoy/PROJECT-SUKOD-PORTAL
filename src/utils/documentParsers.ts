@@ -83,32 +83,97 @@ function decodeXmlEntities(str: string): string {
 async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream !== 'undefined') {
     const stream = new DecompressionStream('deflate-raw');
-    const writer = stream.writable.getWriter();
     const payload = new Uint8Array(compressed.byteLength);
     payload.set(compressed);
-    await writer.write(payload);
-    await writer.close();
 
+    const writer = stream.writable.getWriter();
     const reader = stream.readable.getReader();
-    const chunks: Uint8Array[] = [];
-    let totalLength = 0;
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        totalLength += value.byteLength;
+
+    // Write and read concurrently so large DOCX XML entries (>64 KB) never hit backpressure deadlock
+    const writePromise = (async () => {
+      try {
+        await writer.write(payload);
+        await writer.close();
+      } catch (err) {
+        try {
+          await writer.abort(err);
+        } catch {
+          // Ignore abort cleanup error
+        }
+        throw err;
       }
-    }
-    const merged = new Uint8Array(totalLength);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
+    })();
+
+    const readPromise = (async () => {
+      const chunks: Uint8Array[] = [];
+      let totalLength = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          totalLength += value.byteLength;
+        }
+      }
+      const merged = new Uint8Array(totalLength);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return merged;
+    })();
+
+    const [, merged] = await Promise.all([writePromise, readPromise]);
     return merged;
   }
   throw new Error('DecompressionStream is unavailable in this environment.');
+}
+
+/**
+ * Extracts readable text locally from legacy Word 97-2003 (.doc) OLE binary files
+ * without needing any server round-trip.
+ */
+export function extractLegacyDocTextFromBuffer(arrayBuffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(arrayBuffer);
+  if (bytes.byteLength === 0) return '';
+
+  const utf16Runs: string[] = [];
+  try {
+    const utf16Text = new TextDecoder('utf-16le', { fatal: false }).decode(bytes);
+    const uMatches = utf16Text.match(/[\x20-\x7E\r\n\t]{16,}/g);
+    if (uMatches) {
+      for (const seg of uMatches) {
+        const clean = seg.replace(/\s+/g, ' ').trim();
+        if (
+          clean.length >= 16 &&
+          /[a-zA-Z]{3,}/.test(clean) &&
+          !/^(?:Root Entry|WordDocument|CompObj|Microsoft Word)/i.test(clean)
+        ) {
+          utf16Runs.push(clean);
+        }
+      }
+    }
+  } catch {
+    // Fall through to latin1 scan
+  }
+
+  if (utf16Runs.join('\n').length >= 120) {
+    return utf16Runs.join('\n').slice(0, 45000);
+  }
+
+  const latinText = new TextDecoder('iso-8859-1', { fatal: false }).decode(bytes);
+  const lMatches = latinText.match(/[\x20-\x7E\r\n\t]{16,}/g) || [];
+  return lMatches
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter(
+      (s) =>
+        s.length >= 16 &&
+        /[a-zA-Z]{3,}/.test(s) &&
+        !/^(?:Root Entry|WordDocument|CompObj|Microsoft Word)/i.test(s)
+    )
+    .join('\n')
+    .slice(0, 45000);
 }
 
 interface ZipEntryFiles {
@@ -903,7 +968,7 @@ const TOS_TABLE_HEADER_LINE_RE =
   /(?:learning\s+competenc|most\s+essential\s+learning|melc|competency\s+code).*(?:item\s+placement|no\.?\s*of\s*items?|remember|understand|weight|%)/i;
 
 const ANSWER_KEY_HEADER_RE =
-  /^\s*(?:(?:PART|SECTION|ANNEX|APPENDIX)\s+[A-Z0-9IVX]+\s*[:.\-–—]\s*)?(?:ANSWER\s*KEYS?|KEY\s*TO\s*CORRECTIONS?|CORRECTION\s*KEY|SCORING\s*KEY|ANSWERS?)\s*(?:[:.\-–—]|$)/i;
+  /^\s*(?:(?:PART|SECTION|ANNEX|APPENDIX)\s+[A-Z0-9IVX]+\s*[:.\-–—]\s*)?(?:ANSWER\s*KEYS?|KEY\s*TO\s*CORRECTIONS?|CORRECTION\s*KEY|SCORING\s*KEY|ANSWERS)\s*[:.\-–—]?\s*$/i;
 
 const QUESTIONNAIRE_SECTION_HEADER_RE =
   /^\s*(?:(?:TEST\s+QUESTIONNAIRE|QUESTIONNAIRE|PERIODICAL\s+(?:EXAM(?:INATION)?|TEST)|QUARTERLY\s+(?:EXAM(?:INATION)?|TEST)|SUMMATIVE\s+(?:EXAM(?:INATION)?|TEST)|DIAGNOSTIC\s+(?:EXAM(?:INATION)?|TEST)|LONG\s+QUIZ|ACHIEVEMENT\s+TEST|GENERAL\s+DIRECTIONS?|DIRECTIONS?\s*[:.\-]|INSTRUCTIONS?\s*[:.\-]|PART\s*I\b|TEST\s*I\b|I\.\s*(?:MULTIPLE\s+CHOICE|TRUE\s+OR\s+FALSE|IDENTIFICATION|MATCHING|DIRECTIONS?)))/i;
@@ -1407,20 +1472,38 @@ export function parseTOSTextLocally(
     }
 
     if (cells.length >= 2) {
+      const isItemPlacementCell = (c: string): boolean => {
+        const stripped = c.replace(/^items?\s*#?\s*[:\-]?\s*/i, '').trim();
+        return (
+          /^\d{1,3}\s*(?:[-–—]|to)\s*\d{1,3}(?:\s*[,;&]\s*\d{1,3}(?:\s*(?:[-–—]|to)\s*\d{1,3})?)*$/i.test(
+            stripped
+          ) ||
+          /^\d{1,3}(?:\s*[,;&]\s*\d{1,3})+$/.test(stripped) ||
+          (/^items?\s*#?\s*[:\-]?\s*\d{1,3}$/i.test(c) && /^\d{1,3}$/.test(stripped))
+        );
+      };
+      const isPointsCell = (c: string): boolean =>
+        /^\d+(?:\.\d+)?\s*(?:pts?|points?)$/i.test(c);
+
       const textCells = cells.filter(
-        (c) => /[a-zA-Z]{4,}/.test(c) && !cognitiveWords.some((w) => w.toLowerCase() === c.toLowerCase())
+        (c) =>
+          /[a-zA-Z]{4,}/.test(c) &&
+          !cognitiveWords.some((w) => w.toLowerCase() === c.toLowerCase()) &&
+          !isItemPlacementCell(c) &&
+          !isPointsCell(c)
       );
       competency = textCells.sort((a, b) => b.length - a.length)[0] || '';
 
       const candidateItemNums = new Set<number>();
       for (const cell of cells) {
         if (cell === competency || cell === competencyCode) continue;
-        if (cell.includes('%')) continue;
-        if (
-          /^\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*[,;&]\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*$/.test(cell) ||
-          /^\d{1,3}(?:\s*[,;&]\s*\d{1,3})+$/.test(cell)
-        ) {
-          for (const n of expandItemPlacementSpec(cell)) {
+        if (cell.includes('%') || isPointsCell(cell)) continue;
+        if (isItemPlacementCell(cell)) {
+          const normalizedSpec = cell
+            .replace(/^items?\s*#?\s*[:\-]?\s*/i, '')
+            .replace(/\bto\b/gi, '-')
+            .trim();
+          for (const n of expandItemPlacementSpec(normalizedSpec)) {
             candidateItemNums.add(n);
           }
         }
@@ -1459,46 +1542,77 @@ export function parseTOSTextLocally(
 
       itemNumbers = Array.from(candidateItemNums).sort((a, b) => a - b);
     } else {
-      // Space-separated row (common in PDF text extraction of TOS tables!)
-      // Pattern A: Explicit "Items 1-5", "(1-5)", "| 1-5", or trailing range/list like "1-5", "1, 2, 3"
-      const itemsMatch =
-        line.match(
-          /(?:items?\s*#?\s*[:\-]?\s*|\|\s*|\(\s*)(\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*[,;&]\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*|\d{1,3}(?:\s*[,;&]\s*\d{1,3})+)\s*\)?/i
-        ) ||
-        line.match(
-          /\s+(\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*[,;&]\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*|\d{1,3}(?:\s*,\s*\d{1,3})+)\s*$/
-        );
-      if (itemsMatch && itemsMatch.index !== undefined) {
-        itemNumbers = expandItemPlacementSpec(itemsMatch[1]);
-        competency = line
-          .slice(0, itemsMatch.index)
-          .replace(/(?:\s+\d+(?:\.\d+)?%?){1,6}\s*$/, '')
-          .replace(/[|\-:]+$/, '')
-          .trim();
-      } else {
-        // Pattern B: Space-separated DepEd TOS row ending with "Days  Percent%  NoOfItems" (e.g. "Explain cells 4 10% 5")
-        const pctCountMatch = line.match(
-          /^(.{8,}?)\s+(?:\d+\s+)?\d+(?:\.\d+)?%\s+(\d{1,3})(?:\s+(\d{1,3}(?:\s*[-–—,]\s*\d{1,3})*))?\s*$/
-        );
-        if (pctCountMatch) {
-          competency = pctCountMatch[1].trim();
-          const numItems = parseInt(pctCountMatch[2], 10);
-          if (pctCountMatch[3]) {
-            itemNumbers = expandItemPlacementSpec(pctCountMatch[3]);
-          } else if (numItems > 0 && numItems <= 100) {
-            detectedCount = numItems;
-          }
-        } else if (split.hasTosSection && /[a-zA-Z]{6,}/.test(line)) {
+      // Space-separated or pipe-delimited row (common in PDF / DOCX text extraction of TOS tables!)
+      // Pattern 0: Leading item range format: "Items 1-5 | Remembering | Identify anatomy | 1 pt"
+      const leadPipeMatch = line.match(
+        /^(?:items?\s*#?\s*)?(\d{1,3}(?:\s*(?:-|–|—|to)\s*\d{1,3})?(?:\s*,\s*\d{1,3}(?:\s*(?:-|–|—|to)\s*\d{1,3})?)*)\s*[:|\-]\s*(.+)$/i
+      );
+      if (leadPipeMatch && (line.includes('|') || line.includes(';') || /^items?\s/i.test(line))) {
+        const parsedLeadNums = expandItemPlacementSpec(leadPipeMatch[1]);
+        if (parsedLeadNums.length > 0) {
+          itemNumbers = parsedLeadNums;
+          const restParts = leadPipeMatch[2]
+            .replace(/\b\d+(?:\.\d+)?\s*(?:pts?|points?)\b/gi, '')
+            .split(/\s*\|\s*|\s*;\s*/)
+            .map((p) => p.trim())
+            .filter(Boolean);
+          const nonCogParts = restParts.filter(
+            (p) => !/^(?:remembering|understanding|applying|analyzing|evaluating|creating)$/i.test(p)
+          );
+          competency = nonCogParts.join(' — ') || restParts[0] || '';
+        }
+      }
+
+      if (itemNumbers.length === 0) {
+        // Pattern A: Explicit "Items 1-5", "(1-5)", "| 1-5", or trailing range/list like "1-5", "1, 2, 3"
+        const itemsMatch =
+          line.match(
+            /(?:items?\s*#?\s*[:\-]?\s*|\|\s*|\(\s*)(\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*[,;&]\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*|\d{1,3}(?:\s*[,;&]\s*\d{1,3})+)\s*\)?/i
+          ) ||
+          line.match(
+            /\s+(\d{1,3}\s*[-–—]\s*\d{1,3}(?:\s*[,;&]\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*|\d{1,3}(?:\s*,\s*\d{1,3})+)\s*$/
+          );
+        if (itemsMatch && itemsMatch.index !== undefined) {
+          itemNumbers = expandItemPlacementSpec(itemsMatch[1]);
           competency = line
-            .replace(/^\d{1,2}\s*[.)]\s*/, '')
+            .slice(0, itemsMatch.index)
             .replace(/(?:\s+\d+(?:\.\d+)?%?){1,6}\s*$/, '')
+            .replace(/[|\-:]+$/, '')
             .trim();
+        } else {
+          // Pattern B: Space-separated DepEd TOS row ending with "Days  Percent%  NoOfItems" (e.g. "Explain cells 4 10% 5")
+          const pctCountMatch = line.match(
+            /^(.{8,}?)\s+(?:\d+\s+)?\d+(?:\.\d+)?%\s+(\d{1,3})(?:\s+(\d{1,3}(?:\s*[-–—,]\s*\d{1,3})*))?\s*$/
+          );
+          if (pctCountMatch) {
+            competency = pctCountMatch[1].trim();
+            const numItems = parseInt(pctCountMatch[2], 10);
+            if (pctCountMatch[3]) {
+              itemNumbers = expandItemPlacementSpec(pctCountMatch[3]);
+            } else if (numItems > 0 && numItems <= 100) {
+              detectedCount = numItems;
+            }
+          } else if (split.hasTosSection && /[a-zA-Z]{6,}/.test(line)) {
+            competency = line
+              .replace(/^\d{1,2}\s*[.)]\s*/, '')
+              .replace(/(?:\s+\d+(?:\.\d+)?%?){1,6}\s*$/, '')
+              .trim();
+          }
         }
       }
     }
 
+    // Detect optional per-item points (e.g. "2 pts", "1.5 points")
+    const ptsMatch = line.match(/\b(\d+(?:\.\d+)?)\s*(?:pts?|points?)\b/i);
+    const detectedPoints = ptsMatch ? Number(ptsMatch[1]) : 1;
+    const pointsPerItem =
+      Number.isFinite(detectedPoints) && detectedPoints > 0 ? detectedPoints : 1;
+
     // Strip leading row index like "1. " on TOS competencies
-    competency = competency.replace(/^\d{1,2}\s*[.)]\s+/, '').trim();
+    competency = competency
+      .replace(/^\d{1,2}\s*[.)]\s+/, '')
+      .replace(/\b\d+(?:\.\d+)?\s*(?:pts?|points?)\b/gi, '')
+      .trim();
     if (competencyCode && competency.startsWith(competencyCode)) {
       competency = competency.slice(competencyCode.length).replace(/^[\s:\-–—]+/, '').trim();
     }
@@ -1511,6 +1625,7 @@ export function parseTOSTextLocally(
           competency,
           itemNumbers,
           cognitiveLevel,
+          pointsPerItem,
         });
       } else if (detectedCount > 0 && detectedCount <= 100) {
         countBasedCandidates.push({
@@ -1763,7 +1878,7 @@ export function alignQuestionsWithTOS(
 ): TosAlignmentResult {
   const itemLookup = new Map<
     number,
-    { competency: string; competencyCode: string; cognitiveLevel: string }
+    { competency: string; competencyCode: string; cognitiveLevel: string; pointsPerItem?: number }
   >();
   const tosAllItems = new Set<number>();
 
@@ -1779,6 +1894,7 @@ export function alignQuestionsWithTOS(
             competency: label,
             competencyCode: entry.competencyCode || '',
             cognitiveLevel: entry.cognitiveLevel || 'Understanding',
+            pointsPerItem: entry.pointsPerItem,
           });
         }
       }
@@ -1795,12 +1911,19 @@ export function alignQuestionsWithTOS(
     const hit = itemLookup.get(origNum);
     if (hit) {
       matchedCount += 1;
+      const resolvedPoints =
+        hit.pointsPerItem !== undefined && Number.isFinite(hit.pointsPerItem) && hit.pointsPerItem > 0
+          ? hit.pointsPerItem
+          : q.points !== undefined && Number.isFinite(q.points) && q.points >= 0
+          ? q.points
+          : 1;
       return {
         ...q,
         originalQuestionNumber: origNum,
         competency: hit.competency,
         competencyCode: hit.competencyCode || q.competencyCode,
         cognitiveLevel: hit.cognitiveLevel || q.cognitiveLevel,
+        points: resolvedPoints,
         tosMatched: true,
       };
     }
@@ -1810,6 +1933,7 @@ export function alignQuestionsWithTOS(
     return {
       ...q,
       originalQuestionNumber: origNum,
+      points: q.points !== undefined && Number.isFinite(q.points) && q.points >= 0 ? q.points : 1,
       tosMatched: tosEntries.length > 0 ? false : q.tosMatched,
     };
   });

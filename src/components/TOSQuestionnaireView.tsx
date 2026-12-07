@@ -46,6 +46,7 @@ import {
   extractDocxEmbeddedImages,
   extractDocxTextFromBuffer,
   extractExamHeaderMetadata,
+  extractLegacyDocTextFromBuffer,
   extractTextFromLocalFile,
   fetchGoogleDocumentDirectlyInBrowser,
   parseQuestionnaireTextLocally,
@@ -816,6 +817,9 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     } else if (fileKind === 'docx') {
       onProgress({ message: 'Reading Word TOS table verbatim...', count: 0 });
       extractedText = await extractDocxTextFromBuffer(buffer).catch(() => '');
+    } else if (fileKind === 'doc') {
+      onProgress({ message: 'Reading legacy Word (.doc) TOS locally...', count: 0 });
+      extractedText = extractLegacyDocTextFromBuffer(buffer);
     } else if (fileKind === 'pdf') {
       onProgress({ message: 'Reading PDF TOS text...', count: 0 });
       extractedText = await extractPdfTextInBrowser(buffer).catch(() => '');
@@ -831,9 +835,11 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     }
 
     const hasReadableText = hasSubstantiveReadableText(extractedText);
+    let ocrAttempted = false;
 
     // 2. Truly scanned / image-only PDF -> Fast Verbatim OCR fallback (never runs on text-based PDFs)
     if (entries.length === 0 && fileKind === 'pdf' && !hasReadableText && backendAvailable) {
+      ocrAttempted = true;
       try {
         onProgress({
           message: 'Scanned TOS PDF detected — running verbatim OCR...',
@@ -876,6 +882,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       try {
         const embeddedImages = await extractDocxEmbeddedImages(buffer, 4).catch(() => []);
         if (embeddedImages.length > 0) {
+          ocrAttempted = true;
           onProgress({ message: 'Reading embedded TOS image verbatim...', count: 0 });
           const res = await fetch('/api/parse-tos', {
             method: 'POST',
@@ -905,12 +912,13 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       }
     }
 
-    // 3. Server-side extraction ONLY for legacy .doc, JPG/PNG scans, or files without readable browser text
+    // 3. Server-side extraction ONLY for JPG/PNG scans or unreadable files where OCR has not already run
     let serverTosError: string | null = null;
     if (
       entries.length === 0 &&
+      !ocrAttempted &&
       backendAvailable &&
-      (fileKind === 'doc' || fileKind === 'image' || !hasReadableText)
+      (fileKind === 'image' || !hasReadableText)
     ) {
       try {
         onProgress({
@@ -1019,6 +1027,9 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     } else if (fileKind === 'docx') {
       onProgress({ message: 'Reading Word (.docx) original questions & answer key...', count: 0 });
       extractedText = await extractDocxTextFromBuffer(buffer).catch(() => '');
+    } else if (fileKind === 'doc') {
+      onProgress({ message: 'Reading legacy Word (.doc) questions locally...', count: 0 });
+      extractedText = extractLegacyDocTextFromBuffer(buffer);
     } else if (fileKind === 'pdf') {
       onProgress({ message: 'Reading PDF questionnaire text...', count: 0 });
       extractedText = await extractPdfTextInBrowser(buffer).catch(() => '');
@@ -1052,9 +1063,11 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     }
 
     const hasReadableText = hasSubstantiveReadableText(extractedText);
+    let ocrAttempted = false;
 
     // 2. Truly scanned / image-only PDF (no substantive selectable text) -> Parallel Page Rasterization + Verbatim OCR
     if (questions.length === 0 && fileKind === 'pdf' && !hasReadableText && backendAvailable) {
+      ocrAttempted = true;
       try {
         const pageCount = await inspectPdfPageCount(buffer).catch(() => 1);
         onProgress({
@@ -1145,6 +1158,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       try {
         const embeddedImages = await extractDocxEmbeddedImages(buffer, 8).catch(() => []);
         if (embeddedImages.length > 0) {
+          ocrAttempted = true;
           onProgress({
             message: `Found ${embeddedImages.length} embedded image${
               embeddedImages.length === 1 ? '' : 's'
@@ -1199,12 +1213,13 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       }
     }
 
-    // 3. Server-side extraction ONLY for legacy binary .doc, JPG/PNG images, or files with no readable browser text
+    // 3. Server-side extraction ONLY for JPG/PNG scans or unreadable files where OCR has not already run
     let serverErrorMessage: string | null = null;
     if (
       questions.length === 0 &&
+      !ocrAttempted &&
       backendAvailable &&
-      (fileKind === 'doc' || fileKind === 'image' || !hasReadableText)
+      (fileKind === 'image' || !hasReadableText)
     ) {
       try {
         onProgress({
@@ -1303,7 +1318,25 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     };
   };
 
-  // ==================== UNIFIED "START AUTOMATIC GENERATION" WORKFLOW (7-STAGE PIPELINE) ====================
+  const cloneQuestionsSnapshot = (items: ExamQuestion[]): ExamQuestion[] =>
+    items.map((q) => ({
+      ...q,
+      originalQuestionNumber: q.originalQuestionNumber ?? q.itemNumber,
+      points: typeof q.points === 'number' && Number.isFinite(q.points) ? q.points : 1,
+      choices: { ...q.choices },
+    }));
+
+  const isFastMultipartEligibleFile = (file: File | null): boolean => {
+    if (!file) return true;
+    const lower = file.name.toLowerCase();
+    const mime = (file.type || '').toLowerCase();
+    if (mime.startsWith('image/') || /\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(lower)) {
+      return false;
+    }
+    return file.size <= 10 * 1024 * 1024;
+  };
+
+  // ==================== UNIFIED "START AUTOMATIC GENERATION" WORKFLOW (FAST ZERO-AI MULTIPART + 7-STAGE PIPELINE) ====================
   const handleStartAutomaticGeneration = async () => {
     const hasQSource = Boolean(batchQFile || batchQGoogleUrl.trim());
     const hasTosSource = Boolean(batchTosFile || batchTosGoogleUrl.trim());
@@ -1315,6 +1348,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       return;
     }
 
+    const runStartPerf = performance.now();
     setBatchError(null);
     setQError(null);
     setQSuccess(null);
@@ -1326,6 +1360,185 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
 
     try {
       const driveToken = getDriveAuthState().accessToken;
+      const usesGoogleLink =
+        Boolean(!batchQFile && batchQGoogleUrl.trim()) ||
+        Boolean(!batchTosFile && batchTosGoogleUrl.trim());
+
+      // Local-First Instant Mode: Local files extract directly in the browser in milliseconds
+      // without waiting on a server upload. Use /api/extract-questionnaire only when fetching Google Drive links.
+      if (
+        usesGoogleLink &&
+        isFastMultipartEligibleFile(batchQFile) &&
+        isFastMultipartEligibleFile(batchTosFile)
+      ) {
+        try {
+          setActiveStage(2);
+          setStageDetail(
+            'Fetching & extracting Google Drive questionnaire verbatim (zero AI)...'
+          );
+
+          const formData = new FormData();
+          if (batchQFile) {
+            formData.append('questionnaire', batchQFile);
+          } else if (batchQGoogleUrl.trim()) {
+            formData.append('driveUrl', normalizeGoogleLink(batchQGoogleUrl));
+          }
+
+          if (batchTosFile) {
+            formData.append('tos', batchTosFile);
+          } else if (batchTosGoogleUrl.trim()) {
+            formData.append('tosDriveUrl', normalizeGoogleLink(batchTosGoogleUrl));
+          }
+
+          const headers: Record<string, string> = {};
+          if (driveToken) {
+            headers.Authorization = `Bearer ${driveToken}`;
+          }
+
+          const controller = new AbortController();
+          const timeoutId = window.setTimeout(() => controller.abort(), 20_000);
+          let fastRes: Response;
+          try {
+            fastRes = await fetch('/api/extract-questionnaire', {
+              method: 'POST',
+              headers,
+              body: formData,
+              signal: controller.signal,
+            });
+          } finally {
+            window.clearTimeout(timeoutId);
+          }
+
+          const fastParsed = await safeParseJsonResponse<{
+            source?: 'upload' | 'google_drive';
+            tosSource?: 'upload' | 'google_drive' | 'integrated' | null;
+            fileName?: string;
+            tosFileName?: string | null;
+            examTitle?: string;
+            examInstructions?: string;
+            rawExtractedText?: string;
+            questions?: ExamQuestion[];
+            tosEntries?: TOSEntry[];
+            elapsedMs?: number;
+            needsOcr?: boolean;
+            error?: string;
+          }>(fastRes);
+
+          if (
+            fastParsed.ok &&
+            fastParsed.data?.questions &&
+            fastParsed.data.questions.length > 0
+          ) {
+            const payload = fastParsed.data;
+            const extractedQuestions = fastParsed.data.questions;
+            const resolvedTos =
+              payload.tosEntries && payload.tosEntries.length > 0
+                ? payload.tosEntries
+                : currentTos;
+            const aligned = alignQuestionsWithTOS(extractedQuestions, resolvedTos);
+
+            setActiveStage(5);
+            const qSourceFingerprint = batchQFile
+              ? await hashArrayBuffer(await batchQFile.arrayBuffer()).catch(() => undefined)
+              : undefined;
+            const tosSourceFingerprint = batchTosFile
+              ? await hashArrayBuffer(await batchTosFile.arrayBuffer()).catch(() => undefined)
+              : examPackage?.tosSourceFingerprint;
+            const report = validateExtractedQuestions(aligned.alignedQuestions, resolvedTos);
+            const duplicateMatch = findDuplicateFingerprintMatch(qSourceFingerprint);
+            const elapsedMs =
+              typeof payload.elapsedMs === 'number' && payload.elapsedMs > 0
+                ? payload.elapsedMs
+                : Math.max(1, Math.round(performance.now() - runStartPerf));
+
+            setStageDetail(
+              `Extracted ${report.totalItems} verbatim items in ${(elapsedMs / 1000).toFixed(2)}s (${elapsedMs} ms) · ${report.tosMatchedCount} TOS matched`
+            );
+            setActiveStage(6);
+
+            const qMethod: 'Local Upload' | 'Google Drive' | 'Google Link' = batchQFile
+              ? 'Local Upload'
+              : driveToken
+              ? 'Google Drive'
+              : 'Google Link';
+            const tosMethod: 'Local Upload' | 'Google Drive' | 'Google Link' | undefined =
+              payload.tosSource === 'upload'
+                ? 'Local Upload'
+                : payload.tosSource === 'google_drive'
+                ? driveToken
+                  ? 'Google Drive'
+                  : 'Google Link'
+                : payload.tosSource === 'integrated'
+                ? qMethod
+                : undefined;
+
+            const hasDetectedOrUploadedTos = Boolean(
+              payload.tosEntries && payload.tosEntries.length > 0
+            );
+            const cacheKey = qSourceFingerprint
+              ? buildFileCacheKey('questionnaire', qSourceFingerprint)
+              : undefined;
+            const finalQuestions = cloneQuestionsSnapshot(aligned.alignedQuestions);
+
+            setStagedImport({
+              sourceName: payload.fileName || batchQFile?.name || 'Uploaded Questionnaire',
+              sourceMethod: qMethod,
+              extractionMode: 'deterministic',
+              examTitle:
+                batchTitleInput.trim() ||
+                payload.examTitle ||
+                `${subjectHeader} — ${term} Examination`,
+              examInstructions: payload.examInstructions || '',
+              rawExtractedText: payload.rawExtractedText || '',
+              sourceFingerprint: qSourceFingerprint,
+              tosSourceFingerprint,
+              stagedTosEntries: hasDetectedOrUploadedTos ? payload.tosEntries : undefined,
+              stagedTosSourceName: hasDetectedOrUploadedTos
+                ? payload.tosFileName || undefined
+                : undefined,
+              stagedTosSourceMethod: tosMethod,
+              duplicateMatch,
+              questions: finalQuestions,
+              baselineQuestions: cloneQuestionsSnapshot(finalQuestions),
+              elapsedMs,
+              cacheKey,
+              isLiveEditing: false,
+            });
+
+            setBatchQFile(null);
+            setBatchQGoogleUrl('');
+            setBatchTosFile(null);
+            setBatchTosGoogleUrl('');
+            setBatchTitleInput('');
+            return;
+          }
+
+          // If Google Drive link failed with an explicit permission/link error, surface it immediately
+          if (
+            !fastParsed.ok &&
+            !fastParsed.data?.needsOcr &&
+            !batchQFile &&
+            fastParsed.status !== 404 &&
+            fastParsed.status < 500 &&
+            (fastParsed.data?.error || fastParsed.errorText)
+          ) {
+            throw new Error(fastParsed.data?.error || fastParsed.errorText);
+          }
+          // Otherwise fall through cleanly to browser-side deterministic + scanned OCR pipeline
+        } catch (fastErr) {
+          if (
+            fastErr instanceof Error &&
+            (fastErr.name === 'AbortError' ||
+              /Google|Anyone with the link|Only links|file ID|limit|sign-in|restricted/i.test(
+                fastErr.message
+              ))
+          ) {
+            throw fastErr.name === 'AbortError'
+              ? new Error('Extraction timed out after 20 seconds. Check your Google Drive sharing settings or upload a local file.')
+              : fastErr;
+          }
+        }
+      }
 
       // Stage 1: Read source document(s)
       let qBuffer: ArrayBuffer;
@@ -1462,6 +1675,9 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         hasTosSource ||
         Boolean(extractedQ.embeddedTosEntries && extractedQ.embeddedTosEntries.length > 0);
 
+      const finalFallbackQuestions = cloneQuestionsSnapshot(aligned.alignedQuestions);
+      const fallbackElapsedMs = Math.max(1, Math.round(performance.now() - runStartPerf));
+
       setStagedImport({
         sourceName: extractedQ.resolvedName,
         sourceMethod: qMethod,
@@ -1475,7 +1691,9 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         stagedTosSourceName: hasDetectedOrUploadedTos ? resolvedTosName : undefined,
         stagedTosSourceMethod: resolvedTosMethod,
         duplicateMatch,
-        questions: aligned.alignedQuestions,
+        questions: finalFallbackQuestions,
+        baselineQuestions: cloneQuestionsSnapshot(finalFallbackQuestions),
+        elapsedMs: fallbackElapsedMs,
         cacheKey,
         isLiveEditing: false,
       });
@@ -1640,10 +1858,21 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
   const stageExtractedQuestionnaire = (
     extracted: ExtractedQuestionnairePayload,
     sourceMethod: 'Local Upload' | 'Google Drive' | 'Google Link',
-    cacheKey?: string
+    cacheKey?: string,
+    elapsedMs?: number
   ) => {
-    const aligned = alignQuestionsWithTOS(extracted.questions, currentTos);
+    const resolvedTos =
+      currentTos.length > 0
+        ? currentTos
+        : extracted.embeddedTosEntries && extracted.embeddedTosEntries.length > 0
+        ? extracted.embeddedTosEntries
+        : [];
+    const aligned = alignQuestionsWithTOS(extracted.questions, resolvedTos);
     const duplicateMatch = findDuplicateFingerprintMatch(extracted.sourceFingerprint);
+    const hasEmbeddedTos =
+      currentTos.length === 0 &&
+      Boolean(extracted.embeddedTosEntries && extracted.embeddedTosEntries.length > 0);
+    const snapshotQuestions = cloneQuestionsSnapshot(aligned.alignedQuestions);
     setStagedImport({
       sourceName: extracted.resolvedName,
       sourceMethod,
@@ -1652,14 +1881,20 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       examInstructions: extracted.examInstructions || examPackage?.examInstructions,
       rawExtractedText: extracted.rawExtractedText,
       sourceFingerprint: extracted.sourceFingerprint,
+      stagedTosEntries: hasEmbeddedTos ? extracted.embeddedTosEntries : undefined,
+      stagedTosSourceName: hasEmbeddedTos ? `${extracted.resolvedName} (Integrated TOS)` : undefined,
+      stagedTosSourceMethod: hasEmbeddedTos ? sourceMethod : undefined,
       duplicateMatch,
-      questions: aligned.alignedQuestions,
+      questions: snapshotQuestions,
+      baselineQuestions: cloneQuestionsSnapshot(snapshotQuestions),
+      elapsedMs,
       cacheKey,
       isLiveEditing: false,
     });
   };
 
   const handleQuestionnaireLocalFile = async (file: File) => {
+    const startPerf = performance.now();
     setQError(null);
     setQSuccess(null);
     setQLoading(true);
@@ -1672,13 +1907,16 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       const cached = getCachedQuestionnaire(cacheKey);
       if (cached && cached.questions.length > 0) {
         const aligned = alignQuestionsWithTOS(cached.questions, currentTos);
+        const snapshotQuestions = cloneQuestionsSnapshot(aligned.alignedQuestions);
         setStagedImport({
           sourceName: file.name,
           sourceMethod: 'Local Upload',
           extractionMode: 'deterministic',
           sourceFingerprint: fileHash,
           duplicateMatch: findDuplicateFingerprintMatch(fileHash),
-          questions: aligned.alignedQuestions,
+          questions: snapshotQuestions,
+          baselineQuestions: cloneQuestionsSnapshot(snapshotQuestions),
+          elapsedMs: Math.max(1, Math.round(performance.now() - startPerf)),
           cacheKey,
           noteSuffix: 'loaded from cache',
           isLiveEditing: false,
@@ -1693,7 +1931,12 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         tosForHint: currentTos,
         onProgress: (p) => setQProgress(p),
       });
-      stageExtractedQuestionnaire(extracted, 'Local Upload', cacheKey);
+      stageExtractedQuestionnaire(
+        extracted,
+        'Local Upload',
+        cacheKey,
+        Math.max(1, Math.round(performance.now() - startPerf))
+      );
     } catch (err) {
       setQError(err instanceof Error ? err.message : 'Failed to generate questions from file.');
     } finally {
@@ -1703,6 +1946,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
   };
 
   const handleQuestionnaireDriveFileSelected = async (downloaded: GoogleDriveDownloadResult) => {
+    const startPerf = performance.now();
     setQError(null);
     setQSuccess(null);
     setQLoading(true);
@@ -1721,7 +1965,12 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         tosForHint: currentTos,
         onProgress: (p) => setQProgress(p),
       });
-      stageExtractedQuestionnaire(extracted, 'Google Drive', cacheKey);
+      stageExtractedQuestionnaire(
+        extracted,
+        'Google Drive',
+        cacheKey,
+        Math.max(1, Math.round(performance.now() - startPerf))
+      );
     } catch (err) {
       setQError(
         err instanceof Error ? err.message : 'Failed to extract questions from Google Drive file.'
@@ -1739,6 +1988,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     e.preventDefault();
     const cleanUrl = normalizeGoogleLink(qGoogleUrl);
     if (!cleanUrl) return;
+    const startPerf = performance.now();
     setQError(null);
     setQSuccess(null);
     setQLoading(true);
@@ -1760,7 +2010,8 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       stageExtractedQuestionnaire(
         extracted,
         dl.usedDriveApi ? 'Google Drive' : 'Google Link',
-        googleCacheKey
+        googleCacheKey,
+        Math.max(1, Math.round(performance.now() - startPerf))
       );
       setQGoogleUrl('');
     } catch (err) {
@@ -1811,6 +2062,12 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     const finalTos = shouldUpdateTos ? recognizedTos : currentTos;
     const finalReport = validateExtractedQuestions(sortedQuestions, finalTos);
 
+    const totalPoints = Number(
+      sortedQuestions
+        .reduce((acc, q) => acc + (typeof q.points === 'number' && Number.isFinite(q.points) ? q.points : 1), 0)
+        .toFixed(2)
+    );
+
     upsertPackage({
       questions: sortedQuestions,
       examTitle: examTitle?.trim() || examPackage?.examTitle,
@@ -1835,6 +2092,8 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
         unverifiedAnswerCount: finalReport.unverifiedAnswerItemNumbers.length,
         uncertainOcrCount: finalReport.uncertainOcrItemNumbers.length,
         duplicateWarning: Boolean(stagedImport.duplicateMatch),
+        extractionElapsedMs: stagedImport.elapsedMs,
+        totalPoints,
       },
       ...(shouldUpdateTos
         ? {
@@ -1849,7 +2108,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
     });
 
     setQSuccess(
-      `Saved & published ${sortedQuestions.length} exact original exam items from ${
+      `Saved & published ${sortedQuestions.length} exact original exam items (${totalPoints} total pts) from ${
         stagedImport.sourceName
       }${shouldUpdateTos ? ` with ${recognizedTos.length} TOS competencies` : ''} ${
         isCloudConnected ? 'to Firestore (Live Synced)' : '(saved locally)'
@@ -1895,6 +2154,7 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
   );
 
   const openLivePreviewEditor = () => {
+    const liveSnapshot = cloneQuestionsSnapshot(currentQuestions);
     setStagedImport({
       sourceName: examPackage?.questionnaireSourceName || 'Published Questionnaire',
       sourceMethod: 'Live Preview',
@@ -1903,11 +2163,9 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
       examInstructions: examPackage?.examInstructions,
       sourceFingerprint: examPackage?.sourceFingerprint,
       tosSourceFingerprint: examPackage?.tosSourceFingerprint,
-      questions: currentQuestions.map((q) => ({
-        ...q,
-        originalQuestionNumber: q.originalQuestionNumber ?? q.itemNumber,
-        choices: { ...q.choices },
-      })),
+      elapsedMs: examPackage?.importMetadata?.extractionElapsedMs,
+      questions: liveSnapshot,
+      baselineQuestions: cloneQuestionsSnapshot(liveSnapshot),
       isLiveEditing: true,
     });
   };
@@ -2394,8 +2652,9 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                   Automated Questionnaire &amp; TOS Exam Generator
                 </h2>
                 <p className="text-[11px] text-rose-100 mt-0.5">
-                  Attach your original Questionnaire + optional TOS (local files or Google Drive
-                  links) to automatically extract, align, validate, and preview within minutes.
+                  Instant local extraction for Word (.docx/.doc), Excel (.xlsx), text PDF &amp; TXT
+                  right in your browser — works locally with zero wait, plus optional Google Drive
+                  links.
                 </p>
               </div>
               <span className="text-[11px] font-mono bg-white/15 px-2.5 py-1 rounded text-[#FBF1D6]">
@@ -2537,24 +2796,44 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                   placeholder={`Optional Exam Title (defaults to detected title or "${subjectHeader} — ${term} Examination")`}
                   className="flex-1 min-w-[240px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-md focus:outline-none focus:border-[#661224]"
                 />
-                <button
-                  type="button"
-                  disabled={batchRunning || (!batchQFile && !batchQGoogleUrl.trim())}
-                  onClick={() => void handleStartAutomaticGeneration()}
-                  className="inline-flex items-center justify-center gap-2 px-5 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                >
-                  {batchRunning ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      Generating Exam ({batchElapsedSec.toFixed(1)}s)...
-                    </>
-                  ) : (
-                    <>
-                      <Zap className="w-4 h-4 text-[#FBF1D6]" />
-                      Start Automatic Generation
-                    </>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={batchRunning || (!batchQFile && !batchQGoogleUrl.trim())}
+                    onClick={() => void handleStartAutomaticGeneration()}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    {batchRunning ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        Extracting Exam ({batchElapsedSec.toFixed(1)}s)...
+                      </>
+                    ) : (
+                      <>
+                        <Zap className="w-4 h-4 text-[#FBF1D6]" />
+                        Extract Questions &amp; TOS
+                      </>
+                    )}
+                  </button>
+                  {(batchQFile || batchQGoogleUrl || batchTosFile || batchTosGoogleUrl || batchTitleInput) && (
+                    <button
+                      type="button"
+                      disabled={batchRunning}
+                      onClick={() => {
+                        setBatchQFile(null);
+                        setBatchQGoogleUrl('');
+                        setBatchTosFile(null);
+                        setBatchTosGoogleUrl('');
+                        setBatchTitleInput('');
+                        setBatchError(null);
+                        setActiveStage(0);
+                      }}
+                      className="px-3.5 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    >
+                      Clear All
+                    </button>
                   )}
-                </button>
+                </div>
               </div>
 
               {/* 7-Stage Processing Progress Stepper */}
@@ -3143,6 +3422,9 @@ export const TOSQuestionnaireView: React.FC<TOSQuestionnaireViewProps> = ({
                         {q.questionText}
                       </p>
                       <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[10px] font-mono font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 px-1.5 py-0.5 rounded">
+                          {q.points ?? 1} {(q.points ?? 1) === 1 ? 'pt' : 'pts'}
+                        </span>
                         {q.tosMatched && (
                           <span className="text-[10px] font-medium text-[#6B4605] bg-[#FEFAEE] border border-[#E8D5A3] px-1.5 py-0.5 rounded">
                             TOS

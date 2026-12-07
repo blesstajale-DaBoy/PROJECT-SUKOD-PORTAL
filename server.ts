@@ -6,10 +6,12 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import mammoth from 'mammoth';
+import multer from 'multer';
 import nodemailer from 'nodemailer';
 import * as XLSX from 'xlsx';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
+  alignQuestionsWithTOS,
   extractDocxEmbeddedImages,
   extractDocxTextFromBuffer,
   extractExamHeaderMetadata,
@@ -17,6 +19,12 @@ import {
   parseTOSTextLocally,
   splitIntegratedExamDocument,
 } from './src/utils/documentParsers.ts';
+import {
+  extractSpreadsheetAsText,
+  parseQuestionnaireSpreadsheetBuffer,
+  parseTOSSpreadsheetBuffer,
+} from './src/utils/excelService.ts';
+import type { ExamQuestion, TOSEntry } from './src/types/assessment.ts';
 
 function getServerGeminiClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -1196,78 +1204,316 @@ function extractDriveIdFromUrlOrId(rawUrl: string): string | null {
 
 async function fetchGoogleDriveWithBearerToken(
   googleUrlOrId: string,
-  bearerToken: string
+  bearerToken: string,
+  timeoutMs = 12_000
 ): Promise<{ buffer: Buffer; mimeType: string; fileName: string }> {
   const fileId = extractDriveIdFromUrlOrId(googleUrlOrId);
   if (!fileId) {
     throw new Error('Could not extract a Google Drive file ID from that link.');
   }
 
-  const metaRes = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const metaRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        fileId
+      )}?fields=id,name,mimeType,size&supportsAllDrives=true`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${bearerToken}` },
+        signal: controller.signal,
+      }
+    );
+    if (!metaRes.ok) {
+      throw new Error(`Google Drive API metadata lookup failed (HTTP ${metaRes.status}).`);
+    }
+    const meta = (await metaRes.json()) as { name?: string; mimeType?: string };
+    const origName = meta.name || `Google_Drive_${fileId.slice(0, 8)}`;
+    const origMime = (meta.mimeType || '').toLowerCase();
+
+    let downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
       fileId
-    )}?fields=id,name,mimeType,size&supportsAllDrives=true`,
-    {
+    )}?alt=media&supportsAllDrives=true`;
+    let resolvedMime = origMime || 'application/octet-stream';
+    let resolvedName = origName;
+
+    if (origMime === 'application/vnd.google-apps.document') {
+      resolvedMime =
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      resolvedName = origName.toLowerCase().endsWith('.docx') ? origName : `${origName}.docx`;
+      downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        fileId
+      )}/export?mimeType=${encodeURIComponent(resolvedMime)}`;
+    } else if (origMime === 'application/vnd.google-apps.spreadsheet') {
+      resolvedMime =
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      resolvedName = origName.toLowerCase().endsWith('.xlsx') ? origName : `${origName}.xlsx`;
+      downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        fileId
+      )}/export?mimeType=${encodeURIComponent(resolvedMime)}`;
+    } else if (origMime === 'application/vnd.google-apps.presentation') {
+      resolvedMime = 'text/plain';
+      resolvedName = `${origName}.txt`;
+      downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        fileId
+      )}/export?mimeType=${encodeURIComponent(resolvedMime)}`;
+    }
+
+    const fileRes = await fetch(downloadUrl, {
       method: 'GET',
       headers: { Authorization: `Bearer ${bearerToken}` },
+      signal: controller.signal,
+    });
+    if (!fileRes.ok) {
+      throw new Error(`Google Drive API download failed (HTTP ${fileRes.status}).`);
     }
-  );
-  if (!metaRes.ok) {
-    throw new Error(`Google Drive API metadata lookup failed (HTTP ${metaRes.status}).`);
-  }
-  const meta = (await metaRes.json()) as { name?: string; mimeType?: string };
-  const origName = meta.name || `Google_Drive_${fileId.slice(0, 8)}`;
-  const origMime = (meta.mimeType || '').toLowerCase();
+    const ab = await fileRes.arrayBuffer();
+    const buffer = Buffer.from(ab);
+    if (buffer.byteLength === 0) {
+      throw new Error('The Google Drive file is empty.');
+    }
+    if (buffer.byteLength > MAX_UPLOAD_BYTES) {
+      throw new Error('The Google Drive file exceeds the 18 MB limit.');
+    }
 
-  let downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-    fileId
-  )}?alt=media&supportsAllDrives=true`;
-  let resolvedMime = origMime || 'application/octet-stream';
-  let resolvedName = origName;
+    return {
+      buffer,
+      mimeType: fileRes.headers.get('content-type') || resolvedMime,
+      fileName: resolvedName,
+    };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(`Google Drive download timed out after ${timeoutMs / 1000}s.`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-  if (origMime === 'application/vnd.google-apps.document') {
-    resolvedMime =
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-    resolvedName = origName.toLowerCase().endsWith('.docx') ? origName : `${origName}.docx`;
-    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-      fileId
-    )}/export?mimeType=${encodeURIComponent(resolvedMime)}`;
-  } else if (origMime === 'application/vnd.google-apps.spreadsheet') {
-    resolvedMime =
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-    resolvedName = origName.toLowerCase().endsWith('.xlsx') ? origName : `${origName}.xlsx`;
-    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-      fileId
-    )}/export?mimeType=${encodeURIComponent(resolvedMime)}`;
-  } else if (origMime === 'application/vnd.google-apps.presentation') {
-    resolvedMime = 'text/plain';
-    resolvedName = `${origName}.txt`;
-    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-      fileId
-    )}/export?mimeType=${encodeURIComponent(resolvedMime)}`;
+/**
+ * Extracts readable text layers from digital PDFs in Node memory (zero AI, milliseconds).
+ */
+async function extractPdfTextFromBufferNode(buffer: Buffer): Promise<string> {
+  try {
+    const pdfjsLib = (await import('pdfjs-dist/legacy/build/pdf.mjs')) as unknown as {
+      getDocument: (params: Record<string, unknown>) => {
+        promise: Promise<{
+          numPages: number;
+          getPage: (pageNum: number) => Promise<{
+            getTextContent: () => Promise<{
+              items: Array<{ str?: string; transform?: number[] }>;
+            }>;
+          }>;
+        }>;
+        destroy: () => Promise<void>;
+      };
+    };
+
+    const data = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).slice();
+    const loadingTask = pdfjsLib.getDocument({
+      data,
+      useSystemFonts: true,
+      disableFontFace: true,
+      isEvalSupported: false,
+    });
+    const pdf = await loadingTask.promise;
+    try {
+      const maxPages = Math.min(pdf.numPages, 40);
+      const pageTexts: string[] = [];
+
+      for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+        const page = await pdf.getPage(pageNum);
+        const content = await page.getTextContent();
+        const rows: Array<{ y: number; parts: Array<{ x: number; text: string }> }> = [];
+
+        for (const item of content.items || []) {
+          const str = (item.str || '').replace(/\s+/g, ' ');
+          if (!str.trim()) continue;
+          const x = Array.isArray(item.transform) ? item.transform[4] : 0;
+          const y = Array.isArray(item.transform) ? item.transform[5] : 0;
+          let row = rows.find((r) => Math.abs(r.y - y) <= 3.5);
+          if (!row) {
+            row = { y, parts: [] };
+            rows.push(row);
+          }
+          row.parts.push({ x, text: str });
+        }
+
+        rows.sort((a, b) => b.y - a.y);
+        const lines: string[] = [];
+        for (const row of rows) {
+          row.parts.sort((a, b) => a.x - b.x);
+          let line = '';
+          let prevX: number | null = null;
+          for (const part of row.parts) {
+            if (prevX !== null && part.x - prevX > 18 && !line.endsWith(' ')) {
+              line += ' ';
+            } else if (line && !line.endsWith(' ') && !part.text.startsWith(' ')) {
+              line += ' ';
+            }
+            line += part.text;
+            prevX = part.x + part.text.length * 4;
+          }
+          const trimmed = line.replace(/\s+/g, ' ').trim();
+          if (trimmed) lines.push(trimmed);
+        }
+        if (lines.length > 0) pageTexts.push(lines.join('\n'));
+      }
+
+      return pageTexts.join('\n').trim();
+    } finally {
+      await loadingTask.destroy().catch(() => undefined);
+    }
+  } catch {
+    return '';
+  }
+}
+
+function bufferToArrayBufferCopy(buf: Buffer): ArrayBuffer {
+  const copy = new Uint8Array(buf.byteLength);
+  copy.set(buf);
+  return copy.buffer;
+}
+
+function detectFastDocumentKind(
+  buffer: Buffer,
+  fileName: string,
+  mimeType: string
+): 'docx' | 'pdf' | 'xlsx' | 'doc' | 'text' | 'image' | null {
+  const lowerName = (fileName || '').toLowerCase();
+  const lowerMime = (mimeType || '').toLowerCase();
+
+  const isPdfMagic =
+    buffer.byteLength >= 4 && buffer.subarray(0, 4).toString('ascii') === '%PDF';
+  if (isPdfMagic || lowerName.endsWith('.pdf') || lowerMime.includes('application/pdf')) {
+    return 'pdf';
   }
 
-  const fileRes = await fetch(downloadUrl, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${bearerToken}` },
-  });
-  if (!fileRes.ok) {
-    throw new Error(`Google Drive API download failed (HTTP ${fileRes.status}).`);
-  }
-  const ab = await fileRes.arrayBuffer();
-  const buffer = Buffer.from(ab);
-  if (buffer.byteLength === 0) {
-    throw new Error('The Google Drive file is empty.');
-  }
-  if (buffer.byteLength > MAX_UPLOAD_BYTES) {
-    throw new Error('The Google Drive file exceeds the 18 MB limit.');
+  const isPngMagic =
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47;
+  const isJpegMagic =
+    buffer.byteLength >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff;
+  if (isPngMagic || isJpegMagic || lowerMime.startsWith('image/')) {
+    return 'image';
   }
 
-  return {
-    buffer,
-    mimeType: fileRes.headers.get('content-type') || resolvedMime,
-    fileName: resolvedName,
-  };
+  const isZip =
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b &&
+    buffer[2] === 0x03 &&
+    buffer[3] === 0x04;
+  if (isZip) {
+    const probe = buffer.subarray(0, Math.min(buffer.byteLength, 65536)).toString('latin1');
+    if (
+      probe.includes('word/') ||
+      lowerName.endsWith('.docx') ||
+      lowerMime.includes('wordprocessingml.document')
+    ) {
+      return 'docx';
+    }
+    if (
+      probe.includes('xl/') ||
+      lowerName.endsWith('.xlsx') ||
+      lowerMime.includes('spreadsheetml')
+    ) {
+      return 'xlsx';
+    }
+    return lowerName.endsWith('.docx') ? 'docx' : 'xlsx';
+  }
+
+  const isOle =
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0xd0 &&
+    buffer[1] === 0xcf &&
+    buffer[2] === 0x11 &&
+    buffer[3] === 0xe0;
+  if (isOle) {
+    const probe = buffer.subarray(0, Math.min(buffer.byteLength, 131072)).toString('latin1');
+    if (
+      lowerName.endsWith('.doc') ||
+      lowerMime === 'application/msword' ||
+      probe.includes('WordDocument') ||
+      probe.includes('W\x00o\x00r\x00d\x00D\x00o\x00c')
+    ) {
+      return 'doc';
+    }
+    return 'xlsx';
+  }
+
+  if (
+    lowerName.endsWith('.xlsx') ||
+    lowerName.endsWith('.xls') ||
+    lowerName.endsWith('.csv') ||
+    lowerMime.includes('spreadsheet') ||
+    lowerMime.includes('excel') ||
+    lowerMime === 'text/csv'
+  ) {
+    return 'xlsx';
+  }
+  if (lowerName.endsWith('.docx') || lowerMime.includes('wordprocessingml.document')) {
+    return 'docx';
+  }
+  if (lowerName.endsWith('.doc') || lowerMime === 'application/msword') {
+    return 'doc';
+  }
+  if (
+    lowerName.endsWith('.txt') ||
+    lowerName.endsWith('.md') ||
+    lowerMime.startsWith('text/')
+  ) {
+    return 'text';
+  }
+
+  return 'text';
+}
+
+async function extractTextFastFromBuffer(
+  buffer: Buffer,
+  fileKind: 'docx' | 'pdf' | 'xlsx' | 'doc' | 'text',
+  target: 'questionnaire' | 'tos' = 'questionnaire'
+): Promise<string> {
+  if (fileKind === 'docx') {
+    const ab = bufferToArrayBufferCopy(buffer);
+    try {
+      const numbered = await extractDocxTextFromBuffer(ab);
+      if (numbered && numbered.trim().length > 10) {
+        return numbered.replace(/\r\n/g, '\n');
+      }
+    } catch {
+      // Fall back to mammoth.extractRawText
+    }
+    const { value } = await mammoth.extractRawText({ buffer }).catch(() => ({ value: '' }));
+    return value.replace(/\r\n/g, '\n').trim();
+  }
+
+  if (fileKind === 'pdf') {
+    return (await extractPdfTextFromBufferNode(buffer)).replace(/\r\n/g, '\n');
+  }
+
+  if (fileKind === 'xlsx') {
+    return extractSpreadsheetAsText(bufferToArrayBufferCopy(buffer), target);
+  }
+
+  if (fileKind === 'doc') {
+    return extractReadableTextFromLegacyDoc(buffer);
+  }
+
+  const utf8 = buffer.toString('utf-8').replace(/\r\n/g, '\n').trim();
+  if (/^<!doctype\s+html|^<html\b/i.test(utf8.slice(0, 500))) {
+    return extractReadableTextFromGoogleHtml(utf8);
+  }
+  return utf8;
 }
 
 function extractReadableTextFromLegacyDoc(buffer: Buffer): string {
@@ -1477,8 +1723,17 @@ async function extractDocumentTextVerbatim(payload: {
   }
 
   if (isPdfMagic || mimeType === 'application/pdf' || lowerName.endsWith('.pdf')) {
+    const pdfText = await extractPdfTextFromBufferNode(buffer);
+    const hasSubstantivePdfText =
+      pdfText.length >= 80 && (pdfText.match(/[A-Za-z]{2,}/g) || []).length >= 12;
+    if (hasSubstantivePdfText) {
+      return {
+        extractedText: pdfText,
+        resolvedFileName,
+      };
+    }
     return {
-      extractedText: '',
+      extractedText: pdfText,
       resolvedFileName,
       inlinePart: {
         mimeType: 'application/pdf',
@@ -2888,6 +3143,298 @@ export function createApiApp() {
       } else {
         res.status(400).json({ error: message });
       }
+    }
+  });
+
+  // 4. Unified Zero-AI Fast Questionnaire + TOS Extractor (multipart/form-data OR Google Drive link)
+  // Pure in-memory Buffer (zero disk I/O), parallel Questionnaire + TOS parsing, exact Question #1 verbatim parity.
+  const FAST_EXTRACT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per file
+  const fastUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: FAST_EXTRACT_MAX_BYTES,
+      files: 2,
+      fields: 12,
+    },
+  });
+
+  const handleFastMultipart = (req: Request, res: Response, next: NextFunction) => {
+    const ct = (req.headers['content-type'] || '').toLowerCase();
+    if (!ct.includes('multipart/form-data')) {
+      next();
+      return;
+    }
+    fastUpload.fields([
+      { name: 'questionnaire', maxCount: 1 },
+      { name: 'tos', maxCount: 1 },
+    ])(req, res, (err: unknown) => {
+      if (err) {
+        if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({
+            error: 'Uploaded file exceeds the 10 MB limit.',
+          });
+          return;
+        }
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid multipart file upload.',
+        });
+        return;
+      }
+      next();
+    });
+  };
+
+  async function resolveDriveFileFast(
+    rawUrl: string,
+    preferFormat: 'excel' | 'raw',
+    bearerToken: string | null
+  ): Promise<{ buffer: Buffer; mimeType: string; fileName: string }> {
+    const effectiveToken =
+      bearerToken || (process.env.GOOGLE_DRIVE_ACCESS_TOKEN || '').trim() || null;
+
+    if (effectiveToken) {
+      try {
+        return await fetchGoogleDriveWithBearerToken(rawUrl, effectiveToken);
+      } catch {
+        // Fall through to validated public Google Drive / Docs / Sheets download
+      }
+    }
+    return fetchValidatedGoogleFile(rawUrl, preferFormat);
+  }
+
+  app.post('/api/extract-questionnaire', handleFastMultipart, async (req: Request, res: Response) => {
+    const startMs = performance.now();
+
+    try {
+      const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
+      const qUploaded = filesMap.questionnaire?.[0];
+      const tosUploaded = filesMap.tos?.[0];
+      const bodyObj = (req.body || {}) as Record<string, unknown>;
+      const driveUrl = typeof bodyObj.driveUrl === 'string' ? bodyObj.driveUrl.trim() : '';
+      const tosDriveUrl =
+        typeof bodyObj.tosDriveUrl === 'string' ? bodyObj.tosDriveUrl.trim() : '';
+      const bearerToken = extractBearerTokenFromReq(req);
+
+      if (!qUploaded && !driveUrl) {
+        res.status(400).json({
+          error: "Provide either a 'questionnaire' file upload or a 'driveUrl' Google Drive link.",
+        });
+        return;
+      }
+
+      // Resolve Questionnaire bytes and optional TOS bytes in parallel for maximum speed
+      const resolveQuestionnaireInput = async (): Promise<{
+        buffer: Buffer;
+        fileName: string;
+        mimeType: string;
+        source: 'upload' | 'google_drive';
+      }> => {
+        if (qUploaded) {
+          if (qUploaded.size === 0 || qUploaded.size > FAST_EXTRACT_MAX_BYTES) {
+            throw new Error('Questionnaire file must be non-empty and 10 MB or smaller.');
+          }
+          return {
+            buffer: qUploaded.buffer,
+            fileName: qUploaded.originalname || 'questionnaire',
+            mimeType: qUploaded.mimetype || '',
+            source: 'upload',
+          };
+        }
+        const fetched = await resolveDriveFileFast(driveUrl, 'raw', bearerToken);
+        if (fetched.buffer.byteLength > FAST_EXTRACT_MAX_BYTES) {
+          throw new Error('Google Drive questionnaire file exceeds the 10 MB limit.');
+        }
+        return {
+          buffer: fetched.buffer,
+          fileName: fetched.fileName,
+          mimeType: fetched.mimeType,
+          source: 'google_drive',
+        };
+      };
+
+      const resolveTosInput = async (): Promise<{
+        entries: TOSEntry[];
+        tosSource: 'upload' | 'google_drive' | null;
+        tosFileName: string | null;
+      }> => {
+        if (tosUploaded && tosUploaded.size > 0) {
+          if (tosUploaded.size > FAST_EXTRACT_MAX_BYTES) {
+            throw new Error('TOS file must be 10 MB or smaller.');
+          }
+          const kind = detectFastDocumentKind(
+            tosUploaded.buffer,
+            tosUploaded.originalname,
+            tosUploaded.mimetype
+          );
+          if (!kind || kind === 'image') {
+            throw new Error(
+              'Unsupported TOS format for fast zero-AI extraction. Use .xlsx, .xls, .csv, .docx, .pdf, or .txt.'
+            );
+          }
+          let entries: TOSEntry[] = [];
+          if (kind === 'xlsx') {
+            entries = parseTOSSpreadsheetBuffer(bufferToArrayBufferCopy(tosUploaded.buffer));
+          }
+          if (entries.length === 0) {
+            const tosText = await extractTextFastFromBuffer(tosUploaded.buffer, kind, 'tos');
+            if (tosText.trim()) {
+              entries = parseTOSTextLocally(tosText, { allowFallback: true });
+            }
+          }
+          return {
+            entries,
+            tosSource: 'upload',
+            tosFileName: tosUploaded.originalname || 'TOS',
+          };
+        }
+
+        if (tosDriveUrl) {
+          const fetched = await resolveDriveFileFast(tosDriveUrl, 'excel', bearerToken);
+          if (fetched.buffer.byteLength > FAST_EXTRACT_MAX_BYTES) {
+            throw new Error('TOS Google Drive file exceeds the 10 MB limit.');
+          }
+          const kind = detectFastDocumentKind(fetched.buffer, fetched.fileName, fetched.mimeType);
+          if (!kind || kind === 'image') {
+            throw new Error(
+              'Unsupported TOS file type from Google Drive. Use Google Sheets, .xlsx, .csv, .docx, or text-based .pdf.'
+            );
+          }
+          let entries: TOSEntry[] = [];
+          if (kind === 'xlsx') {
+            entries = parseTOSSpreadsheetBuffer(bufferToArrayBufferCopy(fetched.buffer));
+          }
+          if (entries.length === 0) {
+            const tosText = await extractTextFastFromBuffer(fetched.buffer, kind, 'tos');
+            if (tosText.trim()) {
+              entries = parseTOSTextLocally(tosText, { allowFallback: true });
+            }
+          }
+          return {
+            entries,
+            tosSource: 'google_drive',
+            tosFileName: fetched.fileName,
+          };
+        }
+
+        return { entries: [], tosSource: null, tosFileName: null };
+      };
+
+      const [qInput, tosResolved] = await Promise.all([
+        resolveQuestionnaireInput(),
+        resolveTosInput(),
+      ]);
+
+      const qKind = detectFastDocumentKind(qInput.buffer, qInput.fileName, qInput.mimeType);
+      if (!qKind || qKind === 'image') {
+        res.status(422).json({
+          error:
+            'Image-only file detected. Upload an editable .docx, text-based .pdf, .xlsx, .csv, or .txt file for instant zero-AI extraction.',
+          needsOcr: true,
+        });
+        return;
+      }
+
+      let rawQuestions: ExamQuestion[] = [];
+      let embeddedTosEntries: TOSEntry[] = [];
+      let rawText = '';
+
+      if (qKind === 'xlsx') {
+        const ab = bufferToArrayBufferCopy(qInput.buffer);
+        rawQuestions = parseQuestionnaireSpreadsheetBuffer(ab);
+        if (tosResolved.entries.length === 0) {
+          embeddedTosEntries = parseTOSSpreadsheetBuffer(ab);
+        }
+        if (rawQuestions.length === 0) {
+          rawText = extractSpreadsheetAsText(ab, 'questionnaire');
+        }
+      } else {
+        rawText = await extractTextFastFromBuffer(qInput.buffer, qKind, 'questionnaire');
+      }
+
+      let examTitle = '';
+      let examInstructions = '';
+      if (rawText.trim()) {
+        const splitDoc = splitIntegratedExamDocument(rawText);
+        const headerMeta = extractExamHeaderMetadata(splitDoc.questionnaireText || rawText);
+        examTitle = headerMeta.examTitle;
+        examInstructions = headerMeta.examInstructions;
+
+        if (tosResolved.entries.length === 0 && splitDoc.hasTosSection) {
+          embeddedTosEntries = parseTOSTextLocally(splitDoc.tosText, { allowFallback: false });
+        }
+
+        const effectiveTosHint =
+          tosResolved.entries.length > 0 ? tosResolved.entries : embeddedTosEntries;
+
+        if (rawQuestions.length === 0) {
+          rawQuestions = parseQuestionnaireTextLocally(rawText, effectiveTosHint, {
+            allowUnnumberedFallback: false,
+          });
+        }
+        if (rawQuestions.length === 0 && rawText.trim().length >= 20) {
+          rawQuestions = parseQuestionnaireTextLocally(rawText, effectiveTosHint, {
+            allowUnnumberedFallback: true,
+          });
+        }
+      }
+
+      if (rawQuestions.length === 0) {
+        res.status(422).json({
+          error:
+            'No readable text layer found in that file. If uploading a scanned PDF, verify it contains selectable text or let SUKOD run scanned OCR fallback.',
+          needsOcr: qKind === 'pdf',
+        });
+        return;
+      }
+
+      const finalTosEntries =
+        tosResolved.entries.length > 0 ? tosResolved.entries : embeddedTosEntries;
+      const finalTosSource =
+        tosResolved.tosSource ?? (embeddedTosEntries.length > 0 ? 'integrated' : null);
+      const finalTosFileName =
+        tosResolved.tosFileName ??
+        (embeddedTosEntries.length > 0 ? `${qInput.fileName} (Integrated TOS)` : null);
+
+      const aligned = alignQuestionsWithTOS(rawQuestions, finalTosEntries);
+      const sortedQuestions = [...aligned.alignedQuestions].sort(
+        (a, b) => (a.originalQuestionNumber ?? a.itemNumber) - (b.originalQuestionNumber ?? b.itemNumber)
+      );
+
+      const answerKey: Record<number, 'A' | 'B' | 'C' | 'D'> = {};
+      for (const q of sortedQuestions) {
+        if (q.answerVerified) {
+          answerKey[q.originalQuestionNumber ?? q.itemNumber] = q.correctAnswer;
+        }
+      }
+
+      const totalPoints = Number(
+        sortedQuestions
+          .reduce((sum, q) => sum + (typeof q.points === 'number' && Number.isFinite(q.points) ? q.points : 1), 0)
+          .toFixed(2)
+      );
+      const elapsedMs = Math.max(1, Math.round(performance.now() - startMs));
+
+      res.status(200).json({
+        source: qInput.source,
+        tosSource: finalTosSource,
+        fileName: qInput.fileName,
+        fileType: qKind,
+        tosFileName: finalTosFileName,
+        examTitle,
+        examInstructions,
+        rawExtractedText: rawText.slice(0, 30000),
+        questionCount: sortedQuestions.length,
+        totalPoints,
+        questions: sortedQuestions,
+        tosEntries: finalTosEntries,
+        answerKey,
+        elapsedMs,
+        mode: 'deterministic',
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Failed to extract questionnaire and TOS.';
+      res.status(422).json({ error: message });
     }
   });
 

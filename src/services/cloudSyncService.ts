@@ -1095,15 +1095,18 @@ async function upsertRecord(
   updateData: Record<string, unknown>
 ): Promise<void> {
   const ref = doc(db, colName, docId);
+  let activeOp: OperationType = OperationType.GET;
   try {
     const existing = await getDoc(ref);
     if (existing.exists()) {
+      activeOp = OperationType.UPDATE;
       await updateDoc(ref, updateData);
     } else {
+      activeOp = OperationType.CREATE;
       await setDoc(ref, createData);
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `${colName}/${docId}`);
+    handleFirestoreError(err, activeOp, `${colName}/${docId}`);
   }
 }
 

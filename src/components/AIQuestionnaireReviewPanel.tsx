@@ -10,6 +10,7 @@ import {
   FileWarning,
   Filter,
   Loader2,
+  RotateCcw,
   ShieldAlert,
   Trash2,
   X,
@@ -41,6 +42,8 @@ export interface StagedQuestionnaireImport {
   stagedTosSourceMethod?: 'Local Upload' | 'Google Drive' | 'Google Link';
   duplicateMatch?: DuplicateImportMatch | null;
   questions: ExamQuestion[];
+  baselineQuestions?: ExamQuestion[];
+  elapsedMs?: number;
   cacheKey?: string;
   noteSuffix?: string;
   isLiveEditing?: boolean;
@@ -124,6 +127,22 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
     return issueSet.size;
   }, [validation]);
 
+  const liveTotalPoints = useMemo(() => {
+    const sum = staged.questions.reduce((acc, q) => {
+      const pts = typeof q.points === 'number' && Number.isFinite(q.points) ? q.points : 1;
+      return acc + Math.max(0, pts);
+    }, 0);
+    return Number(sum.toFixed(2));
+  }, [staged.questions]);
+
+  const baselineMap = useMemo(() => {
+    const map = new Map<string, ExamQuestion>();
+    for (const q of staged.baselineQuestions || []) {
+      map.set(q.id, q);
+    }
+    return map;
+  }, [staged.baselineQuestions]);
+
   const visibleQuestions = useMemo(() => {
     if (filterMode === 'all') return staged.questions;
     if (filterMode === 'unmatched_tos') {
@@ -186,6 +205,44 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
               ...q,
               uncertainOcr: false,
               verificationStatus: q.answerVerified ? 'approved' : q.verificationStatus,
+            }
+          : q
+      )
+    );
+  };
+
+  const handleUnsetAnswer = (id: string) => {
+    setConfirmUnverifiedSave(false);
+    onChangeQuestions(
+      staged.questions.map((q) =>
+        q.id === id
+          ? {
+              ...q,
+              answerVerified: false,
+              verificationStatus: 'needs_review',
+            }
+          : q
+      )
+    );
+  };
+
+  const handlePointsChange = (id: string, rawValue: string) => {
+    const parsed = Number(rawValue);
+    const nextPoints =
+      rawValue.trim() === '' || !Number.isFinite(parsed) || parsed < 0 ? 0 : parsed;
+    updateQuestion(id, { points: nextPoints });
+  };
+
+  const handleResetItem = (id: string) => {
+    const original = baselineMap.get(id);
+    if (!original) return;
+    setConfirmUnverifiedSave(false);
+    onChangeQuestions(
+      staged.questions.map((q) =>
+        q.id === id
+          ? {
+              ...original,
+              choices: { ...original.choices },
             }
           : q
       )
@@ -318,15 +375,39 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
           </div>
         )}
 
-        {/* Validation Metric Strip */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {/* Validation Metric Strip (with Live Total Points & Extraction Timing) */}
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
           <div className="p-3 bg-[#FAF8F8] border border-stone-200 rounded-md">
             <p className="text-[11px] font-medium text-stone-500">Extracted Questions</p>
             <p className="text-lg font-bold font-mono tabular-nums text-stone-900 mt-0.5">
               {validation.totalItems}
             </p>
-            <p className="text-[11px] text-stone-500">
-              Original numbering locked ({extractionModeLabel})
+            <p className="text-[11px] text-stone-500 truncate">
+              {extractionModeLabel}
+            </p>
+          </div>
+
+          <div className="p-3 bg-[#FDF5F7] border border-[#661224]/25 rounded-md">
+            <p className="text-[11px] font-medium text-[#661224]">Live Total Points</p>
+            <p className="text-lg font-bold font-mono tabular-nums text-[#661224] mt-0.5">
+              {liveTotalPoints}
+            </p>
+            <p className="text-[11px] text-stone-600">
+              Updates live on edit
+            </p>
+          </div>
+
+          <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-md">
+            <p className="text-[11px] font-medium text-emerald-900">Extraction Time</p>
+            <p className="text-lg font-bold font-mono tabular-nums text-emerald-800 mt-0.5">
+              {typeof staged.elapsedMs === 'number' && staged.elapsedMs > 0
+                ? `${(staged.elapsedMs / 1000).toFixed(2)}s`
+                : 'Instant'}
+            </p>
+            <p className="text-[11px] text-emerald-800/80 font-mono">
+              {typeof staged.elapsedMs === 'number' && staged.elapsedMs > 0
+                ? `${staged.elapsedMs} ms · Zero-AI`
+                : 'Verbatim in memory'}
             </p>
           </div>
 
@@ -342,7 +423,7 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
             <p className="text-lg font-bold font-mono tabular-nums text-stone-900 mt-0.5">
               {validation.tosMatchedCount} / {validation.totalItems}
             </p>
-            <p className="text-[11px] text-stone-600">
+            <p className="text-[11px] text-stone-600 truncate">
               {validation.tosExpectedItemCount === 0
                 ? 'No TOS file linked yet'
                 : validation.tosUnmatchedItemNumbers.length > 0
@@ -364,8 +445,8 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
             </p>
             <p className="text-[11px] text-stone-600 truncate">
               {validation.missingQuestionNumbers.length > 0
-                ? `Missing: #${validation.missingQuestionNumbers.slice(0, 8).join(', #')}${
-                    validation.missingQuestionNumbers.length > 8 ? '…' : ''
+                ? `Missing: #${validation.missingQuestionNumbers.slice(0, 6).join(', #')}${
+                    validation.missingQuestionNumbers.length > 6 ? '…' : ''
                   }`
                 : 'No gaps in item sequence'}
             </p>
@@ -382,11 +463,10 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
             <p className="text-lg font-bold font-mono tabular-nums text-stone-900 mt-0.5">
               {reviewIssueCount}
             </p>
-            <p className="text-[11px] text-stone-600">
-              Keys: {validation.verifiedAnswerCount}/{validation.totalItems} · Missing choices:{' '}
-              {validation.missingChoiceItemNumbers.length}
-              {validation.uncertainOcrItemNumbers.length > 0
-                ? ` · OCR: ${validation.uncertainOcrItemNumbers.length}`
+            <p className="text-[11px] text-stone-600 truncate">
+              Keys: {validation.verifiedAnswerCount}/{validation.totalItems}
+              {validation.missingChoiceItemNumbers.length > 0
+                ? ` · Choices: ${validation.missingChoiceItemNumbers.length}`
                 : ''}
             </p>
           </div>
@@ -691,6 +771,10 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
                 const isDuplicate = validation.duplicateQuestionItemNumbers.includes(origNum);
                 const isUnmatchedTos = validation.tosUnmatchedItemNumbers.includes(origNum);
 
+                const itemPoints =
+                  typeof q.points === 'number' && Number.isFinite(q.points) ? q.points : 1;
+                const hasBaseline = baselineMap.has(q.id);
+
                 return (
                   <div
                     key={q.id}
@@ -706,6 +790,9 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-mono text-xs font-bold text-[#661224]">
                           Original Item #{origNum}
+                        </span>
+                        <span className="text-[11px] font-mono font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/25 px-2 py-0.5 rounded">
+                          {itemPoints} {itemPoints === 1 ? 'pt' : 'pts'}
                         </span>
                         {needsAnswer ? (
                           <span className="text-[11px] font-semibold text-amber-800 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded">
@@ -748,8 +835,8 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11px] font-medium text-stone-500 mr-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-stone-500 mr-0.5">
                           Answer:
                         </span>
                         {(['A', 'B', 'C', 'D'] as const).map((letter) => {
@@ -769,14 +856,111 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
                             </button>
                           );
                         })}
+                        {hasBaseline && (
+                          <button
+                            type="button"
+                            onClick={() => handleResetItem(q.id)}
+                            title={`Reset item #${origNum} back to extracted values`}
+                            className="ml-1 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-stone-600 bg-white border border-stone-300 rounded hover:bg-stone-50 hover:text-[#661224] cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Reset Item
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleRemoveItem(q.id)}
                           title={`Remove item #${origNum}`}
-                          className="ml-1 p-1.5 text-stone-400 hover:text-red-600 cursor-pointer"
+                          className="ml-0.5 p-1.5 text-stone-400 hover:text-red-600 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
+                      </div>
+                    </div>
+
+                    {/* Inline Controls: Competency, Cognitive Level, Points, Answer Key Selector */}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 p-2.5 bg-[#FAF8F8] border border-stone-200/80 rounded">
+                      <div className="sm:col-span-5">
+                        <label
+                          htmlFor={`comp-${q.id}`}
+                          className="block text-[10px] font-semibold text-stone-600 mb-0.5"
+                        >
+                          TOS Learning Competency
+                        </label>
+                        <input
+                          id={`comp-${q.id}`}
+                          type="text"
+                          value={q.competency || ''}
+                          onChange={(e) => updateQuestion(q.id, { competency: e.target.value })}
+                          placeholder="Enter or verify learning competency"
+                          className="w-full px-2 py-1 text-[11px] bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                        />
+                      </div>
+                      <div className="sm:col-span-3">
+                        <label
+                          htmlFor={`cog-${q.id}`}
+                          className="block text-[10px] font-semibold text-stone-600 mb-0.5"
+                        >
+                          Cognitive Level
+                        </label>
+                        <input
+                          id={`cog-${q.id}`}
+                          list={`cog-options-${q.id}`}
+                          type="text"
+                          value={q.cognitiveLevel || ''}
+                          onChange={(e) => updateQuestion(q.id, { cognitiveLevel: e.target.value })}
+                          placeholder="e.g. Remembering, Applying"
+                          className="w-full px-2 py-1 text-[11px] bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                        />
+                        <datalist id={`cog-options-${q.id}`}>
+                          {COGNITIVE_LEVELS.map((lvl) => (
+                            <option key={lvl} value={lvl} />
+                          ))}
+                        </datalist>
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label
+                          htmlFor={`pts-${q.id}`}
+                          className="block text-[10px] font-semibold text-stone-600 mb-0.5"
+                        >
+                          Points
+                        </label>
+                        <input
+                          id={`pts-${q.id}`}
+                          type="number"
+                          min={0}
+                          step="0.5"
+                          value={itemPoints}
+                          onChange={(e) => handlePointsChange(q.id, e.target.value)}
+                          className="w-full px-2 py-1 text-[11px] font-mono tabular-nums bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label
+                          htmlFor={`ans-${q.id}`}
+                          className="block text-[10px] font-semibold text-stone-600 mb-0.5"
+                        >
+                          Answer Key
+                        </label>
+                        <select
+                          id={`ans-${q.id}`}
+                          value={needsAnswer ? '' : q.correctAnswer}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === 'A' || val === 'B' || val === 'C' || val === 'D') {
+                              handleSelectVerifiedAnswer(q.id, val);
+                            } else {
+                              handleUnsetAnswer(q.id);
+                            }
+                          }}
+                          className="w-full px-2 py-1 text-[11px] font-mono font-semibold bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                        >
+                          <option value="">— Unset</option>
+                          <option value="A">A</option>
+                          <option value="B">B</option>
+                          <option value="C">C</option>
+                          <option value="D">D</option>
+                        </select>
                       </div>
                     </div>
 
@@ -784,7 +968,7 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
                       rows={2}
                       value={q.questionText}
                       onChange={(e) => updateQuestion(q.id, { questionText: e.target.value })}
-                      className="w-full px-2.5 py-1.5 text-xs text-stone-900 bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
+                      className="w-full px-2.5 py-1.5 text-xs text-stone-900 bg-white border border-stone-300 rounded whitespace-pre-line focus:outline-none focus:border-[#661224]"
                     />
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -805,27 +989,6 @@ export const AIQuestionnaireReviewPanel: React.FC<AIQuestionnaireReviewPanelProp
                           />
                         </div>
                       ))}
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                      <input
-                        type="text"
-                        value={q.competency || ''}
-                        onChange={(e) => updateQuestion(q.id, { competency: e.target.value })}
-                        placeholder="TOS Learning Competency (mapped automatically when TOS is provided)"
-                        className="sm:col-span-8 px-2.5 py-1 text-[11px] bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
-                      />
-                      <select
-                        value={q.cognitiveLevel || 'Understanding'}
-                        onChange={(e) => updateQuestion(q.id, { cognitiveLevel: e.target.value })}
-                        className="sm:col-span-4 px-2 py-1 text-[11px] bg-white border border-stone-300 rounded focus:outline-none focus:border-[#661224]"
-                      >
-                        {COGNITIVE_LEVELS.map((lvl) => (
-                          <option key={lvl} value={lvl}>
-                            {lvl}
-                          </option>
-                        ))}
-                      </select>
                     </div>
                   </div>
                 );

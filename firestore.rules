@@ -49,7 +49,7 @@ service cloud.firestore {
     }
 
     function isExistingPortalDoc() {
-      return !('workspaceId' in existing()) || isPortalWorkspace(existing().workspaceId);
+      return resource == null || !('workspaceId' in existing()) || isPortalWorkspace(existing().workspaceId);
     }
 
     function isValidOptionalString(data, key, maxLen) {

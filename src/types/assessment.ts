@@ -332,6 +332,7 @@ export interface TOSEntry {
   competency: string;
   itemNumbers: number[];
   cognitiveLevel?: string;
+  pointsPerItem?: number;
 }
 
 export interface ExamQuestion {
@@ -370,6 +371,8 @@ export interface PackageImportMetadata {
   unverifiedAnswerCount?: number;
   uncertainOcrCount?: number;
   duplicateWarning?: boolean;
+  extractionElapsedMs?: number;
+  totalPoints?: number;
 }
 
 export interface SubjectExamPackage {
