@@ -133,7 +133,8 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
           <CloudOff className="w-3.5 h-3.5 shrink-0 text-[#93640C]" />
         )}
         <span className="hidden lg:inline">Auto Cloud Sync</span>
-        <span className="hidden sm:inline lg:hidden">Cloud Sync</span>
+        <span className="hidden sm:inline lg:hidden">Auto Sync</span>
+        <span className="sm:hidden text-[11px]">Sync</span>
       </button>
 
       {open && (
@@ -283,8 +284,8 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
                       />
                       <span>
                         {busy || status === 'syncing'
-                          ? 'Syncing Preview & Live...'
-                          : 'Push & Sync Now'}
+                          ? 'Saving Preview → Live...'
+                          : 'Save & Sync All to Live Now'}
                       </span>
                     </button>
                   ) : (
@@ -450,7 +451,7 @@ export const AutoCloudSyncCard: React.FC<AutoCloudSyncSharedProps> = ({
                     }`}
                   />
                   <span>
-                    {busy || status === 'syncing' ? 'Syncing...' : 'Push & Sync Now'}
+                    {busy || status === 'syncing' ? 'Saving to Live...' : 'Save & Sync All to Live Now'}
                   </span>
                 </button>
               ) : (

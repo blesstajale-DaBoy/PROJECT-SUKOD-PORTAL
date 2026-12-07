@@ -97,6 +97,7 @@ import {
   deleteBannerBinaryFromCloud,
   deleteScheduleFromCloud,
   deleteStudentFromCloud,
+  DirtyWorkspaceSlices,
   ensureAutoCloudSession,
   ensureUserProfile,
   fetchBannerBinaryFromCloud,
@@ -112,6 +113,7 @@ import {
   syncActivityLogToCloud,
   syncAssessmentToCloud,
   syncBannerBinaryToCloud,
+  syncChangedWorkspaceSlicesToCloud,
   syncExamPackageToCloud,
   syncPortalConfigToCloud,
   syncRetakeRequestToCloud,
@@ -403,9 +405,51 @@ export default function App() {
     base64: string;
   } | null>(null);
   const cloudHydratedRef = useRef<boolean>(false);
+  const fullCloudHydratedRef = useRef<boolean>(false);
   const firebaseUserRef = useRef<User | null>(null);
   firebaseUserRef.current = firebaseUser;
   const autoConnectAttemptedRef = useRef<boolean>(false);
+  const lastCloudSliceFingerprintsRef = useRef<Record<string, string>>({});
+  const autoCloudDeltaTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingCloudFlushFnRef = useRef<(() => void) | null>(null);
+
+  const hashCloudSlice = useCallback((value: unknown): string => {
+    try {
+      const str = JSON.stringify(value ?? null);
+      let h1 = 0x811c9dc5;
+      let h2 = 0x9e3779b9;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i);
+        h1 ^= ch;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= ch + i;
+        h2 = Math.imul(h2, 0x85ebca6b);
+      }
+      return `${str.length}-${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+    } catch {
+      return String(Date.now());
+    }
+  }, []);
+
+  const recordAllCloudSliceFingerprints = useCallback(
+    (ws: FullWorkspacePayload) => {
+      lastCloudSliceFingerprintsRef.current = {
+        portalConfig: hashCloudSlice({
+          schoolName: ws.schoolName,
+          schoolYear: ws.schoolYear,
+          portalBanner: ws.portalBanner ?? null,
+        }),
+        accounts: hashCloudSlice(ws.accounts),
+        students: hashCloudSlice(ws.students),
+        assessments: hashCloudSlice(ws.assessments),
+        examPackages: hashCloudSlice(ws.examPackages),
+        schedules: hashCloudSlice(ws.schedules),
+        activityLogs: hashCloudSlice(ws.activityLogs),
+        retakeRequests: hashCloudSlice(ws.retakeRequests),
+      };
+    },
+    [hashCloudSlice]
+  );
 
   // Latest local state ref for initial empty cloud seed & sync
   const latestWorkspaceRef = useRef<FullWorkspacePayload>({
@@ -563,6 +607,9 @@ export default function App() {
         if (partial.examPackages && partial.examPackages.length > 0) {
           setExamPackages(partial.examPackages);
         }
+        if (partial.schedules && partial.schedules.length > 0) {
+          setSchedules(partial.schedules);
+        }
       },
     });
     return () => {
@@ -573,11 +620,13 @@ export default function App() {
   // Bidirectional Real-Time Always-On Auto Cloud Sync (Preview <-> Live Published)
   useEffect(() => {
     if (!firebaseUser) {
+      fullCloudHydratedRef.current = false;
       return;
     }
 
     let cancelled = false;
     let unsubCloud: (() => void) | null = null;
+    fullCloudHydratedRef.current = false;
 
     setCloudSyncStatus('connecting');
     setCloudSyncError(null);
@@ -591,6 +640,18 @@ export default function App() {
           onHydrate: (partial) => {
             cloudHydratedRef.current = true;
             applyingRemoteUpdateRef.current = true;
+            const prevWs = latestWorkspaceRef.current;
+            if (partial.schoolName || partial.schoolYear || 'portalBanner' in partial) {
+              const nextName = partial.schoolName || prevWs.schoolName;
+              const nextSy = partial.schoolYear || prevWs.schoolYear;
+              const nextBanner =
+                'portalBanner' in partial ? partial.portalBanner ?? null : prevWs.portalBanner ?? null;
+              lastCloudSliceFingerprintsRef.current.portalConfig = hashCloudSlice({
+                schoolName: nextName,
+                schoolYear: nextSy,
+                portalBanner: nextBanner,
+              });
+            }
             if (partial.schoolName) setSchoolName(partial.schoolName);
             if (partial.schoolYear) setSchoolYear(partial.schoolYear);
             if ('portalBanner' in partial) {
@@ -598,6 +659,7 @@ export default function App() {
             }
             if (partial.accounts && partial.accounts.length > 0) {
               const normalized = normalizePortalAccounts(partial.accounts);
+              lastCloudSliceFingerprintsRef.current.accounts = hashCloudSlice(normalized.accounts);
               setAccounts(normalized.accounts);
               if (
                 normalized.changedAccounts.length > 0 &&
@@ -615,12 +677,30 @@ export default function App() {
                 })();
               }
             }
-            if (partial.students) setStudents(partial.students);
-            if (partial.assessments) setAssessments(partial.assessments);
-            if (partial.examPackages) setExamPackages(partial.examPackages);
-            if (partial.schedules) setSchedules(partial.schedules);
-            if (partial.activityLogs) setActivityLogs(partial.activityLogs);
-            if (partial.retakeRequests) setRetakeRequests(partial.retakeRequests);
+            if (partial.students) {
+              lastCloudSliceFingerprintsRef.current.students = hashCloudSlice(partial.students);
+              setStudents(partial.students);
+            }
+            if (partial.assessments) {
+              lastCloudSliceFingerprintsRef.current.assessments = hashCloudSlice(partial.assessments);
+              setAssessments(partial.assessments);
+            }
+            if (partial.examPackages) {
+              lastCloudSliceFingerprintsRef.current.examPackages = hashCloudSlice(partial.examPackages);
+              setExamPackages(partial.examPackages);
+            }
+            if (partial.schedules) {
+              lastCloudSliceFingerprintsRef.current.schedules = hashCloudSlice(partial.schedules);
+              setSchedules(partial.schedules);
+            }
+            if (partial.activityLogs) {
+              lastCloudSliceFingerprintsRef.current.activityLogs = hashCloudSlice(partial.activityLogs);
+              setActivityLogs(partial.activityLogs);
+            }
+            if (partial.retakeRequests) {
+              lastCloudSliceFingerprintsRef.current.retakeRequests = hashCloudSlice(partial.retakeRequests);
+              setRetakeRequests(partial.retakeRequests);
+            }
           },
           onInitialEmpty: async () => {
             const current = latestWorkspaceRef.current;
@@ -646,8 +726,14 @@ export default function App() {
             );
             lastCloudPushedFingerprintRef.current =
               computeWorkspaceFingerprint(seedPayload);
+            recordAllCloudSliceFingerprints(seedPayload);
             setCloudUnsyncedCount(0);
             setLastCloudSyncAt(res.syncedAt);
+          },
+          onAllCollectionsHydrated: () => {
+            if (cancelled) return;
+            recordAllCloudSliceFingerprints(latestWorkspaceRef.current);
+            fullCloudHydratedRef.current = true;
           },
           onSyncMeta: (meta) => {
             if (cancelled) return;
@@ -674,9 +760,15 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      fullCloudHydratedRef.current = false;
       if (unsubCloud) unsubCloud();
     };
-  }, [firebaseUser, uploadPendingOrLocalBannerBinary]);
+  }, [
+    firebaseUser,
+    uploadPendingOrLocalBannerBinary,
+    hashCloudSlice,
+    recordAllCloudSliceFingerprints,
+  ]);
 
   // Hydrate cloud-chunked GIF banner into a local Blob ObjectURL so Preview and Live Published
   // render the exact animated 2210×315 GIF even across separate containers.
@@ -814,6 +906,7 @@ export default function App() {
             false
           );
           lastCloudPushedFingerprintRef.current = fp;
+          recordAllCloudSliceFingerprints(payloadToPush);
           setCloudUnsyncedCount(0);
           setLastCloudSyncAt(res.syncedAt);
           setCloudSyncStatus('synced');
@@ -831,7 +924,13 @@ export default function App() {
         cloudReconnectPushTimerRef.current = null;
       }
     };
-  }, [firebaseUser, cloudUnsyncedCount, cloudSyncBusy, uploadPendingOrLocalBannerBinary]);
+  }, [
+    firebaseUser,
+    cloudUnsyncedCount,
+    cloudSyncBusy,
+    uploadPendingOrLocalBannerBinary,
+    recordAllCloudSliceFingerprints,
+  ]);
 
   const runCloudSync = useCallback(
     (task: (user: User) => Promise<unknown>) => {
@@ -845,6 +944,7 @@ export default function App() {
           lastCloudPushedFingerprintRef.current = computeWorkspaceFingerprint(
             latestWorkspaceRef.current
           );
+          recordAllCloudSliceFingerprints(latestWorkspaceRef.current);
           setCloudSyncStatus('synced');
           setLastCloudSyncAt(new Date().toISOString());
           setCloudSyncError(null);
@@ -856,7 +956,7 @@ export default function App() {
           console.error('Auto Cloud Sync write failed:', err);
         });
     },
-    [firebaseUser]
+    [firebaseUser, recordAllCloudSliceFingerprints]
   );
 
   const handleSignInGoogleCloudSync = useCallback(() => {
@@ -939,6 +1039,7 @@ export default function App() {
         );
         lastCloudPushedFingerprintRef.current =
           computeWorkspaceFingerprint(payloadToPush);
+        recordAllCloudSliceFingerprints(payloadToPush);
         setCloudUnsyncedCount(0);
         setLastCloudSyncAt(res.syncedAt);
         setCloudSyncStatus('synced');
@@ -952,7 +1053,12 @@ export default function App() {
         setCloudSyncBusy(false);
       }
     })();
-  }, [firebaseUser, cloudSyncBusy, uploadPendingOrLocalBannerBinary]);
+  }, [
+    firebaseUser,
+    cloudSyncBusy,
+    uploadPendingOrLocalBannerBinary,
+    recordAllCloudSliceFingerprints,
+  ]);
 
   const autoCloudSyncProps: AutoCloudSyncSharedProps = useMemo(
     () => ({
@@ -1082,7 +1188,7 @@ export default function App() {
         pushDebounceTimerRef.current = null;
       }
 
-      // Preserve Firestore-hydrated public fields (school branding, GIF banner, published exam packages)
+      // Preserve Firestore-hydrated public fields (school branding, GIF banner, published exam packages & schedules)
       if (!cloudHydratedRef.current) {
         setSchoolName(normalizedPayload.schoolName || DEFAULT_SCHOOL_NAME);
         setSchoolYear(normalizedPayload.schoolYear);
@@ -1090,11 +1196,11 @@ export default function App() {
           setPortalBanner(normalizedPayload.portalBanner ?? null);
         }
         setExamPackages(normalizedPayload.examPackages);
+        setSchedules(normalizedPayload.schedules);
       }
       setAccounts(normalizedPayload.accounts);
       setStudents(normalizedPayload.students);
       setAssessments(normalizedPayload.assessments);
-      setSchedules(normalizedPayload.schedules);
       setActivityLogs(normalizedPayload.activityLogs);
       setRetakeRequests(normalizedPayload.retakeRequests);
 
@@ -1319,9 +1425,151 @@ export default function App() {
     retakeRequests,
   ]);
 
-  // Flush any pending preview edits immediately on tab hide / page close
+  // Always-On Debounced Automatic Cloud Sync Watcher:
+  // Automatically detects any modified slice in Preview (banner, school settings, accounts,
+  // students, assessments, questionnaires/TOS, schedules, logs, retakes) and saves ONLY
+  // the changed collection(s) to Firestore so Live Published stays up to date automatically.
+  useEffect(() => {
+    if (autoCloudDeltaTimerRef.current) {
+      clearTimeout(autoCloudDeltaTimerRef.current);
+      autoCloudDeltaTimerRef.current = null;
+    }
+
+    if (!firebaseUser || !fullCloudHydratedRef.current || cloudSyncBusy) {
+      pendingCloudFlushFnRef.current = null;
+      return;
+    }
+
+    const currentSliceHashes: Record<string, string> = {
+      portalConfig: hashCloudSlice({
+        schoolName,
+        schoolYear,
+        portalBanner: portalBanner ?? null,
+      }),
+      accounts: hashCloudSlice(accounts),
+      students: hashCloudSlice(students),
+      assessments: hashCloudSlice(assessments),
+      examPackages: hashCloudSlice(examPackages),
+      schedules: hashCloudSlice(schedules),
+      activityLogs: hashCloudSlice(activityLogs),
+      retakeRequests: hashCloudSlice(retakeRequests),
+    };
+
+    const prevHashes = lastCloudSliceFingerprintsRef.current;
+    const dirtySlices: DirtyWorkspaceSlices = {};
+    let hasDirty = false;
+
+    if (currentSliceHashes.portalConfig !== prevHashes.portalConfig) {
+      dirtySlices.portalConfig = { schoolName, schoolYear, portalBanner };
+      hasDirty = true;
+    }
+    if (currentSliceHashes.accounts !== prevHashes.accounts) {
+      dirtySlices.accounts = accounts;
+      hasDirty = true;
+    }
+    if (currentSliceHashes.students !== prevHashes.students) {
+      dirtySlices.students = students;
+      hasDirty = true;
+    }
+    if (currentSliceHashes.assessments !== prevHashes.assessments) {
+      dirtySlices.assessments = assessments;
+      hasDirty = true;
+    }
+    if (currentSliceHashes.examPackages !== prevHashes.examPackages) {
+      dirtySlices.examPackages = examPackages;
+      hasDirty = true;
+    }
+    if (currentSliceHashes.schedules !== prevHashes.schedules) {
+      dirtySlices.schedules = schedules;
+      hasDirty = true;
+    }
+    if (currentSliceHashes.activityLogs !== prevHashes.activityLogs) {
+      dirtySlices.activityLogs = activityLogs;
+      hasDirty = true;
+    }
+    if (currentSliceHashes.retakeRequests !== prevHashes.retakeRequests) {
+      dirtySlices.retakeRequests = retakeRequests;
+      hasDirty = true;
+    }
+
+    if (!hasDirty) {
+      pendingCloudFlushFnRef.current = null;
+      return;
+    }
+
+    const executeAutoCloudDeltaSync = () => {
+      if (autoCloudDeltaTimerRef.current) {
+        clearTimeout(autoCloudDeltaTimerRef.current);
+        autoCloudDeltaTimerRef.current = null;
+      }
+      pendingCloudFlushFnRef.current = null;
+
+      setCloudSyncStatus('syncing');
+      void (async () => {
+        try {
+          const payloadSlices: DirtyWorkspaceSlices = { ...dirtySlices };
+          if (payloadSlices.portalConfig) {
+            const enrichedBanner = await uploadPendingOrLocalBannerBinary(
+              payloadSlices.portalConfig.portalBanner,
+              firebaseUser
+            );
+            payloadSlices.portalConfig = {
+              ...payloadSlices.portalConfig,
+              portalBanner: enrichedBanner ?? null,
+            };
+          }
+          const res = await syncChangedWorkspaceSlicesToCloud(payloadSlices, firebaseUser);
+          lastCloudSliceFingerprintsRef.current = {
+            ...lastCloudSliceFingerprintsRef.current,
+            ...currentSliceHashes,
+          };
+          lastCloudPushedFingerprintRef.current = computeWorkspaceFingerprint(
+            latestWorkspaceRef.current
+          );
+          setCloudUnsyncedCount(0);
+          setLastCloudSyncAt(res.syncedAt);
+          setCloudSyncStatus('synced');
+          setCloudSyncError(null);
+        } catch (err) {
+          setCloudUnsyncedCount((prev) => prev + 1);
+          setCloudSyncStatus('error');
+          setCloudSyncError(formatCloudSyncError(err));
+        }
+      })();
+    };
+
+    pendingCloudFlushFnRef.current = executeAutoCloudDeltaSync;
+    autoCloudDeltaTimerRef.current = setTimeout(executeAutoCloudDeltaSync, 1500);
+
+    return () => {
+      if (autoCloudDeltaTimerRef.current) {
+        clearTimeout(autoCloudDeltaTimerRef.current);
+        autoCloudDeltaTimerRef.current = null;
+      }
+    };
+  }, [
+    firebaseUser,
+    cloudSyncBusy,
+    schoolName,
+    schoolYear,
+    portalBanner,
+    accounts,
+    students,
+    assessments,
+    examPackages,
+    schedules,
+    activityLogs,
+    retakeRequests,
+    hashCloudSlice,
+    uploadPendingOrLocalBannerBinary,
+  ]);
+
+  // Flush any pending preview edits (both local server & Cloud Firestore) immediately on tab hide / page close
   useEffect(() => {
     const flushPendingChanges = () => {
+      if (pendingCloudFlushFnRef.current) {
+        pendingCloudFlushFnRef.current();
+      }
       const pending = pendingPushRef.current;
       if (!pending || pending.fingerprint === lastCommittedFingerprintRef.current) return;
       if (pushDebounceTimerRef.current) {
@@ -1380,8 +1628,16 @@ export default function App() {
     const set = new Set<string>();
     accounts.forEach((a) => a.assignedSubjects.forEach((s) => set.add(s)));
     assessments.forEach((r) => set.add(r.subjectHeader));
+    examPackages.forEach((p) => {
+      if (p.subjectHeader && p.subjectHeader.toUpperCase() !== 'ALL') {
+        set.add(p.subjectHeader);
+      }
+    });
+    schedules.forEach((sc) => {
+      if (sc.subjectHeader) set.add(sc.subjectHeader);
+    });
     return Array.from(set).sort();
-  }, [accounts, assessments]);
+  }, [accounts, assessments, examPackages, schedules]);
 
   const availableSectionsForLogin = useMemo(() => {
     const map = new Map<
@@ -1403,12 +1659,13 @@ export default function App() {
       }
     };
     assessments.forEach((r) => registerOption(r.section, r.gradeLevel, r.department));
+    schedules.forEach((sc) => registerOption(sc.section, sc.gradeLevel, sc.department));
     students.forEach((s) => registerOption(s.section, s.gradeLevel, s.department));
     accounts.forEach((a) =>
       registerOption(a.adviserSection, a.adviserGradeLevel, a.department)
     );
     return Array.from(map.values()).sort((a, b) => a.section.localeCompare(b.section));
-  }, [assessments, students, accounts]);
+  }, [assessments, schedules, students, accounts]);
 
   // Records scoped to the selected term
   const termRecords = useMemo(
@@ -1453,8 +1710,26 @@ export default function App() {
       activeAccount.assignedSubjects.forEach((s) => set.add(s));
     }
     source.forEach((r) => set.add(r.subjectHeader));
+    if (isSuperAdmin) {
+      examPackages.forEach((p) => {
+        if (p.subjectHeader && p.subjectHeader.toUpperCase() !== 'ALL') {
+          set.add(p.subjectHeader);
+        }
+      });
+      schedules.forEach((sc) => {
+        if (sc.subjectHeader) set.add(sc.subjectHeader);
+      });
+    }
     return Array.from(set).sort();
-  }, [activeAccount, isSuperAdmin, isTeacher, assessments, teacherAllTermRecords]);
+  }, [
+    activeAccount,
+    isSuperAdmin,
+    isTeacher,
+    assessments,
+    teacherAllTermRecords,
+    examPackages,
+    schedules,
+  ]);
 
   useEffect(() => {
     if (
@@ -3140,15 +3415,31 @@ export default function App() {
       activeSubjectRecords[0] ||
       activeSubjectAllTermRecords[0] ||
       assessments.find((r) => r.subjectHeader === selectedSubjectHeader);
+    const pkgSample = examPackages.find((p) => p.subjectHeader === selectedSubjectHeader);
+    const schedSample = schedules.find((sc) => sc.subjectHeader === selectedSubjectHeader);
     const gradeNum = selectedSubjectHeader.match(/(7|8|9|10|11|12)\b/)?.[1] || '7';
-    const gradeLevel = accountMeta?.gradeLevel || sample?.gradeLevel || `Grade ${gradeNum}`;
+    const gradeLevel =
+      accountMeta?.gradeLevel ||
+      sample?.gradeLevel ||
+      pkgSample?.gradeLevel ||
+      schedSample?.gradeLevel ||
+      `Grade ${gradeNum}`;
     const department =
-      accountMeta?.department || sample?.department || inferDepartmentFromGrade(gradeLevel);
+      accountMeta?.department ||
+      sample?.department ||
+      pkgSample?.department ||
+      schedSample?.department ||
+      inferDepartmentFromGrade(gradeLevel);
     return {
       department,
       gradeLevel,
       shsCategory:
-        department === 'SHS' ? accountMeta?.shsCategory || sample?.shsCategory : undefined,
+        department === 'SHS'
+          ? accountMeta?.shsCategory ||
+            sample?.shsCategory ||
+            pkgSample?.shsCategory ||
+            schedSample?.shsCategory
+          : undefined,
       schoolYear: accountMeta?.schoolYear || sample?.schoolYear || schoolYear,
     };
   }, [
@@ -3156,6 +3447,8 @@ export default function App() {
     activeSubjectRecords,
     activeSubjectAllTermRecords,
     assessments,
+    examPackages,
+    schedules,
     selectedSubjectHeader,
     schoolYear,
   ]);
@@ -4197,10 +4490,10 @@ export default function App() {
                   <span className="hidden sm:inline md:hidden">Upload Test</span>
                   <span className="sm:hidden">Upload</span>
                 </button>
-
-                <AutoCloudSyncControl {...autoCloudSyncProps} />
               </>
             )}
+
+            <AutoCloudSyncControl {...autoCloudSyncProps} />
 
             <button
               type="button"

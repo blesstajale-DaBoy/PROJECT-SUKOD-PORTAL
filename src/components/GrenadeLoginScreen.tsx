@@ -34,7 +34,10 @@ import {
   UserAccount,
 } from '../types/assessment';
 import { formatSubjectDisplayTitle } from '../utils/calculations';
-import { AutoCloudSyncSharedProps } from './AutoCloudSyncControl';
+import {
+  AutoCloudSyncControl,
+  AutoCloudSyncSharedProps,
+} from './AutoCloudSyncControl';
 import { ChangePasswordModal } from './ChangePasswordModal';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
@@ -1038,6 +1041,7 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {autoCloudSync && <AutoCloudSyncControl {...autoCloudSync} />}
           <button
             type="button"
             onClick={() => setMuted((m) => !m)}

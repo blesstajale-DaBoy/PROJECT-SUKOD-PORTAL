@@ -630,10 +630,13 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(packageId) && isExistingPortalDoc();
     }
 
-    // 8. Exam Schedules
+    // 8. Exam Schedules (Whole-section published timetables contain zero student PII;
+    //    schedules targeting specific student LRNs and all writes remain strictly authenticated)
     match /schedules/{scheduleId} {
-      allow get: if isSignedIn() && isValidId(scheduleId) && isExistingPortalDoc();
-      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow get: if isValidId(scheduleId) && isExistingPortalDoc() &&
+        (isSignedIn() || (resource != null && resource.data.assignedStudentLrns.size() == 0));
+      allow list: if isPortalWorkspace(resource.data.workspaceId) &&
+        (isSignedIn() || resource.data.assignedStudentLrns == []);
       allow create: if isSignedIn() && isValidId(scheduleId) &&
         isValidScheduleConfig(incoming(), scheduleId) &&
         incoming().ownerUid == request.auth.uid &&

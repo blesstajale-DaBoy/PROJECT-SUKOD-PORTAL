@@ -838,6 +838,7 @@ function scopedCollectionQuery(colName: string, _user: User) {
 export interface SubscribeCallbacks {
   onHydrate: (partial: WorkspaceSnapshotData) => void;
   onInitialEmpty: () => Promise<void>;
+  onAllCollectionsHydrated?: () => void;
   onSyncMeta: (info: { status: CloudSyncStatus; lastSyncedAt?: string; error?: string }) => void;
 }
 
@@ -867,6 +868,7 @@ export function subscribeToCloudWorkspace(
         void callbacks
           .onInitialEmpty()
           .then(() => {
+            callbacks.onAllCollectionsHydrated?.();
             callbacks.onSyncMeta({
               status: 'synced',
               lastSyncedAt: new Date().toISOString(),
@@ -880,6 +882,7 @@ export function subscribeToCloudWorkspace(
           });
         return;
       }
+      callbacks.onAllCollectionsHydrated?.();
     }
 
     callbacks.onSyncMeta({
@@ -1182,6 +1185,29 @@ export function subscribeToPublicPublishedPortal(callbacks: {
       },
       (err) => {
         console.warn('Public exam packages listener notice:', err);
+      }
+    )
+  );
+
+  // 3. Published Whole-Section Exam Schedules (zero student PII: assignedStudentLrns == [])
+  unsubs.push(
+    onSnapshot(
+      query(
+        collection(db, CLOUD_COLLECTIONS.schedules),
+        where('workspaceId', '==', PORTAL_WORKSPACE_ID),
+        where('assignedStudentLrns', '==', []),
+        limit(CLOUD_COLLECTION_QUERY_LIMIT)
+      ),
+      (snap) => {
+        if (snap.size > 0) {
+          const list = snap.docs.map((d) =>
+            deserializeSchedule(d.data() as Record<string, unknown>)
+          );
+          callbacks.onHydrate({ schedules: list });
+        }
+      },
+      (err) => {
+        console.warn('Public exam schedules listener notice:', err);
       }
     )
   );
@@ -1668,5 +1694,172 @@ export async function pushFullWorkspaceToCloud(
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'workspace_batch_sync');
+  }
+}
+
+export interface DirtyWorkspaceSlices {
+  portalConfig?: {
+    schoolName?: string;
+    schoolYear: string;
+    portalBanner?: PortalBannerConfig | null;
+  };
+  accounts?: UserAccount[];
+  students?: StudentRecord[];
+  assessments?: SectionAssessment[];
+  examPackages?: SubjectExamPackage[];
+  schedules?: ExamScheduleConfig[];
+  activityLogs?: ExamActivityLog[];
+  retakeRequests?: RetakeRequest[];
+}
+
+/**
+ * Targeted Auto Cloud Sync writer: synchronizes ONLY the workspace collections
+ * that actually changed in Preview, preserving immutable createdAt fields and
+ * keeping Firestore read/write usage minimal.
+ */
+export async function syncChangedWorkspaceSlicesToCloud(
+  slices: DirtyWorkspaceSlices,
+  user: User
+): Promise<{ syncedCount: number; syncedAt: string }> {
+  const rawOps: Array<{
+    col: string;
+    docId: string;
+    createData: Record<string, unknown>;
+    updateData: Record<string, unknown>;
+  }> = [];
+  const touchedCols = new Set<string>();
+
+  if (slices.portalConfig) {
+    const cfg = serializePortalConfig(slices.portalConfig.schoolYear, user, {
+      schoolName: slices.portalConfig.schoolName,
+      portalBanner: slices.portalConfig.portalBanner,
+    });
+    touchedCols.add(CLOUD_COLLECTIONS.portalConfig);
+    rawOps.push({
+      col: CLOUD_COLLECTIONS.portalConfig,
+      docId: cfg.docId,
+      createData: cfg.createData,
+      updateData: cfg.updateData,
+    });
+  }
+  if (slices.accounts) {
+    touchedCols.add(CLOUD_COLLECTIONS.accounts);
+    for (const acc of slices.accounts) {
+      const s = serializeAccount(acc, user.uid);
+      rawOps.push({ col: CLOUD_COLLECTIONS.accounts, ...s });
+    }
+  }
+  if (slices.students) {
+    touchedCols.add(CLOUD_COLLECTIONS.students);
+    for (const st of slices.students) {
+      const s = serializeStudent(st, user.uid);
+      rawOps.push({ col: CLOUD_COLLECTIONS.students, ...s });
+    }
+  }
+  if (slices.assessments) {
+    touchedCols.add(CLOUD_COLLECTIONS.assessments);
+    for (const rec of slices.assessments) {
+      const s = serializeAssessment(rec, user.uid);
+      rawOps.push({ col: CLOUD_COLLECTIONS.assessments, ...s });
+    }
+  }
+  if (slices.examPackages) {
+    touchedCols.add(CLOUD_COLLECTIONS.examPackages);
+    for (const pkg of slices.examPackages) {
+      const s = serializeExamPackage(pkg, user.uid);
+      rawOps.push({ col: CLOUD_COLLECTIONS.examPackages, ...s });
+    }
+  }
+  if (slices.schedules) {
+    touchedCols.add(CLOUD_COLLECTIONS.schedules);
+    for (const sch of slices.schedules) {
+      const s = serializeSchedule(sch, user.uid);
+      rawOps.push({ col: CLOUD_COLLECTIONS.schedules, ...s });
+    }
+  }
+  if (slices.activityLogs) {
+    touchedCols.add(CLOUD_COLLECTIONS.activityLogs);
+    for (const log of slices.activityLogs) {
+      const s = serializeActivityLog(log, user.uid);
+      rawOps.push({ col: CLOUD_COLLECTIONS.activityLogs, ...s });
+    }
+  }
+  if (slices.retakeRequests) {
+    touchedCols.add(CLOUD_COLLECTIONS.retakeRequests);
+    for (const req of slices.retakeRequests) {
+      const s = serializeRetakeRequest(req, user.uid);
+      rawOps.push({ col: CLOUD_COLLECTIONS.retakeRequests, ...s });
+    }
+  }
+
+  if (rawOps.length === 0) {
+    return { syncedCount: 0, syncedAt: new Date().toISOString() };
+  }
+
+  try {
+    const existingIdsByCol = new Map<string, Set<string>>();
+    await Promise.all(
+      Array.from(touchedCols).map(async (colName) => {
+        const snap = await getDocs(scopedCollectionQuery(colName, user));
+        const set = new Set<string>();
+        for (const d of snap.docs) set.add(d.id);
+        existingIdsByCol.set(colName, set);
+      })
+    );
+
+    const dedupMap = new Map<string, (typeof rawOps)[number]>();
+    for (const op of rawOps) {
+      dedupMap.set(`${op.col}/${op.docId}`, op);
+    }
+    const ops = Array.from(dedupMap.values());
+
+    // Verify any doc not returned by workspaceId query by exact docId before set vs update
+    const missing = ops.filter((op) => !existingIdsByCol.get(op.col)?.has(op.docId));
+    for (let i = 0; i < missing.length; i += 25) {
+      await Promise.all(
+        missing.slice(i, i + 25).map(async (op) => {
+          try {
+            const snap = await getDoc(doc(db, op.col, op.docId));
+            if (snap.exists()) {
+              let set = existingIdsByCol.get(op.col);
+              if (!set) {
+                set = new Set<string>();
+                existingIdsByCol.set(op.col, set);
+              }
+              set.add(op.docId);
+            }
+          } catch {
+            // Let write path report exact error if needed
+          }
+        })
+      );
+    }
+
+    let syncedCount = 0;
+    for (let i = 0; i < ops.length; i += 400) {
+      const chunk = ops.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        const ref = doc(db, op.col, op.docId);
+        if (existingIdsByCol.get(op.col)?.has(op.docId)) {
+          batch.update(ref, op.updateData);
+        } else {
+          batch.set(ref, op.createData);
+        }
+      }
+      try {
+        await batch.commit();
+        syncedCount += chunk.length;
+      } catch {
+        for (const op of chunk) {
+          await upsertRecord(op.col, op.docId, op.createData, op.updateData);
+          syncedCount += 1;
+        }
+      }
+    }
+
+    return { syncedCount, syncedAt: new Date().toISOString() };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'workspace_auto_delta_sync');
   }
 }
