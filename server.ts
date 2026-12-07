@@ -1770,8 +1770,12 @@ export function createApiApp() {
   // Use /tmp on Vercel serverless (project root is read-only); production records live in Firestore
   const RUNTIME_STORAGE_DIR = process.env.VERCEL ? '/tmp' : __dirname;
   const WORKSPACE_STATE_FILE = path.resolve(RUNTIME_STORAGE_DIR, '.sukod-workspace-state.json');
+  const PUBLISHED_BASELINE_FILE = path.resolve(__dirname, 'data', 'published-workspace-baseline.json');
   const PORTAL_BANNER_FILE = path.resolve(RUNTIME_STORAGE_DIR, '.sukod-portal-banner.gif');
   const PORTAL_BANNER_META_FILE = path.resolve(RUNTIME_STORAGE_DIR, '.sukod-portal-banner.json');
+  const PUBLISHED_BANNER_FILE = path.resolve(__dirname, 'public', 'sukod-portal-banner.gif');
+  const PUBLISHED_BANNER_META_FILE = path.resolve(__dirname, 'public', 'sukod-portal-banner.json');
+  const CAN_WRITE_PUBLISHED_BASELINE = !process.env.VERCEL && process.env.NODE_ENV !== 'production';
   const MAX_BANNER_BYTES = 15 * 1024 * 1024; // 15 MB GIF limit
 
   // Deployment & runtime version verification endpoint
@@ -1821,6 +1825,7 @@ export function createApiApp() {
     updatedAt: string;
     updatedByClientId: string;
     fingerprint: string;
+    baselineVersion?: string;
     payload: {
       schoolName?: string;
       schoolYear: string;
@@ -1837,32 +1842,48 @@ export function createApiApp() {
 
   const sseSyncClients = new Set<{ res: Response; clientId: string }>();
 
-  function loadPersistedWorkspaceEnvelope(): StoredWorkspaceEnvelope {
+  function readWorkspaceEnvelopeFile(filePath: string): StoredWorkspaceEnvelope | null {
     try {
-      if (fs.existsSync(WORKSPACE_STATE_FILE)) {
-        const raw = fs.readFileSync(WORKSPACE_STATE_FILE, 'utf-8');
-        const parsed = JSON.parse(raw) as Partial<StoredWorkspaceEnvelope>;
-        if (
-          parsed &&
-          parsed.initialized &&
-          parsed.payload &&
-          Array.isArray(parsed.payload.accounts) &&
-          Array.isArray(parsed.payload.assessments)
-        ) {
-          return {
-            initialized: true,
-            revision: typeof parsed.revision === 'number' && parsed.revision > 0 ? parsed.revision : 1,
-            updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-            updatedByClientId:
-              typeof parsed.updatedByClientId === 'string' ? parsed.updatedByClientId : 'server',
-            fingerprint: typeof parsed.fingerprint === 'string' ? parsed.fingerprint : '',
-            payload: parsed.payload,
-          };
-        }
+      if (!fs.existsSync(filePath)) return null;
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<StoredWorkspaceEnvelope>;
+      if (
+        parsed &&
+        parsed.initialized &&
+        parsed.payload &&
+        Array.isArray(parsed.payload.accounts) &&
+        Array.isArray(parsed.payload.assessments)
+      ) {
+        return {
+          initialized: true,
+          revision: typeof parsed.revision === 'number' && parsed.revision > 0 ? parsed.revision : 1,
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+          updatedByClientId:
+            typeof parsed.updatedByClientId === 'string' ? parsed.updatedByClientId : 'server',
+          fingerprint: typeof parsed.fingerprint === 'string' ? parsed.fingerprint : '',
+          baselineVersion:
+            typeof parsed.baselineVersion === 'string' ? parsed.baselineVersion : undefined,
+          payload: parsed.payload,
+        };
       }
     } catch (err) {
       console.error('Could not load saved workspace snapshot:', err instanceof Error ? err.message : err);
     }
+    return null;
+  }
+
+  function loadPersistedWorkspaceEnvelope(): StoredWorkspaceEnvelope {
+    const runtimeEnv = readWorkspaceEnvelopeFile(WORKSPACE_STATE_FILE);
+    const baselineEnv = readWorkspaceEnvelopeFile(PUBLISHED_BASELINE_FILE);
+
+    if (runtimeEnv && baselineEnv) {
+      const runtimeMs = Date.parse(runtimeEnv.updatedAt || '') || 0;
+      const baselineMs = Date.parse(baselineEnv.updatedAt || '') || 0;
+      return baselineMs > runtimeMs ? baselineEnv : runtimeEnv;
+    }
+    if (runtimeEnv) return runtimeEnv;
+    if (baselineEnv) return baselineEnv;
+
     return {
       initialized: false,
       revision: 0,
@@ -1877,9 +1898,22 @@ export function createApiApp() {
 
   function saveWorkspaceEnvelopeToDisk(envelope: StoredWorkspaceEnvelope): void {
     try {
+      const serialized = JSON.stringify(envelope);
       const tmpFile = `${WORKSPACE_STATE_FILE}.tmp`;
-      fs.writeFileSync(tmpFile, JSON.stringify(envelope), 'utf-8');
+      fs.writeFileSync(tmpFile, serialized, 'utf-8');
       fs.renameSync(tmpFile, WORKSPACE_STATE_FILE);
+
+      // In Preview/dev mode, also keep data/published-workspace-baseline.json synchronized
+      // so republishing to Live Published always carries 100% of the Preview data files.
+      if (CAN_WRITE_PUBLISHED_BASELINE) {
+        const baselineDir = path.dirname(PUBLISHED_BASELINE_FILE);
+        if (!fs.existsSync(baselineDir)) {
+          fs.mkdirSync(baselineDir, { recursive: true });
+        }
+        const tmpBaseline = `${PUBLISHED_BASELINE_FILE}.tmp`;
+        fs.writeFileSync(tmpBaseline, serialized, 'utf-8');
+        fs.renameSync(tmpBaseline, PUBLISHED_BASELINE_FILE);
+      }
     } catch (err) {
       console.error('Failed to persist workspace snapshot:', err instanceof Error ? err.message : err);
     }
@@ -1933,16 +1967,22 @@ export function createApiApp() {
   }
 
   function loadPersistedBannerMeta(): ServerPortalBannerConfig | null {
-    try {
-      if (fs.existsSync(PORTAL_BANNER_META_FILE)) {
-        const raw = fs.readFileSync(PORTAL_BANNER_META_FILE, 'utf-8');
-        const parsed = sanitizePortalBanner(JSON.parse(raw));
-        if (parsed && (fs.existsSync(PORTAL_BANNER_FILE) || parsed.googleUrl)) {
-          return parsed;
+    const candidates: Array<{ metaPath: string; gifPath: string }> = [
+      { metaPath: PORTAL_BANNER_META_FILE, gifPath: PORTAL_BANNER_FILE },
+      { metaPath: PUBLISHED_BANNER_META_FILE, gifPath: PUBLISHED_BANNER_FILE },
+    ];
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate.metaPath)) {
+          const raw = fs.readFileSync(candidate.metaPath, 'utf-8');
+          const parsed = sanitizePortalBanner(JSON.parse(raw));
+          if (parsed && (fs.existsSync(candidate.gifPath) || parsed.googleUrl)) {
+            return parsed;
+          }
         }
+      } catch (err) {
+        console.error('Could not load saved banner metadata:', err instanceof Error ? err.message : err);
       }
-    } catch (err) {
-      console.error('Could not load saved banner metadata:', err instanceof Error ? err.message : err);
     }
     return null;
   }
@@ -1952,11 +1992,23 @@ export function createApiApp() {
       if (!meta) {
         if (fs.existsSync(PORTAL_BANNER_META_FILE)) fs.unlinkSync(PORTAL_BANNER_META_FILE);
         if (fs.existsSync(PORTAL_BANNER_FILE)) fs.unlinkSync(PORTAL_BANNER_FILE);
+        if (CAN_WRITE_PUBLISHED_BASELINE) {
+          if (fs.existsSync(PUBLISHED_BANNER_META_FILE)) fs.unlinkSync(PUBLISHED_BANNER_META_FILE);
+          if (fs.existsSync(PUBLISHED_BANNER_FILE)) fs.unlinkSync(PUBLISHED_BANNER_FILE);
+        }
         return;
       }
+      const serialized = JSON.stringify(meta);
       const tmpMeta = `${PORTAL_BANNER_META_FILE}.tmp`;
-      fs.writeFileSync(tmpMeta, JSON.stringify(meta), 'utf-8');
+      fs.writeFileSync(tmpMeta, serialized, 'utf-8');
       fs.renameSync(tmpMeta, PORTAL_BANNER_META_FILE);
+      if (CAN_WRITE_PUBLISHED_BASELINE) {
+        const pubDir = path.dirname(PUBLISHED_BANNER_META_FILE);
+        if (!fs.existsSync(pubDir)) fs.mkdirSync(pubDir, { recursive: true });
+        const tmpPubMeta = `${PUBLISHED_BANNER_META_FILE}.tmp`;
+        fs.writeFileSync(tmpPubMeta, serialized, 'utf-8');
+        fs.renameSync(tmpPubMeta, PUBLISHED_BANNER_META_FILE);
+      }
     } catch (err) {
       console.error('Failed to persist banner metadata:', err instanceof Error ? err.message : err);
     }
@@ -1966,6 +2018,17 @@ export function createApiApp() {
     const tmpGif = `${PORTAL_BANNER_FILE}.tmp`;
     fs.writeFileSync(tmpGif, buffer);
     fs.renameSync(tmpGif, PORTAL_BANNER_FILE);
+    if (CAN_WRITE_PUBLISHED_BASELINE) {
+      try {
+        const pubDir = path.dirname(PUBLISHED_BANNER_FILE);
+        if (!fs.existsSync(pubDir)) fs.mkdirSync(pubDir, { recursive: true });
+        const tmpPubGif = `${PUBLISHED_BANNER_FILE}.tmp`;
+        fs.writeFileSync(tmpPubGif, buffer);
+        fs.renameSync(tmpPubGif, PUBLISHED_BANNER_FILE);
+      } catch {
+        // Non-blocking mirror
+      }
+    }
   }
 
   function validateGifBuffer(buffer: Buffer): { width: number; height: number } {
@@ -2171,6 +2234,9 @@ export function createApiApp() {
       updatedAt: nowIso,
       updatedByClientId: clientId,
       fingerprint,
+      baselineVersion: CAN_WRITE_PUBLISHED_BASELINE
+        ? `preview-sync-${Date.now()}`
+        : liveWorkspaceEnvelope.baselineVersion,
       payload: validated,
     };
 
@@ -2209,6 +2275,7 @@ export function createApiApp() {
       updatedAt: liveWorkspaceEnvelope.updatedAt,
       updatedByClientId: liveWorkspaceEnvelope.updatedByClientId,
       fingerprint: liveWorkspaceEnvelope.fingerprint,
+      baselineVersion: liveWorkspaceEnvelope.baselineVersion || '',
       payload: liveWorkspaceEnvelope.payload,
     });
   });
@@ -2454,6 +2521,14 @@ export function createApiApp() {
 
       if (fs.existsSync(PORTAL_BANNER_FILE)) {
         const gifBuffer = fs.readFileSync(PORTAL_BANNER_FILE);
+        res.setHeader('Content-Type', 'image/gif');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(gifBuffer);
+        return;
+      }
+
+      if (fs.existsSync(PUBLISHED_BANNER_FILE)) {
+        const gifBuffer = fs.readFileSync(PUBLISHED_BANNER_FILE);
         res.setHeader('Content-Type', 'image/gif');
         res.setHeader('Cache-Control', 'no-cache');
         res.send(gifBuffer);

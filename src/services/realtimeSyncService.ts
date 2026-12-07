@@ -6,6 +6,7 @@ export interface WorkspaceSyncEnvelope {
   updatedAt: string;
   updatedByClientId?: string;
   fingerprint?: string;
+  baselineVersion?: string;
   payload: FullWorkspacePayload | null;
 }
 

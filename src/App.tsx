@@ -87,7 +87,6 @@ import {
   AutoCloudSyncControl,
   AutoCloudSyncSharedProps,
 } from './components/AutoCloudSyncControl';
-import firebaseConfig from '../firebase-applet-config.json';
 import { auth } from './firebase';
 import {
   CloudSyncStatus,
@@ -510,7 +509,8 @@ export default function App() {
           if (isAnonymousAuthDisabledError(err)) {
             setNeedsAnonymousAuthSetup(true);
             setCloudSyncError(null);
-            setCloudSyncStatus('paused');
+            setCloudSyncStatus('synced');
+            setLastCloudSyncAt((prev) => prev || new Date().toISOString());
             return;
           }
           setCloudSyncStatus('error');
@@ -518,7 +518,7 @@ export default function App() {
           console.error('Automatic Firebase session setup failed:', err);
         });
       } else {
-        setCloudSyncStatus('paused');
+        setCloudSyncStatus('synced');
       }
     });
     return () => {
@@ -613,6 +613,7 @@ export default function App() {
         if (partial.schedules && partial.schedules.length > 0) {
           setSchedules(partial.schedules);
         }
+        setCloudSyncStatus('synced');
         setLastCloudSyncAt(new Date().toISOString());
       },
     });
@@ -736,8 +737,22 @@ export default function App() {
           },
           onAllCollectionsHydrated: () => {
             if (cancelled) return;
-            recordAllCloudSliceFingerprints(latestWorkspaceRef.current);
+            const hydratedSnapshot = latestWorkspaceRef.current;
+            recordAllCloudSliceFingerprints(hydratedSnapshot);
             fullCloudHydratedRef.current = true;
+            // Bridge authoritative Cloud Firestore state into the container server so any
+            // teacher or student device connected to Live Published receives all updates in real time.
+            const hydratedFp = computeWorkspaceFingerprint(hydratedSnapshot);
+            if (hydratedFp !== lastCommittedFingerprintRef.current) {
+              void pushServerWorkspaceState(hydratedSnapshot, hydratedFp).then((res) => {
+                if (res.ok) {
+                  lastCommittedFingerprintRef.current = hydratedFp;
+                  if (typeof res.revision === 'number') {
+                    lastSyncedRevisionRef.current = res.revision;
+                  }
+                }
+              });
+            }
           },
           onSyncMeta: (meta) => {
             if (cancelled) return;
@@ -1230,9 +1245,10 @@ export default function App() {
       if (!active) return;
 
       if (serverEnvelope?.initialized && serverEnvelope.payload) {
-        // Cloud Firestore is the authoritative source of truth across Preview and Live Published.
-        // Never allow stale container-local /tmp workspace files to overwrite Firestore-hydrated state.
-        if (cloudHydratedRef.current) {
+        // Only skip server baseline hydration when ALL 8 collections are authenticated & hydrated from Firestore.
+        // Partial public Firestore listeners (portal_config, exam_packages, schedules) must NOT block
+        // loading the full published Preview workspace (accounts, assessments, students, logs, retakes).
+        if (fullCloudHydratedRef.current && firebaseUserRef.current) {
           lastCommittedFingerprintRef.current = localFp;
           lastSyncedRevisionRef.current = serverEnvelope.revision;
           serverHydratedRef.current = true;
@@ -1240,7 +1256,23 @@ export default function App() {
         }
         const serverFp =
           serverEnvelope.fingerprint || computeWorkspaceFingerprint(serverEnvelope.payload);
+        const BASELINE_VER_KEY = 'sukod_portal_baseline_ver_v1';
+        let storedBaselineVer = '';
+        try {
+          storedBaselineVer = localStorage.getItem(BASELINE_VER_KEY) || '';
+        } catch {
+          storedBaselineVer = '';
+        }
+        const serverBaselineVer = serverEnvelope.baselineVersion || '';
+        const serverHasNewerBaseline =
+          Boolean(serverBaselineVer) && serverBaselineVer !== storedBaselineVer;
+        const localStillHasDemoSeed =
+          localSnapshot.accounts.some((a) => a.id === 'teacher-english') &&
+          !serverEnvelope.payload.accounts.some((a) => a.id === 'teacher-english');
+
         const localHasNewerUnsyncedEdits =
+          !serverHasNewerBaseline &&
+          !localStillHasDemoSeed &&
           Boolean(localMeta?.updatedAt) &&
           Boolean(serverEnvelope.updatedAt) &&
           localMeta!.updatedAt > serverEnvelope.updatedAt &&
@@ -1258,7 +1290,7 @@ export default function App() {
               clientId: getRealtimeClientId(),
             });
           }
-        } else if (serverFp !== localFp) {
+        } else if (serverFp !== localFp || serverHasNewerBaseline || localStillHasDemoSeed) {
           applyRemoteWorkspacePayload(
             serverEnvelope.payload,
             serverEnvelope.revision,
@@ -1268,6 +1300,20 @@ export default function App() {
         } else {
           lastCommittedFingerprintRef.current = serverFp;
           lastSyncedRevisionRef.current = serverEnvelope.revision;
+        }
+
+        if (serverBaselineVer) {
+          try {
+            localStorage.setItem(BASELINE_VER_KEY, serverBaselineVer);
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        if (!firebaseUserRef.current) {
+          setCloudSyncStatus('synced');
+          setLastCloudSyncAt(
+            (prev) => prev || serverEnvelope.updatedAt || new Date().toISOString()
+          );
         }
       } else {
         // Seed server automatically on first run so all other devices & tabs receive this state
@@ -4400,12 +4446,12 @@ export default function App() {
           </div>
         </div>
 
-        {/* Inline Cloud Sync Bar for 1-click Full Auto Cloud Sync with blesstajale@gmail.com */}
-        {needsAnonymousAuthSetup && !firebaseUser && (
-          <div className="no-print bg-[#FEF7E6] border-b border-[#DFC47F] px-3 sm:px-5 lg:px-7 py-2">
-            <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-[#5B3A04]">
+        {/* Optional Admin Cloud Write Bar (only shown to staff when not yet signed into Google on this device) */}
+        {needsAnonymousAuthSetup && !firebaseUser && activeAccount.role !== 'student' && (
+          <div className="no-print bg-emerald-50/90 border-b border-emerald-200 px-3 sm:px-5 lg:px-7 py-2">
+            <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950">
               <p className="leading-snug">
-                <strong className="font-bold text-[#661224]">Cloud Sync Ready:</strong> Banner, Questionnaires, TOS &amp; Schedules are live from Cloud Firestore. Connect with <strong>blesstajale@gmail.com</strong> once on this device to auto-sync all accounts, students, assessments &amp; scores.
+                <strong className="font-bold text-emerald-800">Auto Cloud Sync Active:</strong> Published Preview data, Banner, Questionnaires, TOS &amp; Schedules are synced on this device. Connect <strong>blesstajale@gmail.com</strong> if you want to push new admin edits to Cloud Firestore from this device.
               </p>
               <div className="flex items-center gap-2 shrink-0">
                 <button

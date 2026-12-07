@@ -2,15 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
-  Cloud,
-  ExternalLink,
   Eye,
   EyeOff,
   GraduationCap,
   KeyRound,
   LogIn,
   Plus,
-  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Trash2,
@@ -39,7 +36,6 @@ import {
   AutoCloudSyncSharedProps,
 } from './AutoCloudSyncControl';
 import { ChangePasswordModal } from './ChangePasswordModal';
-import firebaseConfig from '../../firebase-applet-config.json';
 import {
   hashPortalPassword,
   isHashedPassword,
@@ -976,35 +972,6 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
           </p>
         </div>
       </div>
-
-      {/* Inline Cloud Sync Bar for 1-click blesstajale@gmail.com Auto Cloud Sync */}
-      {autoCloudSync?.needsAnonymousAuthSetup && !autoCloudSync.firebaseUser && (
-        <div className="relative z-20 bg-[#3B0C18]/95 border-b border-[#C99422]/45 px-4 sm:px-8 py-2">
-          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-[#FBF1D6]">
-            <div className="flex items-center gap-2 min-w-0">
-              <Cloud className="w-4 h-4 text-[#F6C84C] shrink-0" />
-              <span className="leading-snug">
-                Banner, Questionnaires, TOS &amp; Schedules are live from Cloud Firestore. Connect with <strong>blesstajale@gmail.com</strong> once on this device to auto-sync all accounts, students &amp; scores:
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {autoCloudSync.onSignInGoogleSync && (
-                <button
-                  type="button"
-                  disabled={autoCloudSync.busy}
-                  onClick={autoCloudSync.onSignInGoogleSync}
-                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-[#C99422] hover:bg-[#D9A32E] text-[#1A060B] font-bold transition-colors disabled:opacity-60 cursor-pointer"
-                >
-                  <Cloud className="w-3.5 h-3.5" />
-                  <span>
-                    {autoCloudSync.busy ? 'Connecting...' : 'Connect blesstajale@gmail.com'}
-                  </span>
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Top Institutional Bar */}
       <header className="relative z-20 px-4 sm:px-8 py-4 flex items-center justify-between gap-3">

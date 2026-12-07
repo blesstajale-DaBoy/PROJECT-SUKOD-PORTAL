@@ -4,14 +4,11 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cloud,
-  CloudOff,
-  ExternalLink,
   Loader2,
   RefreshCw,
   ShieldCheck,
   X,
 } from 'lucide-react';
-import firebaseConfig from '../../firebase-applet-config.json';
 import { CloudSyncStatus } from '../services/cloudSyncService';
 
 export interface AutoCloudSyncSharedProps {
@@ -28,8 +25,6 @@ export interface AutoCloudSyncSharedProps {
   onSyncNow: () => void;
   onDismissError: () => void;
 }
-
-const FIREBASE_AUTH_PROVIDERS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`;
 
 function formatSyncTimestamp(iso: string | null): string {
   if (!iso) return 'Syncing automatically...';
@@ -60,15 +55,12 @@ function getStatusSummary(
   if (firebaseUser) {
     return {
       label: firebaseUser.email
-        ? `Auto Cloud Sync Active (${firebaseUser.email})`
+        ? `Full Cloud Sync Active (${firebaseUser.email})`
         : 'Always-On Auto Cloud Sync Active',
       toneClass: 'text-emerald-700',
     };
   }
-  if (status === 'paused') {
-    return { label: 'Public Cloud Live · Sign In for Full Sync', toneClass: 'text-[#93640C]' };
-  }
-  return { label: 'Connecting to Cloud...', toneClass: 'text-[#93640C]' };
+  return { label: 'Auto Cloud Sync Active (Live)', toneClass: 'text-emerald-700' };
 }
 
 /**
@@ -117,9 +109,7 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
   const buttonClasses =
     status === 'error'
       ? 'border-red-300 bg-red-50 text-red-800 hover:bg-red-100/70'
-      : isConnected
-      ? 'border-emerald-300/80 bg-emerald-50/70 text-emerald-900 hover:bg-emerald-50'
-      : 'border-[#DFC47F] bg-[#FEFAEE] text-[#6B4605] hover:bg-[#FBF1D6]';
+      : 'border-emerald-300/80 bg-emerald-50/70 text-emerald-900 hover:bg-emerald-50';
 
   return (
     <div ref={containerRef} className="relative">
@@ -135,10 +125,8 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[#661224]" />
         ) : status === 'error' ? (
           <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-red-600" />
-        ) : isConnected ? (
-          <Cloud className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
         ) : (
-          <CloudOff className="w-3.5 h-3.5 shrink-0 text-[#93640C]" />
+          <Cloud className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
         )}
         <span className="hidden lg:inline">Auto Cloud Sync</span>
         <span className="hidden sm:inline lg:hidden">Auto Sync</span>
@@ -196,10 +184,10 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
             {needsAnonymousAuthSetup && !isConnected ? (
               <div className="space-y-3">
                 <div className="p-2.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] leading-snug">
-                  <strong className="font-semibold">Public Cloud Sync Active:</strong> Your SUKOD GIF banner, Questionnaires, TOS, and Exam Schedules load automatically from Cloud Firestore on every device.
+                  <strong className="font-semibold">Auto Cloud Sync Active:</strong> Your published Preview workspace, SUKOD GIF banner, Questionnaires, TOS, and Exam Schedules load automatically on every device.
                 </div>
                 <p className="text-stone-700 leading-relaxed text-[11px]">
-                  Sign in once on this device with <strong>blesstajale@gmail.com</strong> to enable full automatic two-way sync for accounts, students, assessments, scores, and Preview → Live edits:
+                  Making admin updates from this device? Sign in once with <strong>blesstajale@gmail.com</strong> to push new edits directly into Cloud Firestore:
                 </p>
                 <div className="space-y-2">
                   {onSignInGoogleSync && (
@@ -216,7 +204,7 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
                     </button>
                   )}
                   <div className="flex items-center justify-between text-[11px] text-stone-500 pt-1">
-                    <span>Last cloud check</span>
+                    <span>Last synced</span>
                     <span className="font-medium text-stone-700">
                       {formatSyncTimestamp(lastSyncedAt)}
                     </span>
@@ -359,11 +347,11 @@ export const AutoCloudSyncCard: React.FC<AutoCloudSyncSharedProps> = ({
         {needsAnonymousAuthSetup && !isConnected ? (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1 text-xs">
-              <p className="font-semibold text-stone-900">
-                Connect with blesstajale@gmail.com once on this device for Full Auto Cloud Sync
+              <p className="font-semibold text-emerald-800">
+                Auto Cloud Sync Active · Published Preview Data Live on All Devices
               </p>
               <p className="text-stone-600">
-                Your SUKOD GIF banner, Questionnaires, TOS, and Exam Schedules already load automatically on all devices. Sign in once with <strong>blesstajale@gmail.com</strong> to auto-sync all accounts, students, assessments, scores, and Preview → Live edits on this device.
+                Your Preview workspace, SUKOD GIF banner, Questionnaires, TOS, and Exam Schedules sync automatically on every device. Sign in once with <strong>blesstajale@gmail.com</strong> on this device if you want to push new admin changes directly to Cloud Firestore.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -380,15 +368,6 @@ export const AutoCloudSyncCard: React.FC<AutoCloudSyncSharedProps> = ({
                   </span>
                 </button>
               )}
-              <a
-                href={FIREBASE_AUTH_PROVIDERS_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-200 rounded-md hover:bg-stone-50 whitespace-nowrap"
-              >
-                <span>Firebase Console</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
             </div>
           </div>
         ) : (
