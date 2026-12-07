@@ -2255,33 +2255,212 @@ export function createApiApp() {
   });
 
   // ==================== PORTAL GIF BANNER ROUTES (2210 × 315 px) ====================
-  app.get('/api/banner/meta', (_req: Request, res: Response) => {
+  // In-memory cache for Firestore-hydrated banner so Live Published serves the Preview banner
+  // immediately even when ephemeral container disk has no local .sukod-portal-banner.gif
+  let cachedCloudBannerMeta: { fetchedAt: number; banner: ServerPortalBannerConfig | null } | null = null;
+  let cachedCloudBannerGif: { version: string; buffer: Buffer } | null = null;
+
+  function invalidateCloudBannerCache() {
+    cachedCloudBannerMeta = null;
+    cachedCloudBannerGif = null;
+  }
+
+  function loadFirebaseAppletConfig(): {
+    projectId: string;
+    firestoreDatabaseId: string;
+    apiKey: string;
+  } | null {
+    try {
+      const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+      if (!fs.existsSync(cfgPath)) return null;
+      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as {
+        projectId?: string;
+        firestoreDatabaseId?: string;
+        apiKey?: string;
+      };
+      if (!raw.projectId || !raw.apiKey) return null;
+      return {
+        projectId: raw.projectId,
+        firestoreDatabaseId: raw.firestoreDatabaseId || '(default)',
+        apiKey: raw.apiKey,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchCloudBannerMetaFromFirestore(
+    forceRefresh = false
+  ): Promise<ServerPortalBannerConfig | null> {
+    if (
+      !forceRefresh &&
+      cachedCloudBannerMeta &&
+      Date.now() - cachedCloudBannerMeta.fetchedAt < 15_000
+    ) {
+      return cachedCloudBannerMeta.banner;
+    }
+    const cfg = loadFirebaseAppletConfig();
+    if (!cfg) return null;
+    try {
+      const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        cfg.projectId
+      )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents`;
+      const resp = await fetch(`${base}/portal_config/main?key=${encodeURIComponent(cfg.apiKey)}`);
+      if (!resp.ok) {
+        cachedCloudBannerMeta = { fetchedAt: Date.now(), banner: null };
+        return null;
+      }
+      const docJson = (await resp.json()) as {
+        fields?: Record<string, { stringValue?: string; integerValue?: string; doubleValue?: number }>;
+      };
+      const f = docJson.fields || {};
+      const str = (k: string) => (typeof f[k]?.stringValue === 'string' ? f[k].stringValue!.trim() : '');
+      const num = (k: string, fallback: number) => {
+        const raw = f[k]?.integerValue ?? f[k]?.doubleValue;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : fallback;
+      };
+      const bannerUrl = str('bannerUrl');
+      if (!bannerUrl) {
+        cachedCloudBannerMeta = { fetchedAt: Date.now(), banner: null };
+        return null;
+      }
+      const banner: ServerPortalBannerConfig = {
+        url: bannerUrl,
+        sourceType: str('bannerSourceType') === 'google' ? 'google' : 'local',
+        sourceName: str('bannerSourceName') || 'portal-banner.gif',
+        googleUrl: str('bannerGoogleUrl') || undefined,
+        altText: str('bannerAltText') || undefined,
+        width: num('bannerWidth', 2210),
+        height: num('bannerHeight', 315),
+        bannerVersion: str('bannerVersion') || undefined,
+        chunkCount: num('bannerChunkCount', 0) || undefined,
+        updatedAt: str('bannerUpdatedAt') || new Date().toISOString(),
+      };
+      cachedCloudBannerMeta = { fetchedAt: Date.now(), banner };
+      return banner;
+    } catch {
+      return cachedCloudBannerMeta?.banner ?? null;
+    }
+  }
+
+  async function fetchCloudBannerGifFromFirestore(
+    banner: ServerPortalBannerConfig
+  ): Promise<Buffer | null> {
+    if (!banner.bannerVersion || !banner.chunkCount || banner.chunkCount <= 0) {
+      return null;
+    }
+    if (
+      cachedCloudBannerGif &&
+      cachedCloudBannerGif.version === banner.bannerVersion &&
+      cachedCloudBannerGif.buffer.length > 0
+    ) {
+      return cachedCloudBannerGif.buffer;
+    }
+    const cfg = loadFirebaseAppletConfig();
+    if (!cfg) return null;
+    try {
+      const cleanVer = banner.bannerVersion.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+      const count = Math.min(80, Math.max(1, Math.round(banner.chunkCount)));
+      const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        cfg.projectId
+      )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents`;
+      const chunkResults = await Promise.all(
+        Array.from({ length: count }, async (_, idx) => {
+          const docId = `banner_${cleanVer}_${idx}`;
+          const resp = await fetch(
+            `${base}/portal_banner_chunks/${encodeURIComponent(docId)}?key=${encodeURIComponent(
+              cfg.apiKey
+            )}`
+          );
+          if (!resp.ok) return null;
+          const j = (await resp.json()) as {
+            fields?: { chunkData?: { stringValue?: string } };
+          };
+          return j.fields?.chunkData?.stringValue || null;
+        })
+      );
+      if (chunkResults.some((part) => !part)) return null;
+      const gifBuf = Buffer.from(chunkResults.join(''), 'base64');
+      validateGifBuffer(gifBuf);
+      cachedCloudBannerGif = { version: banner.bannerVersion, buffer: gifBuf };
+      try {
+        savePersistedBannerGif(gifBuf);
+        savePersistedBannerMeta(banner);
+      } catch {
+        // Ignore read-only disk environments
+      }
+      return gifBuf;
+    } catch {
+      return null;
+    }
+  }
+
+  app.get('/api/banner/meta', async (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ banner: loadPersistedBannerMeta() });
+    const localMeta = loadPersistedBannerMeta();
+    if (localMeta) {
+      res.json({ banner: localMeta });
+      return;
+    }
+    const cloudMeta = await fetchCloudBannerMetaFromFirestore(false);
+    res.json({ banner: cloudMeta });
   });
 
-  app.get('/api/banner/image', async (_req: Request, res: Response) => {
+  app.get('/api/banner/image', async (req: Request, res: Response) => {
     try {
-      if (!fs.existsSync(PORTAL_BANNER_FILE)) {
-        const meta = loadPersistedBannerMeta();
-        if (meta?.googleUrl) {
-          try {
-            const downloaded = await downloadGifFromGoogleOrHttpsLink(meta.googleUrl, null);
-            validateGifBuffer(downloaded.buffer);
-            savePersistedBannerGif(downloaded.buffer);
-          } catch {
-            res.status(404).json({ error: 'Portal banner image not found.' });
-            return;
-          }
-        } else {
-          res.status(404).json({ error: 'Portal banner image not found.' });
+      const requestedVersion = typeof req.query.v === 'string' ? req.query.v.trim() : '';
+      const localMeta = loadPersistedBannerMeta();
+      const localMatchesRequest =
+        fs.existsSync(PORTAL_BANNER_FILE) &&
+        (!requestedVersion ||
+          Boolean(localMeta?.url?.includes(`v=${requestedVersion}`)) ||
+          Boolean(localMeta?.bannerVersion?.includes(requestedVersion)));
+
+      if (localMatchesRequest) {
+        const gifBuffer = fs.readFileSync(PORTAL_BANNER_FILE);
+        res.setHeader('Content-Type', 'image/gif');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(gifBuffer);
+        return;
+      }
+
+      // Hydrate active GIF banner directly from Firestore chunks (Preview -> Live Published sync)
+      const cloudMeta = await fetchCloudBannerMetaFromFirestore(Boolean(requestedVersion));
+      if (cloudMeta) {
+        const cloudBuf = await fetchCloudBannerGifFromFirestore(cloudMeta);
+        if (cloudBuf) {
+          res.setHeader('Content-Type', 'image/gif');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.send(cloudBuf);
           return;
         }
       }
-      const gifBuffer = fs.readFileSync(PORTAL_BANNER_FILE);
-      res.setHeader('Content-Type', 'image/gif');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.send(gifBuffer);
+
+      const fallbackMeta = cloudMeta || localMeta;
+      if (fallbackMeta?.googleUrl) {
+        try {
+          const downloaded = await downloadGifFromGoogleOrHttpsLink(fallbackMeta.googleUrl, null);
+          validateGifBuffer(downloaded.buffer);
+          savePersistedBannerGif(downloaded.buffer);
+          res.setHeader('Content-Type', 'image/gif');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.send(downloaded.buffer);
+          return;
+        } catch {
+          // Fall through to local file or 404
+        }
+      }
+
+      if (fs.existsSync(PORTAL_BANNER_FILE)) {
+        const gifBuffer = fs.readFileSync(PORTAL_BANNER_FILE);
+        res.setHeader('Content-Type', 'image/gif');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(gifBuffer);
+        return;
+      }
+
+      res.status(404).json({ error: 'Portal banner image not found.' });
     } catch {
       res.status(500).json({ error: 'Failed to serve portal banner.' });
     }
@@ -2328,6 +2507,7 @@ export function createApiApp() {
         updatedAt: nowIso,
       };
       savePersistedBannerMeta(banner);
+      invalidateCloudBannerCache();
       res.json({ banner, bannerBase64: cleanedBase64 });
     } catch (err) {
       res.status(400).json({
@@ -2377,6 +2557,7 @@ export function createApiApp() {
         updatedAt: nowIso,
       };
       savePersistedBannerMeta(banner);
+      invalidateCloudBannerCache();
       res.json({ banner, bannerBase64: base64Data });
     } catch (err) {
       res.status(400).json({
@@ -2385,9 +2566,9 @@ export function createApiApp() {
     }
   });
 
-  app.patch('/api/banner', (req: Request, res: Response) => {
+  app.patch('/api/banner', async (req: Request, res: Response) => {
     try {
-      const existing = loadPersistedBannerMeta();
+      const existing = loadPersistedBannerMeta() || (await fetchCloudBannerMetaFromFirestore(false));
       if (!existing) {
         res.status(404).json({ error: 'No active portal banner found to edit.' });
         return;
@@ -2407,6 +2588,7 @@ export function createApiApp() {
         updatedAt: new Date().toISOString(),
       };
       savePersistedBannerMeta(updated);
+      invalidateCloudBannerCache();
       res.json({ banner: updated });
     } catch (err) {
       res.status(400).json({
@@ -2417,6 +2599,7 @@ export function createApiApp() {
 
   app.delete('/api/banner', (_req: Request, res: Response) => {
     savePersistedBannerMeta(null);
+    invalidateCloudBannerCache();
     res.json({ ok: true });
   });
 

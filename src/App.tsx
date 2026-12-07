@@ -87,6 +87,7 @@ import {
   AutoCloudSyncControl,
   AutoCloudSyncSharedProps,
 } from './components/AutoCloudSyncControl';
+import firebaseConfig from '../firebase-applet-config.json';
 import { auth } from './firebase';
 import {
   CloudSyncStatus,
@@ -402,6 +403,8 @@ export default function App() {
     base64: string;
   } | null>(null);
   const cloudHydratedRef = useRef<boolean>(false);
+  const firebaseUserRef = useRef<User | null>(null);
+  firebaseUserRef.current = firebaseUser;
   const autoConnectAttemptedRef = useRef<boolean>(false);
 
   // Latest local state ref for initial empty cloud seed & sync
@@ -1036,6 +1039,12 @@ export default function App() {
 
   const applyRemoteWorkspacePayload = useCallback(
     (payload: FullWorkspacePayload, revision: number, updatedAt: string, fingerprint: string) => {
+      // When authenticated Cloud Firestore is already hydrating all collections in real time,
+      // never allow ephemeral container-local /api/workspace/state or SSE broadcasts to overwrite cloud data.
+      if (cloudHydratedRef.current && firebaseUserRef.current) {
+        return;
+      }
+
       const normalizedAccounts =
         payload.accounts && payload.accounts.length > 0
           ? normalizePortalAccounts(payload.accounts).accounts
@@ -1074,18 +1083,18 @@ export default function App() {
         pushDebounceTimerRef.current = null;
       }
 
-      setSchoolName(normalizedPayload.schoolName || DEFAULT_SCHOOL_NAME);
-      setSchoolYear(normalizedPayload.schoolYear);
-      if ('portalBanner' in payload) {
-        setPortalBanner((prev) => {
-          if (normalizedPayload.portalBanner) return normalizedPayload.portalBanner;
-          return cloudHydratedRef.current ? prev : null;
-        });
+      // Preserve Firestore-hydrated public fields (school branding, GIF banner, published exam packages)
+      if (!cloudHydratedRef.current) {
+        setSchoolName(normalizedPayload.schoolName || DEFAULT_SCHOOL_NAME);
+        setSchoolYear(normalizedPayload.schoolYear);
+        if ('portalBanner' in payload) {
+          setPortalBanner(normalizedPayload.portalBanner ?? null);
+        }
+        setExamPackages(normalizedPayload.examPackages);
       }
       setAccounts(normalizedPayload.accounts);
       setStudents(normalizedPayload.students);
       setAssessments(normalizedPayload.assessments);
-      setExamPackages(normalizedPayload.examPackages);
       setSchedules(normalizedPayload.schedules);
       setActivityLogs(normalizedPayload.activityLogs);
       setRetakeRequests(normalizedPayload.retakeRequests);
@@ -3263,6 +3272,15 @@ export default function App() {
       <GrenadeLoginScreen
         schoolName={schoolName}
         schoolYear={schoolYear}
+        portalBanner={
+          portalBanner
+            ? {
+                ...portalBanner,
+                url: resolvedBannerImgSrc || portalBanner.url,
+              }
+            : null
+        }
+        autoCloudSync={autoCloudSyncProps}
         accounts={accounts}
         students={students}
         availableSubjects={allAvailableSubjects}
@@ -4085,6 +4103,43 @@ export default function App() {
             </p>
           </div>
         </div>
+
+        {/* Inline Cloud Sync Recovery Bar when Anonymous Auth is disabled in Firebase Console */}
+        {needsAnonymousAuthSetup && !firebaseUser && (
+          <div className="no-print bg-[#FEF7E6] border-b border-[#DFC47F] px-3 sm:px-5 lg:px-7 py-2">
+            <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-[#5B3A04]">
+              <p className="leading-snug">
+                <strong className="font-bold text-[#661224]">Cloud Database Sync:</strong> Enable <strong>Anonymous</strong> sign-in once in Firebase Console so all accounts, students, schedules, and scores sync automatically between Preview and Live Published without Google login—or click <strong>Sync All Data (Google)</strong> now.
+              </p>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={cloudSyncBusy}
+                  onClick={handleSignInGoogleCloudSync}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-white bg-[#661224] hover:bg-[#7B162C] rounded-md disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  <span>{cloudSyncBusy ? 'Connecting...' : 'Sync All Data (Google)'}</span>
+                </button>
+                <a
+                  href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#661224] bg-white border border-[#661224]/30 hover:bg-[#FDF5F7] rounded-md transition-colors"
+                >
+                  <span>Enable Anonymous Auth</span>
+                </a>
+                <button
+                  type="button"
+                  disabled={cloudSyncBusy}
+                  onClick={handleRetryAutoConnectCloudSync}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-md disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  <span>Retry</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Top Workspace Header */}
         <header className="no-print sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-stone-200 px-2.5 sm:px-5 lg:px-7 py-2 sm:py-3 flex items-center justify-between gap-1.5 sm:gap-4">

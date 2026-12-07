@@ -1102,14 +1102,13 @@ export function subscribeToPublicPublishedPortal(callbacks: {
       limit(CLOUD_COLLECTION_QUERY_LIMIT)
     );
 
-  // 1. Published Portal Config (School Name, School Year, SUKOD Banner)
+  // 1. Published Portal Config (School Name, School Year, SUKOD Banner) via direct doc point-listener
   unsubs.push(
     onSnapshot(
-      publicWorkspaceQuery(CLOUD_COLLECTIONS.portalConfig),
+      doc(db, CLOUD_COLLECTIONS.portalConfig, 'main'),
       (snap) => {
-        const mainDoc = snap.docs.find((d) => d.id === 'main') || snap.docs[0];
-        if (!mainDoc) return;
-        const data = mainDoc.data();
+        if (!snap.exists()) return;
+        const data = snap.data();
         const hydrated: WorkspaceSnapshotData = {};
         if (typeof data.schoolYear === 'string' && data.schoolYear.trim()) {
           hydrated.schoolYear = data.schoolYear;
@@ -1163,8 +1162,8 @@ export function subscribeToPublicPublishedPortal(callbacks: {
           callbacks.onHydrate(hydrated);
         }
       },
-      () => {
-        // Non-blocking fallback when offline
+      (err) => {
+        console.warn('Public portal config listener notice:', err);
       }
     )
   );
@@ -1181,8 +1180,8 @@ export function subscribeToPublicPublishedPortal(callbacks: {
           callbacks.onHydrate({ examPackages: list });
         }
       },
-      () => {
-        // Non-blocking fallback when offline
+      (err) => {
+        console.warn('Public exam packages listener notice:', err);
       }
     )
   );

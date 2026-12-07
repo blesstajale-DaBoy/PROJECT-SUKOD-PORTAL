@@ -2,12 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
+  Cloud,
+  ExternalLink,
   Eye,
   EyeOff,
   GraduationCap,
   KeyRound,
   LogIn,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Trash2,
@@ -21,6 +24,7 @@ import {
   Department,
   IPCRF_RATING_OPTIONS,
   JHS_GRADE_LEVELS,
+  PortalBannerConfig,
   SHS_GRADE_LEVELS,
   SHS_STRAND_OPTIONS,
   SHS_SUBJECT_CATEGORIES,
@@ -30,7 +34,9 @@ import {
   UserAccount,
 } from '../types/assessment';
 import { formatSubjectDisplayTitle } from '../utils/calculations';
+import { AutoCloudSyncSharedProps } from './AutoCloudSyncControl';
 import { ChangePasswordModal } from './ChangePasswordModal';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   hashPortalPassword,
   isHashedPassword,
@@ -55,6 +61,8 @@ export interface TeacherInitialAssignment {
 interface GrenadeLoginScreenProps {
   schoolName?: string;
   schoolYear: string;
+  portalBanner?: PortalBannerConfig | null;
+  autoCloudSync?: AutoCloudSyncSharedProps;
   accounts: UserAccount[];
   students: StudentRecord[];
   availableSubjects: string[];
@@ -210,6 +218,8 @@ function buildTeacherSubjectHeader(
 export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
   schoolName = 'Barobo National High School',
   schoolYear,
+  portalBanner,
+  autoCloudSync,
   accounts,
   students,
   availableSubjects,
@@ -937,6 +947,21 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
         }}
       />
 
+      {/* Official Portal GIF Banner (2210 × 315 px) synced live from Preview */}
+      {portalBanner?.url && (
+        <div className="relative z-20 w-full bg-[#4A0B18] border-b border-[#C99422]/60 overflow-hidden">
+          <div className="w-full max-w-[2210px] mx-auto aspect-[2210/315] relative overflow-hidden">
+            <img
+              src={portalBanner.url}
+              alt={portalBanner.altText || `${schoolName} Portal Banner`}
+              width={2210}
+              height={315}
+              className="w-full h-full object-cover block"
+            />
+          </div>
+        </div>
+      )}
+
       {/* Welcome Banner Above SUKOD Portal */}
       <div className="relative z-20 bg-[#2A0912]/85 border-b border-[#C99422]/30 px-4 sm:px-8 py-2.5 text-center">
         <div className="max-w-4xl mx-auto space-y-0.5">
@@ -948,6 +973,51 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
           </p>
         </div>
       </div>
+
+      {/* Inline Cloud Sync Bar when Anonymous Auth is disabled in Firebase Console */}
+      {autoCloudSync?.needsAnonymousAuthSetup && !autoCloudSync.firebaseUser && (
+        <div className="relative z-20 bg-[#3B0C18]/95 border-b border-[#C99422]/45 px-4 sm:px-8 py-2">
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-[#FBF1D6]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Cloud className="w-4 h-4 text-[#F6C84C] shrink-0" />
+              <span className="leading-snug">
+                Enable <strong>Anonymous</strong> sign-in once in Firebase Console for automatic Preview → Live sync, or connect now to load all saved accounts &amp; records:
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {autoCloudSync.onSignInGoogleSync && (
+                <button
+                  type="button"
+                  disabled={autoCloudSync.busy}
+                  onClick={autoCloudSync.onSignInGoogleSync}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#C99422] hover:bg-[#D9A32E] text-[#1A060B] font-bold transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span>{autoCloudSync.busy ? 'Syncing...' : 'Sync Cloud Data (Google)'}</span>
+                </button>
+              )}
+              <a
+                href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 border border-[#C99422]/50 text-[#FBF1D6] font-semibold transition-colors"
+              >
+                <span>Enable Auto-Sync</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              <button
+                type="button"
+                disabled={autoCloudSync.busy}
+                onClick={autoCloudSync.onRetryAutoConnect}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[#FBF1D6] font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${autoCloudSync.busy ? 'animate-spin' : ''}`} />
+                <span>Retry</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Top Institutional Bar */}
       <header className="relative z-20 px-4 sm:px-8 py-4 flex items-center justify-between gap-3">
