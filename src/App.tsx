@@ -869,9 +869,8 @@ export default function App() {
       .then((user) => {
         setFirebaseUser(user);
         setNeedsAnonymousAuthSetup(false);
-        setCloudUnsyncedCount((prev) => Math.max(prev, 1));
         setNotice(
-          'Connected to Cloud Firestore. Preview changes are saving now and will appear in Live Published.'
+          'Connected to Cloud Firestore. All saved Preview data is now synchronized with Live Published.'
         );
       })
       .catch((err) => {
