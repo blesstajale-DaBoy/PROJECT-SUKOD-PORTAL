@@ -471,10 +471,10 @@ service cloud.firestore {
       }
     }
 
-    // 3. Portal Configuration (School Name, School Year, Active GIF Banner Metadata)
+    // 3. Portal Configuration (Non-PII School Name, School Year, Active GIF Banner Metadata)
     match /portal_config/{configId} {
-      allow get: if isSignedIn() && isValidId(configId) && isExistingPortalDoc();
-      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow get: if isValidId(configId) && isExistingPortalDoc();
+      allow list: if isPortalWorkspace(resource.data.workspaceId);
       allow create: if isSignedIn() && isValidId(configId) &&
         isValidPortalConfig(incoming(), configId) &&
         incoming().ownerUid == request.auth.uid &&
@@ -499,10 +499,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(configId) && isExistingPortalDoc();
     }
 
-    // 3b. Portal GIF Banner Binary Chunks (Syncs Preview uploaded GIFs directly into Live Published)
+    // 3b. Portal GIF Banner Binary Chunks (Non-PII Animated Banner synced Preview -> Live Published)
     match /portal_banner_chunks/{chunkId} {
-      allow get: if isSignedIn() && isValidId(chunkId) && isExistingPortalDoc();
-      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow get: if isValidId(chunkId) && isExistingPortalDoc();
+      allow list: if isPortalWorkspace(resource.data.workspaceId);
       allow create: if isSignedIn() && isValidId(chunkId) &&
         isValidPortalBannerChunk(incoming(), chunkId) &&
         incoming().ownerUid == request.auth.uid &&
@@ -602,10 +602,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(assessmentId) && isExistingPortalDoc();
     }
 
-    // 7. TOS & Test Questionnaire Packages
+    // 7. TOS & Test Questionnaire Packages (Non-PII Published Exam Content)
     match /exam_packages/{packageId} {
-      allow get: if isSignedIn() && isValidId(packageId) && isExistingPortalDoc();
-      allow list: if isSignedIn() && isPortalWorkspace(resource.data.workspaceId);
+      allow get: if isValidId(packageId) && isExistingPortalDoc();
+      allow list: if isPortalWorkspace(resource.data.workspaceId);
       allow create: if isSignedIn() && isValidId(packageId) &&
         isValidExamPackage(incoming(), packageId) &&
         incoming().ownerUid == request.auth.uid &&

@@ -104,7 +104,9 @@ import {
   isAnonymousAuthDisabledError,
   pushFullWorkspaceToCloud,
   sanitizeFirestoreId,
+  signInWithGoogleForCloudSync,
   subscribeToCloudWorkspace,
+  subscribeToPublicPublishedPortal,
   syncAccountToCloud,
   syncActivityLogToCloud,
   syncAssessmentToCloud,
@@ -381,7 +383,14 @@ export default function App() {
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [cloudSyncBusy, setCloudSyncBusy] = useState<boolean>(false);
-  const [cloudUnsyncedCount, setCloudUnsyncedCount] = useState<number>(0);
+  const [cloudUnsyncedCount, setCloudUnsyncedCount] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('sukod_cloud_pending_sync_v1') || '0');
+      return Number.isFinite(saved) && saved > 0 ? Math.floor(saved) : 0;
+    } catch {
+      return 0;
+    }
+  });
   const [needsAnonymousAuthSetup, setNeedsAnonymousAuthSetup] = useState<boolean>(false);
   const [resolvedBannerImgSrc, setResolvedBannerImgSrc] = useState<string | null>(null);
 
@@ -522,6 +531,42 @@ export default function App() {
     []
   );
 
+  // Persist pending unsynced Preview change count so edits survive reload and auto-push to Firestore
+  useEffect(() => {
+    try {
+      if (cloudUnsyncedCount > 0) {
+        localStorage.setItem('sukod_cloud_pending_sync_v1', String(cloudUnsyncedCount));
+      } else {
+        localStorage.removeItem('sukod_cloud_pending_sync_v1');
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [cloudUnsyncedCount]);
+
+  // Immediate Live Published hydration for non-PII portal branding, GIF banner & published exam packages
+  // even before Firebase Auth finishes (or if Anonymous Auth is not yet enabled on Live Published)
+  useEffect(() => {
+    if (firebaseUser) return;
+    const unsubPublic = subscribeToPublicPublishedPortal({
+      onHydrate: (partial) => {
+        cloudHydratedRef.current = true;
+        applyingRemoteUpdateRef.current = true;
+        if (partial.schoolName) setSchoolName(partial.schoolName);
+        if (partial.schoolYear) setSchoolYear(partial.schoolYear);
+        if ('portalBanner' in partial) {
+          setPortalBanner(partial.portalBanner ?? null);
+        }
+        if (partial.examPackages && partial.examPackages.length > 0) {
+          setExamPackages(partial.examPackages);
+        }
+      },
+    });
+    return () => {
+      unsubPublic();
+    };
+  }, [firebaseUser]);
+
   // Bidirectional Real-Time Always-On Auto Cloud Sync (Preview <-> Live Published)
   useEffect(() => {
     if (!firebaseUser) {
@@ -654,7 +699,6 @@ export default function App() {
       ) {
         return;
       }
-      if (!firebaseUser) return;
 
       let active = true;
       const targetVersion = portalBanner.bannerVersion;
@@ -803,6 +847,7 @@ export default function App() {
           setCloudSyncError(null);
         })
         .catch((err) => {
+          setCloudUnsyncedCount((prev) => prev + 1);
           setCloudSyncStatus('error');
           setCloudSyncError(formatCloudSyncError(err));
           console.error('Auto Cloud Sync write failed:', err);
@@ -810,6 +855,30 @@ export default function App() {
     },
     [firebaseUser]
   );
+
+  const handleSignInGoogleCloudSync = useCallback(() => {
+    if (cloudSyncBusy) return;
+    setCloudSyncBusy(true);
+    setCloudSyncError(null);
+    setCloudSyncStatus('connecting');
+
+    void signInWithGoogleForCloudSync()
+      .then((user) => {
+        setFirebaseUser(user);
+        setNeedsAnonymousAuthSetup(false);
+        setCloudUnsyncedCount((prev) => Math.max(prev, 1));
+        setNotice(
+          'Connected to Cloud Firestore. Preview changes are saving now and will appear in Live Published.'
+        );
+      })
+      .catch((err) => {
+        setCloudSyncStatus('error');
+        setCloudSyncError(formatCloudSyncError(err));
+      })
+      .finally(() => {
+        setCloudSyncBusy(false);
+      });
+  }, [cloudSyncBusy]);
 
   const handleRetryAutoConnectCloudSync = useCallback(() => {
     if (cloudSyncBusy) return;
@@ -894,6 +963,7 @@ export default function App() {
       pendingLocalChanges: cloudUnsyncedCount,
       needsAnonymousAuthSetup,
       onRetryAutoConnect: handleRetryAutoConnectCloudSync,
+      onSignInGoogleSync: handleSignInGoogleCloudSync,
       onSyncNow: handleManualCloudSyncNow,
       onDismissError: () => setCloudSyncError(null),
     }),
@@ -907,6 +977,7 @@ export default function App() {
       cloudUnsyncedCount,
       needsAnonymousAuthSetup,
       handleRetryAutoConnectCloudSync,
+      handleSignInGoogleCloudSync,
       handleManualCloudSyncNow,
     ]
   );
@@ -1041,6 +1112,14 @@ export default function App() {
       if (!active) return;
 
       if (serverEnvelope?.initialized && serverEnvelope.payload) {
+        // Cloud Firestore is the authoritative source of truth across Preview and Live Published.
+        // Never allow stale container-local /tmp workspace files to overwrite Firestore-hydrated state.
+        if (cloudHydratedRef.current) {
+          lastCommittedFingerprintRef.current = localFp;
+          lastSyncedRevisionRef.current = serverEnvelope.revision;
+          serverHydratedRef.current = true;
+          return;
+        }
         const serverFp =
           serverEnvelope.fingerprint || computeWorkspaceFingerprint(serverEnvelope.payload);
         const localHasNewerUnsyncedEdits =
@@ -2176,21 +2255,19 @@ export default function App() {
       return [...prev, normalized];
     });
     if (normalized.targetItemCount && normalized.targetItemCount > 0) {
-      const updatedRows: SectionAssessment[] = [];
-      setAssessments((prev) =>
-        prev.map((r) => {
-          if (
+      const targetItems = normalized.targetItemCount;
+      const updatedRows: SectionAssessment[] = latestWorkspaceRef.current.assessments
+        .filter(
+          (r) =>
             r.subjectHeader === normalized.subjectHeader &&
             r.term === normalized.term &&
-            r.totalItems !== normalized.targetItemCount
-          ) {
-            const nextRow = { ...r, totalItems: normalized.targetItemCount! };
-            updatedRows.push(nextRow);
-            return nextRow;
-          }
-          return r;
-        })
-      );
+            r.totalItems !== targetItems
+        )
+        .map((r) => ({ ...r, totalItems: targetItems }));
+      if (updatedRows.length > 0) {
+        const updatedMap = new Map(updatedRows.map((r) => [r.id, r]));
+        setAssessments((prev) => prev.map((r) => updatedMap.get(r.id) ?? r));
+      }
       runCloudSync(async (user) => {
         await syncExamPackageToCloud(normalized, user);
         for (const r of updatedRows) await syncAssessmentToCloud(r, user);

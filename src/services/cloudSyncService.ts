@@ -1086,6 +1086,112 @@ export function subscribeToCloudWorkspace(
   };
 }
 
+/**
+ * Real-time read-only subscription for non-PII published portal data (School Name, School Year,
+ * active 2210×315 SUKOD GIF banner, and published Exam Packages) so Live Published immediately
+ * reflects Preview changes from Firestore even before a Firebase Auth session is active.
+ */
+export function subscribeToPublicPublishedPortal(callbacks: {
+  onHydrate: (partial: WorkspaceSnapshotData) => void;
+}): Unsubscribe {
+  const unsubs: Unsubscribe[] = [];
+  const publicWorkspaceQuery = (colName: string) =>
+    query(
+      collection(db, colName),
+      where('workspaceId', '==', PORTAL_WORKSPACE_ID),
+      limit(CLOUD_COLLECTION_QUERY_LIMIT)
+    );
+
+  // 1. Published Portal Config (School Name, School Year, SUKOD Banner)
+  unsubs.push(
+    onSnapshot(
+      publicWorkspaceQuery(CLOUD_COLLECTIONS.portalConfig),
+      (snap) => {
+        const mainDoc = snap.docs.find((d) => d.id === 'main') || snap.docs[0];
+        if (!mainDoc) return;
+        const data = mainDoc.data();
+        const hydrated: WorkspaceSnapshotData = {};
+        if (typeof data.schoolYear === 'string' && data.schoolYear.trim()) {
+          hydrated.schoolYear = data.schoolYear;
+        }
+        if (typeof data.schoolName === 'string' && data.schoolName.trim()) {
+          hydrated.schoolName = data.schoolName;
+        }
+        if (typeof data.bannerUrl === 'string') {
+          if (data.bannerUrl.trim()) {
+            hydrated.portalBanner = {
+              url: data.bannerUrl.trim(),
+              sourceType: data.bannerSourceType === 'google' ? 'google' : 'local',
+              sourceName:
+                typeof data.bannerSourceName === 'string' && data.bannerSourceName.trim()
+                  ? data.bannerSourceName.trim()
+                  : 'portal-banner.gif',
+              googleUrl:
+                typeof data.bannerGoogleUrl === 'string' && data.bannerGoogleUrl.trim()
+                  ? data.bannerGoogleUrl.trim()
+                  : undefined,
+              altText:
+                typeof data.bannerAltText === 'string' && data.bannerAltText.trim()
+                  ? data.bannerAltText.trim()
+                  : undefined,
+              width:
+                typeof data.bannerWidth === 'number' && data.bannerWidth > 0
+                  ? data.bannerWidth
+                  : 2210,
+              height:
+                typeof data.bannerHeight === 'number' && data.bannerHeight > 0
+                  ? data.bannerHeight
+                  : 315,
+              bannerVersion:
+                typeof data.bannerVersion === 'string' && data.bannerVersion.trim()
+                  ? data.bannerVersion.trim()
+                  : undefined,
+              chunkCount:
+                typeof data.bannerChunkCount === 'number' && data.bannerChunkCount > 0
+                  ? Math.round(data.bannerChunkCount)
+                  : undefined,
+              updatedAt:
+                typeof data.bannerUpdatedAt === 'string' && data.bannerUpdatedAt.trim()
+                  ? data.bannerUpdatedAt.trim()
+                  : new Date().toISOString(),
+            };
+          } else {
+            hydrated.portalBanner = null;
+          }
+        }
+        if (Object.keys(hydrated).length > 0) {
+          callbacks.onHydrate(hydrated);
+        }
+      },
+      () => {
+        // Non-blocking fallback when offline
+      }
+    )
+  );
+
+  // 2. Published Exam Packages (TOS & Questionnaires)
+  unsubs.push(
+    onSnapshot(
+      publicWorkspaceQuery(CLOUD_COLLECTIONS.examPackages),
+      (snap) => {
+        if (snap.size > 0) {
+          const list = snap.docs.map((d) =>
+            deserializeExamPackage(d.data() as Record<string, unknown>)
+          );
+          callbacks.onHydrate({ examPackages: list });
+        }
+      },
+      () => {
+        // Non-blocking fallback when offline
+      }
+    )
+  );
+
+  return () => {
+    unsubs.forEach((u) => u());
+  };
+}
+
 // ==================== ATOMIC UPSERT & DELETE HELPERS ====================
 
 async function upsertRecord(
