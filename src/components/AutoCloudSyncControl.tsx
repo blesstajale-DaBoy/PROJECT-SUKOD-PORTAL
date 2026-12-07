@@ -58,7 +58,15 @@ function getStatusSummary(
     return { label: 'Sync Attention Needed', toneClass: 'text-red-700' };
   }
   if (firebaseUser) {
-    return { label: 'Always-On Auto Cloud Sync Active', toneClass: 'text-emerald-700' };
+    return {
+      label: firebaseUser.email
+        ? `Auto Cloud Sync Active (${firebaseUser.email})`
+        : 'Always-On Auto Cloud Sync Active',
+      toneClass: 'text-emerald-700',
+    };
+  }
+  if (status === 'paused') {
+    return { label: 'Public Cloud Live · Sign In for Full Sync', toneClass: 'text-[#93640C]' };
   }
   return { label: 'Connecting to Cloud...', toneClass: 'text-[#93640C]' };
 }
@@ -185,16 +193,14 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
               </div>
             )}
 
-            {needsAnonymousAuthSetup ? (
+            {needsAnonymousAuthSetup && !isConnected ? (
               <div className="space-y-3">
-                <p className="text-stone-700 leading-relaxed">
-                  One-time Firebase Console step for automatic sign-in without Google login:
+                <div className="p-2.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] leading-snug">
+                  <strong className="font-semibold">Public Cloud Sync Active:</strong> Your SUKOD GIF banner, Questionnaires, TOS, and Exam Schedules load automatically from Cloud Firestore on every device.
+                </div>
+                <p className="text-stone-700 leading-relaxed text-[11px]">
+                  Sign in once on this device with <strong>blesstajale@gmail.com</strong> to enable full automatic two-way sync for accounts, students, assessments, scores, and Preview → Live edits:
                 </p>
-                <ol className="list-decimal list-inside space-y-1 text-[11px] text-stone-600 bg-[#FAF8F8] border border-stone-200 rounded-md p-2.5">
-                  <li>Open Firebase Console Authentication providers</li>
-                  <li>Click <strong>Add new provider</strong> → <strong>Anonymous</strong></li>
-                  <li>Toggle <strong>Enable</strong> and click <strong>Save</strong></li>
-                </ol>
                 <div className="space-y-2">
                   {onSignInGoogleSync && (
                     <button
@@ -204,28 +210,16 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
                       className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 transition-colors cursor-pointer"
                     >
                       <Cloud className="w-3.5 h-3.5" />
-                      <span>{busy ? 'Connecting...' : 'Save & Sync Now (Google)'}</span>
+                      <span>
+                        {busy ? 'Connecting...' : 'Connect blesstajale@gmail.com'}
+                      </span>
                     </button>
                   )}
-                  <div className="flex items-center gap-2">
-                    <a
-                      href={FIREBASE_AUTH_PROVIDERS_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/30 rounded-md hover:bg-[#F9E7EC] transition-colors"
-                    >
-                      <span>Enable Anonymous Auth</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={onRetryAutoConnect}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-60 cursor-pointer"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                      <span>Retry</span>
-                    </button>
+                  <div className="flex items-center justify-between text-[11px] text-stone-500 pt-1">
+                    <span>Last cloud check</span>
+                    <span className="font-medium text-stone-700">
+                      {formatSyncTimestamp(lastSyncedAt)}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -236,8 +230,10 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
                     <p className="font-semibold text-stone-900">
                       Automatic Cloud Connection
                     </p>
-                    <p className="text-[11px] text-stone-500">
-                      Always enabled — no Google sign-in required
+                    <p className="text-[11px] text-stone-500 truncate">
+                      {firebaseUser?.email
+                        ? `Connected as ${firebaseUser.email}`
+                        : 'Always enabled — syncing automatically'}
                     </p>
                   </div>
                   <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-700 shrink-0">
@@ -360,15 +356,14 @@ export const AutoCloudSyncCard: React.FC<AutoCloudSyncSharedProps> = ({
           </div>
         )}
 
-        {needsAnonymousAuthSetup ? (
+        {needsAnonymousAuthSetup && !isConnected ? (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1 text-xs">
               <p className="font-semibold text-stone-900">
-                Enable Anonymous Sign-In once in Firebase Console for zero-login Auto Cloud Sync
+                Connect with blesstajale@gmail.com once on this device for Full Auto Cloud Sync
               </p>
               <p className="text-stone-600">
-                Open <strong>Authentication → Sign-in method → Anonymous → Enable → Save</strong>.
-                After saving, Preview and Live Published will sync automatically without Google sign-in.
+                Your SUKOD GIF banner, Questionnaires, TOS, and Exam Schedules already load automatically on all devices. Sign in once with <strong>blesstajale@gmail.com</strong> to auto-sync all accounts, students, assessments, scores, and Preview → Live edits on this device.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -380,27 +375,20 @@ export const AutoCloudSyncCard: React.FC<AutoCloudSyncSharedProps> = ({
                   className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#661224] rounded-md hover:bg-[#7B162C] disabled:opacity-60 whitespace-nowrap cursor-pointer"
                 >
                   <Cloud className="w-3.5 h-3.5" />
-                  <span>{busy ? 'Connecting...' : 'Save & Sync Now (Google)'}</span>
+                  <span>
+                    {busy ? 'Connecting...' : 'Connect blesstajale@gmail.com'}
+                  </span>
                 </button>
               )}
               <a
                 href={FIREBASE_AUTH_PROVIDERS_URL}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#661224] bg-[#FDF5F7] border border-[#661224]/30 rounded-md hover:bg-[#F9E7EC] whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-200 rounded-md hover:bg-stone-50 whitespace-nowrap"
               >
-                <span>Open Firebase Console</span>
-                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Firebase Console</span>
+                <ExternalLink className="w-3 h-3" />
               </a>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={onRetryAutoConnect}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-60 whitespace-nowrap cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                <span>Retry</span>
-              </button>
             </div>
           </div>
         ) : (
@@ -408,10 +396,10 @@ export const AutoCloudSyncCard: React.FC<AutoCloudSyncSharedProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1 text-xs">
               <div className="rounded-md border border-stone-200 bg-[#FAF8F8] px-3 py-2">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-stone-500">
-                  Sync Mode
+                  Sync Account
                 </p>
-                <p className="mt-0.5 font-semibold text-emerald-700">
-                  Always Enabled (No Google Login)
+                <p className="mt-0.5 font-semibold text-emerald-700 truncate">
+                  {firebaseUser?.email || 'Auto Cloud Sync Active'}
                 </p>
               </div>
               <div className="rounded-md border border-stone-200 bg-[#FAF8F8] px-3 py-2">

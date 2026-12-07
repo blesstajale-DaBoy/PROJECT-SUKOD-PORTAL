@@ -509,13 +509,16 @@ export default function App() {
           if (!active) return;
           if (isAnonymousAuthDisabledError(err)) {
             setNeedsAnonymousAuthSetup(true);
+            setCloudSyncError(null);
+            setCloudSyncStatus('paused');
+            return;
           }
           setCloudSyncStatus('error');
           setCloudSyncError(formatCloudSyncError(err));
           console.error('Automatic Firebase session setup failed:', err);
         });
       } else {
-        setCloudSyncStatus('disconnected');
+        setCloudSyncStatus('paused');
       }
     });
     return () => {
@@ -610,6 +613,7 @@ export default function App() {
         if (partial.schedules && partial.schedules.length > 0) {
           setSchedules(partial.schedules);
         }
+        setLastCloudSyncAt(new Date().toISOString());
       },
     });
     return () => {
@@ -4396,37 +4400,23 @@ export default function App() {
           </div>
         </div>
 
-        {/* Inline Cloud Sync Recovery Bar when Anonymous Auth is disabled in Firebase Console */}
+        {/* Inline Cloud Sync Bar for 1-click Full Auto Cloud Sync with blesstajale@gmail.com */}
         {needsAnonymousAuthSetup && !firebaseUser && (
           <div className="no-print bg-[#FEF7E6] border-b border-[#DFC47F] px-3 sm:px-5 lg:px-7 py-2">
             <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-[#5B3A04]">
               <p className="leading-snug">
-                <strong className="font-bold text-[#661224]">Cloud Database Sync:</strong> Enable <strong>Anonymous</strong> sign-in once in Firebase Console so all accounts, students, schedules, and scores sync automatically between Preview and Live Published without Google login—or click <strong>Sync All Data (Google)</strong> now.
+                <strong className="font-bold text-[#661224]">Cloud Sync Ready:</strong> Banner, Questionnaires, TOS &amp; Schedules are live from Cloud Firestore. Connect with <strong>blesstajale@gmail.com</strong> once on this device to auto-sync all accounts, students, assessments &amp; scores.
               </p>
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   disabled={cloudSyncBusy}
                   onClick={handleSignInGoogleCloudSync}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-white bg-[#661224] hover:bg-[#7B162C] rounded-md disabled:opacity-60 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-white bg-[#661224] hover:bg-[#7B162C] rounded-md disabled:opacity-60 transition-colors cursor-pointer"
                 >
-                  <span>{cloudSyncBusy ? 'Connecting...' : 'Sync All Data (Google)'}</span>
-                </button>
-                <a
-                  href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#661224] bg-white border border-[#661224]/30 hover:bg-[#FDF5F7] rounded-md transition-colors"
-                >
-                  <span>Enable Anonymous Auth</span>
-                </a>
-                <button
-                  type="button"
-                  disabled={cloudSyncBusy}
-                  onClick={handleRetryAutoConnectCloudSync}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-md disabled:opacity-60 transition-colors cursor-pointer"
-                >
-                  <span>Retry</span>
+                  <span>
+                    {cloudSyncBusy ? 'Connecting...' : 'Connect blesstajale@gmail.com'}
+                  </span>
                 </button>
               </div>
             </div>

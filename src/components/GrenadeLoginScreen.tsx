@@ -977,14 +977,14 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
         </div>
       </div>
 
-      {/* Inline Cloud Sync Bar when Anonymous Auth is disabled in Firebase Console */}
+      {/* Inline Cloud Sync Bar for 1-click blesstajale@gmail.com Auto Cloud Sync */}
       {autoCloudSync?.needsAnonymousAuthSetup && !autoCloudSync.firebaseUser && (
         <div className="relative z-20 bg-[#3B0C18]/95 border-b border-[#C99422]/45 px-4 sm:px-8 py-2">
           <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-[#FBF1D6]">
             <div className="flex items-center gap-2 min-w-0">
               <Cloud className="w-4 h-4 text-[#F6C84C] shrink-0" />
               <span className="leading-snug">
-                Enable <strong>Anonymous</strong> sign-in once in Firebase Console for automatic Preview → Live sync, or connect now to load all saved accounts &amp; records:
+                Banner, Questionnaires, TOS &amp; Schedules are live from Cloud Firestore. Connect with <strong>blesstajale@gmail.com</strong> once on this device to auto-sync all accounts, students &amp; scores:
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -993,30 +993,14 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
                   type="button"
                   disabled={autoCloudSync.busy}
                   onClick={autoCloudSync.onSignInGoogleSync}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#C99422] hover:bg-[#D9A32E] text-[#1A060B] font-bold transition-colors disabled:opacity-60 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-[#C99422] hover:bg-[#D9A32E] text-[#1A060B] font-bold transition-colors disabled:opacity-60 cursor-pointer"
                 >
                   <Cloud className="w-3.5 h-3.5" />
-                  <span>{autoCloudSync.busy ? 'Syncing...' : 'Sync Cloud Data (Google)'}</span>
+                  <span>
+                    {autoCloudSync.busy ? 'Connecting...' : 'Connect blesstajale@gmail.com'}
+                  </span>
                 </button>
               )}
-              <a
-                href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 border border-[#C99422]/50 text-[#FBF1D6] font-semibold transition-colors"
-              >
-                <span>Enable Auto-Sync</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
-              <button
-                type="button"
-                disabled={autoCloudSync.busy}
-                onClick={autoCloudSync.onRetryAutoConnect}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[#FBF1D6] font-semibold transition-colors disabled:opacity-60 cursor-pointer"
-              >
-                <RefreshCw className={`w-3 h-3 ${autoCloudSync.busy ? 'animate-spin' : ''}`} />
-                <span>Retry</span>
-              </button>
             </div>
           </div>
         </div>
