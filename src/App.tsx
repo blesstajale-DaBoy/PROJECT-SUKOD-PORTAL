@@ -124,6 +124,7 @@ import {
   broadcastWorkspaceToLocalTabs,
   computeWorkspaceFingerprint,
   fetchServerWorkspaceState,
+  getLastWorkspaceFetchError,
   getRealtimeClientId,
   loadLocalSyncMeta,
   pushServerWorkspaceState,
@@ -976,7 +977,10 @@ export default function App() {
 
         if (!serverEnvelope) {
           setCloudSyncStatus('error');
-          setCloudSyncError('Unable to reach the shared portal server. Click Cloud Synced to retry.');
+          setCloudSyncError(
+            getLastWorkspaceFetchError() ||
+              'Unable to reach the shared portal server. Click Cloud Synced to retry.'
+          );
           serverHydratedRef.current = true;
           return;
         }
@@ -1083,6 +1087,7 @@ export default function App() {
       }
     };
     window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('online', handleWindowFocus);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     const pollInterval = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -1093,6 +1098,7 @@ export default function App() {
     return () => {
       active = false;
       window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('online', handleWindowFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.clearInterval(pollInterval);
       unsubscribeRealtime();

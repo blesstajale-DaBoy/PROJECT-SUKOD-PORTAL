@@ -87,6 +87,12 @@ export function loadLocalSyncMeta(): {
   }
 }
 
+let lastWorkspaceFetchError: string | null = null;
+
+export function getLastWorkspaceFetchError(): string | null {
+  return lastWorkspaceFetchError;
+}
+
 export async function fetchServerWorkspaceState(
   timeoutMs = 30_000
 ): Promise<WorkspaceSyncEnvelope | null> {
@@ -99,11 +105,28 @@ export async function fetchServerWorkspaceState(
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      lastWorkspaceFetchError =
+        response.status === 404
+          ? 'The live sync API was not found (HTTP 404). Make sure the latest code is pushed to GitHub and redeployed on Vercel.'
+          : response.status >= 500
+            ? `The live sync server returned an error (HTTP ${response.status}). Check your Vercel deployment logs and database environment variable.`
+            : `Unable to load shared portal data (HTTP ${response.status}).`;
+      return null;
+    }
     const ct = response.headers.get('content-type') || '';
-    if (!ct.includes('application/json')) return null;
+    if (!ct.includes('application/json')) {
+      lastWorkspaceFetchError =
+        'The live sync API returned an unexpected page instead of data. Redeploy the latest build on Vercel.';
+      return null;
+    }
+    lastWorkspaceFetchError = null;
     return (await response.json()) as WorkspaceSyncEnvelope;
-  } catch {
+  } catch (err) {
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
+    lastWorkspaceFetchError = isAbort
+      ? 'Connection to the shared cloud server timed out. Click Cloud Synced to retry.'
+      : 'Could not connect to the shared cloud server. Check your internet connection and click Cloud Synced to retry.';
     return null;
   } finally {
     clearTimeout(timer);
