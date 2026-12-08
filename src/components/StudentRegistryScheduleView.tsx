@@ -5,13 +5,16 @@ import {
   CheckCircle2,
   Pencil,
   Plus,
+  ShieldCheck,
   Shuffle,
+  TimerOff,
   Trash2,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import {
+  AutoVanishUnit,
   Department,
   ExamScheduleConfig,
   JHS_GRADE_LEVELS,
@@ -24,6 +27,12 @@ import {
   TermOption,
   UserAccount,
 } from '../types/assessment';
+import {
+  AUTO_VANISH_UNITS,
+  computeAutoVanishAt,
+  formatAutoVanishDisplay,
+  formatAutoVanishDurationLabel,
+} from '../utils/examAutoVanish';
 
 interface EnsureSectionForSchedulePayload {
   subject: string;
@@ -143,8 +152,17 @@ export const StudentRegistryScheduleView: React.FC<StudentRegistryScheduleViewPr
   const [allowRetake, setAllowRetake] = useState<boolean>(true);
   const [retakeDateTime, setRetakeDateTime] = useState<string>('2026-10-23T10:00');
   const [randomizeQuestions, setRandomizeQuestions] = useState<boolean>(true);
+  const [autoVanishEnabled, setAutoVanishEnabled] = useState<boolean>(false);
+  const [autoVanishAmount, setAutoVanishAmount] = useState<number>(15);
+  const [autoVanishUnit, setAutoVanishUnit] = useState<AutoVanishUnit>('days');
+  const [autoVanishTime, setAutoVanishTime] = useState<string>('17:00');
   const [scheduleSavedMsg, setScheduleSavedMsg] = useState<string | null>(null);
   const [scheduleErrorMsg, setScheduleErrorMsg] = useState<string | null>(null);
+
+  const previewAutoVanishAt = useMemo(() => {
+    if (!autoVanishEnabled) return '';
+    return computeAutoVanishAt(endDateTime, autoVanishAmount, autoVanishUnit, autoVanishTime);
+  }, [autoVanishEnabled, endDateTime, autoVanishAmount, autoVanishUnit, autoVanishTime]);
 
   const allowedGrades = department === 'SHS' ? [...SHS_GRADE_LEVELS] : [...JHS_GRADE_LEVELS];
   const customAllowedGrades =
@@ -179,6 +197,10 @@ export const StudentRegistryScheduleView: React.FC<StudentRegistryScheduleViewPr
     setAllowRetake(true);
     setRetakeDateTime('2026-10-23T10:00');
     setRandomizeQuestions(true);
+    setAutoVanishEnabled(false);
+    setAutoVanishAmount(15);
+    setAutoVanishUnit('days');
+    setAutoVanishTime('17:00');
     setCustomSubjectName('');
     setCustomSectionName('');
     window.setTimeout(() => {
@@ -225,6 +247,10 @@ export const StudentRegistryScheduleView: React.FC<StudentRegistryScheduleViewPr
     setAllowRetake(sc.allowRetake);
     setRetakeDateTime(sc.retakeDateTime || '2026-10-23T10:00');
     setRandomizeQuestions(sc.randomizeQuestions);
+    setAutoVanishEnabled(Boolean(sc.autoVanishEnabled));
+    setAutoVanishAmount(sc.autoVanishAmount && sc.autoVanishAmount > 0 ? sc.autoVanishAmount : 15);
+    setAutoVanishUnit(sc.autoVanishUnit || 'days');
+    setAutoVanishTime(sc.autoVanishTime || '17:00');
 
     window.setTimeout(() => {
       scheduleFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -416,6 +442,11 @@ export const StudentRegistryScheduleView: React.FC<StudentRegistryScheduleViewPr
       existingSameTarget?.id ||
       `sched-${targetRecord.id}-${schedTerm.replace(/\s+/g, '').toLowerCase()}`;
 
+    const safeAutoVanishAmount = Math.min(365, Math.max(1, Math.round(Number(autoVanishAmount) || 1)));
+    const computedVanishAt = autoVanishEnabled
+      ? computeAutoVanishAt(endDateTime, safeAutoVanishAmount, autoVanishUnit, autoVanishTime)
+      : undefined;
+
     const cfg: ExamScheduleConfig = {
       id: scheduleId,
       sectionAssessmentId: targetRecord.id,
@@ -436,6 +467,11 @@ export const StudentRegistryScheduleView: React.FC<StudentRegistryScheduleViewPr
       randomizeQuestions,
       assignedStudentLrns: matchedLrns,
       isActive: true,
+      autoVanishEnabled,
+      autoVanishAmount: autoVanishEnabled ? safeAutoVanishAmount : undefined,
+      autoVanishUnit: autoVanishEnabled ? autoVanishUnit : undefined,
+      autoVanishTime: autoVanishEnabled ? autoVanishTime : undefined,
+      autoVanishAt: computedVanishAt,
     };
 
     const wasEditing = Boolean(editingScheduleId);
@@ -1111,6 +1147,98 @@ export const StudentRegistryScheduleView: React.FC<StudentRegistryScheduleViewPr
                 </div>
               )}
 
+              {/* Auto-Vanish Exam Materials After Taking (Excludes Exam Results & Consolidated MPS) */}
+              <div className="rounded-md border border-stone-200 bg-[#FAF8F8] p-3.5 space-y-3">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoVanishEnabled}
+                    onChange={(e) => setAutoVanishEnabled(e.target.checked)}
+                    className="mt-0.5 accent-[#661224]"
+                  />
+                  <div className="text-xs min-w-0">
+                    <div className="font-bold text-stone-900 flex items-center gap-1.5">
+                      <TimerOff className="w-3.5 h-3.5 text-[#661224] shrink-0" />
+                      Auto-Vanish Exam After Taking (Questionnaire, TOS &amp; Schedule)
+                    </div>
+                    <p className="text-[11px] text-stone-600 mt-0.5 leading-snug">
+                      Set a duration (day, week, month, or year) and cutoff time after the exam ends to automatically remove the Test Questionnaire, TOS, and Exam Schedule.
+                    </p>
+                  </div>
+                </label>
+
+                {autoVanishEnabled && (
+                  <div className="space-y-2.5 pt-1 border-t border-stone-200">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-stone-700 mb-1">
+                          Duration (Number)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={365}
+                          value={autoVanishAmount}
+                          onChange={(e) =>
+                            setAutoVanishAmount(
+                              Math.min(365, Math.max(1, Number(e.target.value) || 1))
+                            )
+                          }
+                          className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-stone-300 rounded-md"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-stone-700 mb-1">
+                          Period Unit
+                        </label>
+                        <select
+                          value={autoVanishUnit}
+                          onChange={(e) =>
+                            setAutoVanishUnit(e.target.value as AutoVanishUnit)
+                          }
+                          className="w-full px-2.5 py-2 text-xs bg-white border border-stone-300 rounded-md"
+                        >
+                          {AUTO_VANISH_UNITS.map((u) => (
+                            <option key={u.value} value={u.value}>
+                              {u.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-stone-700 mb-1">
+                          Vanish Time (e.g. 5:00 PM)
+                        </label>
+                        <input
+                          type="time"
+                          value={autoVanishTime}
+                          onChange={(e) => setAutoVanishTime(e.target.value || '17:00')}
+                          className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-stone-300 rounded-md"
+                        />
+                      </div>
+                    </div>
+
+                    {previewAutoVanishAt && (
+                      <div className="rounded-md bg-[#FEFAEE] border border-[#DFC47F] px-3 py-2 text-[11px] text-[#7A5208] space-y-1">
+                        <p className="font-semibold">
+                          Auto-Vanish Trigger:{' '}
+                          <span className="text-stone-900">
+                            {formatAutoVanishDisplay(previewAutoVanishAt)}
+                          </span>{' '}
+                          ({formatAutoVanishDurationLabel(autoVanishAmount, autoVanishUnit, autoVanishTime)} after exam ends)
+                        </p>
+                        <p className="flex items-center gap-1 text-[11px] text-emerald-800 font-medium">
+                          <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                          <span>
+                            Only Questionnaire, TOS &amp; Exam Schedule will vanish. Exam Results &amp; Consolidated MPS are excluded and permanently preserved.
+                          </span>
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="submit"
@@ -1264,6 +1392,24 @@ export const StudentRegistryScheduleView: React.FC<StudentRegistryScheduleViewPr
                           </strong>
                         </span>
                       </div>
+
+                      {sc.autoVanishEnabled && sc.autoVanishAt && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#7A5208] bg-[#FEFAEE] border border-[#DFC47F]/70 rounded px-2.5 py-1.5">
+                          <TimerOff className="w-3.5 h-3.5 text-[#93640C] shrink-0" />
+                          <span>
+                            <strong>Auto-Vanish:</strong>{' '}
+                            {formatAutoVanishDisplay(sc.autoVanishAt)}
+                            {sc.autoVanishAmount && sc.autoVanishUnit
+                              ? ` (${formatAutoVanishDurationLabel(
+                                  sc.autoVanishAmount,
+                                  sc.autoVanishUnit,
+                                  sc.autoVanishTime
+                                )})`
+                              : ''}{' '}
+                            — Questionnaire, TOS &amp; Schedule only (Results &amp; Consolidated MPS preserved)
+                          </span>
+                        </div>
+                      )}
 
                       {isConfirmingDelete && (
                         <div className="mt-2 pt-2.5 border-t border-red-200 bg-red-50/70 -mx-4 px-4 pb-1 flex flex-wrap items-center justify-between gap-2">

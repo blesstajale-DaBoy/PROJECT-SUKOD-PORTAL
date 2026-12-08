@@ -24,7 +24,13 @@ import {
   parseQuestionnaireSpreadsheetBuffer,
   parseTOSSpreadsheetBuffer,
 } from './src/utils/excelService.ts';
-import type { ExamQuestion, TOSEntry } from './src/types/assessment.ts';
+import type {
+  ExamQuestion,
+  ExamScheduleConfig,
+  SubjectExamPackage,
+  TOSEntry,
+} from './src/types/assessment.ts';
+import { applyAutoVanishCleanup } from './src/utils/examAutoVanish.ts';
 
 function getServerGeminiClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -2268,7 +2274,45 @@ export function createApiApp() {
     return { ok: true, revision: nextRevision, updatedAt: nowIso, changed: true };
   }
 
+  function pruneAutoVanishedExamsOnServer(): void {
+    if (!liveWorkspaceEnvelope.initialized || !liveWorkspaceEnvelope.payload) return;
+    const schedulesArr = Array.isArray(liveWorkspaceEnvelope.payload.schedules)
+      ? (liveWorkspaceEnvelope.payload.schedules as ExamScheduleConfig[])
+      : [];
+    const packagesArr = Array.isArray(liveWorkspaceEnvelope.payload.examPackages)
+      ? (liveWorkspaceEnvelope.payload.examPackages as SubjectExamPackage[])
+      : [];
+    const cleanup = applyAutoVanishCleanup(schedulesArr, packagesArr, Date.now());
+    if (!cleanup.changed) return;
+
+    const nextPayload = {
+      ...liveWorkspaceEnvelope.payload,
+      schedules: cleanup.nextSchedules,
+      examPackages: cleanup.nextExamPackages,
+    };
+    const nextFp = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(nextPayload))
+      .digest('hex');
+    const nowIso = new Date().toISOString();
+    liveWorkspaceEnvelope = {
+      ...liveWorkspaceEnvelope,
+      revision: liveWorkspaceEnvelope.revision + 1,
+      updatedAt: nowIso,
+      updatedByClientId: 'auto-vanish-scheduler',
+      fingerprint: nextFp,
+      baselineVersion: CAN_WRITE_PUBLISHED_BASELINE
+        ? `preview-sync-${Date.now()}`
+        : liveWorkspaceEnvelope.baselineVersion,
+      payload: nextPayload,
+    };
+    saveWorkspaceEnvelopeToDisk(liveWorkspaceEnvelope);
+  }
+
+  pruneAutoVanishedExamsOnServer();
+
   app.get('/api/workspace/state', (_req: Request, res: Response) => {
+    pruneAutoVanishedExamsOnServer();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       initialized: liveWorkspaceEnvelope.initialized,

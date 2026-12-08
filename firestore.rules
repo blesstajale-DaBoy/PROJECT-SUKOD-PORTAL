@@ -310,6 +310,7 @@ service cloud.firestore {
           'department', 'gradeLevel', 'shsCategory', 'term', 'startDateTime', 'endDateTime',
           'totalTimeLimitMinutes', 'perQuestionTimeLimitMinutes', 'passingScorePct',
           'allowRetake', 'retakeDateTime', 'randomizeQuestions', 'assignedStudentLrns', 'isActive',
+          'autoVanishEnabled', 'autoVanishAmount', 'autoVanishUnit', 'autoVanishTime', 'autoVanishAt',
           'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) && data.id == docId &&
@@ -333,6 +334,11 @@ service cloud.firestore {
         data.randomizeQuestions is bool &&
         isValidStringList(data.assignedStudentLrns, 250) &&
         data.isActive is bool &&
+        (!('autoVanishEnabled' in data) || data.autoVanishEnabled is bool) &&
+        (!('autoVanishAmount' in data) || (data.autoVanishAmount is number && data.autoVanishAmount >= 1 && data.autoVanishAmount <= 365)) &&
+        (!('autoVanishUnit' in data) || (data.autoVanishUnit is string && data.autoVanishUnit in ['days', 'weeks', 'months', 'years'])) &&
+        isValidOptionalString(data, 'autoVanishTime', 10) &&
+        isValidOptionalString(data, 'autoVanishAt', 40) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -655,7 +661,8 @@ service cloud.firestore {
             'department', 'gradeLevel', 'shsCategory', 'term', 'startDateTime', 'endDateTime',
             'totalTimeLimitMinutes', 'perQuestionTimeLimitMinutes', 'passingScorePct',
             'allowRetake', 'retakeDateTime', 'randomizeQuestions', 'assignedStudentLrns',
-            'isActive', 'updatedAt'
+            'isActive', 'autoVanishEnabled', 'autoVanishAmount', 'autoVanishUnit',
+            'autoVanishTime', 'autoVanishAt', 'updatedAt'
           ])
         );
       allow delete: if isSignedIn() && isValidId(scheduleId) && isExistingPortalDoc();

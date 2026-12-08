@@ -132,6 +132,7 @@ import {
   subscribeRealtimeWorkspace,
 } from './services/realtimeSyncService';
 import { downloadOfficialTemplate } from './utils/excelService';
+import { applyAutoVanishCleanup } from './utils/examAutoVanish';
 import {
   computeSchoolSummary,
   computeSectionStatsFromStudents,
@@ -1027,105 +1028,6 @@ export default function App() {
       });
   }, [cloudSyncBusy]);
 
-  const handleManualCloudSyncNow = useCallback(() => {
-    if (cloudSyncBusy) return;
-    setCloudSyncBusy(true);
-    setCloudSyncStatus('syncing');
-    setCloudSyncError(null);
-
-    const snapshot = latestWorkspaceRef.current;
-    void (async () => {
-      try {
-        let activeUser = firebaseUser;
-        if (!activeUser) {
-          activeUser = await signInWithGoogleForCloudSync();
-          setFirebaseUser(activeUser);
-          setNeedsAnonymousAuthSetup(false);
-        }
-
-        const enrichedBanner = await uploadPendingOrLocalBannerBinary(
-          snapshot.portalBanner,
-          activeUser
-        );
-        const payloadToPush: FullWorkspacePayload = {
-          ...snapshot,
-          portalBanner: enrichedBanner ?? null,
-        };
-        if (
-          enrichedBanner &&
-          enrichedBanner.chunkCount &&
-          enrichedBanner.chunkCount !== snapshot.portalBanner?.chunkCount
-        ) {
-          setPortalBanner(enrichedBanner);
-        }
-
-        const res = await pushFullWorkspaceToCloud(
-          payloadToPush,
-          activeUser,
-          false
-        );
-
-        const fp = computeWorkspaceFingerprint(payloadToPush);
-        const serverRes = await pushServerWorkspaceState(payloadToPush, fp);
-        if (serverRes.ok) {
-          lastCommittedFingerprintRef.current = fp;
-          if (typeof serverRes.revision === 'number') {
-            lastSyncedRevisionRef.current = serverRes.revision;
-          }
-        }
-
-        lastCloudPushedFingerprintRef.current = fp;
-        recordAllCloudSliceFingerprints(payloadToPush);
-        setCloudUnsyncedCount(0);
-        setLastCloudSyncAt(res.syncedAt);
-        setCloudSyncStatus('synced');
-        setNotice(
-          `Cloud Synced: All changes saved and synced to Google Cloud Firestore (${res.syncedCount} records intact for publishing).`
-        );
-      } catch (err) {
-        setCloudSyncStatus('error');
-        setCloudSyncError(formatCloudSyncError(err));
-      } finally {
-        setCloudSyncBusy(false);
-      }
-    })();
-  }, [
-    firebaseUser,
-    cloudSyncBusy,
-    uploadPendingOrLocalBannerBinary,
-    recordAllCloudSliceFingerprints,
-  ]);
-
-  const autoCloudSyncProps: AutoCloudSyncSharedProps = useMemo(
-    () => ({
-      firebaseUser,
-      autoCloudSyncEnabled,
-      status: cloudSyncStatus,
-      lastSyncedAt: lastCloudSyncAt,
-      error: cloudSyncError,
-      busy: cloudSyncBusy,
-      pendingLocalChanges: cloudUnsyncedCount,
-      needsAnonymousAuthSetup,
-      onRetryAutoConnect: handleRetryAutoConnectCloudSync,
-      onSignInGoogleSync: handleSignInGoogleCloudSync,
-      onSyncNow: handleManualCloudSyncNow,
-      onDismissError: () => setCloudSyncError(null),
-    }),
-    [
-      firebaseUser,
-      autoCloudSyncEnabled,
-      cloudSyncStatus,
-      lastCloudSyncAt,
-      cloudSyncError,
-      cloudSyncBusy,
-      cloudUnsyncedCount,
-      needsAnonymousAuthSetup,
-      handleRetryAutoConnectCloudSync,
-      handleSignInGoogleCloudSync,
-      handleManualCloudSyncNow,
-    ]
-  );
-
   // ==================== AUTOMATIC REAL-TIME AUTO-SYNC ON PREVIEW CHANGES ====================
   const initialFingerprintRef = useRef<string>(
     computeWorkspaceFingerprint(latestWorkspaceRef.current)
@@ -1248,6 +1150,156 @@ export default function App() {
       });
     },
     []
+  );
+
+  const handleManualCloudSyncNow = useCallback(() => {
+    if (cloudSyncBusy) return;
+    setCloudSyncBusy(true);
+    setCloudSyncStatus('syncing');
+    setCloudSyncError(null);
+
+    const snapshot = latestWorkspaceRef.current;
+    void (async () => {
+      try {
+        const activeUser = firebaseUser;
+
+        if (activeUser) {
+          const enrichedBanner = await uploadPendingOrLocalBannerBinary(
+            snapshot.portalBanner,
+            activeUser
+          );
+          const payloadToPush: FullWorkspacePayload = {
+            ...snapshot,
+            portalBanner: enrichedBanner ?? null,
+          };
+          if (
+            enrichedBanner &&
+            enrichedBanner.chunkCount &&
+            enrichedBanner.chunkCount !== snapshot.portalBanner?.chunkCount
+          ) {
+            setPortalBanner(enrichedBanner);
+          }
+
+          // Replace old cloud data store with the full current Preview workspace
+          const res = await pushFullWorkspaceToCloud(
+            payloadToPush,
+            activeUser,
+            true
+          );
+
+          const fp = computeWorkspaceFingerprint(payloadToPush);
+          const serverRes = await pushServerWorkspaceState(payloadToPush, fp);
+          if (serverRes.ok) {
+            lastCommittedFingerprintRef.current = fp;
+            if (typeof serverRes.revision === 'number') {
+              lastSyncedRevisionRef.current = serverRes.revision;
+            }
+          }
+
+          lastCloudPushedFingerprintRef.current = fp;
+          recordAllCloudSliceFingerprints(payloadToPush);
+          setCloudUnsyncedCount(0);
+          setLastCloudSyncAt(res.syncedAt);
+          setCloudSyncStatus('synced');
+          setNotice(
+            `Cloud Synced: All changes saved and synced to Google Cloud Firestore (${res.syncedCount} records updated for all devices & browsers).`
+          );
+          return;
+        }
+
+        // No Gmail sign-in required: synchronize seamlessly with live server workspace & refresh latest data
+        const localFp = computeWorkspaceFingerprint(snapshot);
+        const serverEnvelope = await fetchServerWorkspaceState();
+        const localMeta = loadLocalSyncMeta();
+        const serverUpdatedAt = serverEnvelope?.updatedAt || '';
+        const localUpdatedAt = localMeta?.updatedAt || '';
+
+        if (
+          serverEnvelope?.initialized &&
+          serverEnvelope.payload &&
+          serverEnvelope.fingerprint &&
+          serverEnvelope.fingerprint !== localFp &&
+          (!localUpdatedAt || serverUpdatedAt > localUpdatedAt)
+        ) {
+          applyRemoteWorkspacePayload(
+            serverEnvelope.payload,
+            serverEnvelope.revision,
+            serverEnvelope.updatedAt,
+            serverEnvelope.fingerprint
+          );
+          const syncedAt = serverEnvelope.updatedAt || new Date().toISOString();
+          setCloudUnsyncedCount(0);
+          setLastCloudSyncAt(syncedAt);
+          setCloudSyncStatus('synced');
+          setNotice(
+            'Cloud Synced: Loaded the latest saved data from Google Cloud Firestore.'
+          );
+          return;
+        }
+
+        const serverRes = await pushServerWorkspaceState(snapshot, localFp);
+        const syncedAt = serverRes.updatedAt || new Date().toISOString();
+        if (serverRes.ok) {
+          lastCommittedFingerprintRef.current = localFp;
+          if (typeof serverRes.revision === 'number') {
+            lastSyncedRevisionRef.current = serverRes.revision;
+          }
+          saveLocalSyncMeta({
+            revision: lastSyncedRevisionRef.current,
+            updatedAt: syncedAt,
+            fingerprint: localFp,
+            clientId: getRealtimeClientId(),
+          });
+        }
+        setCloudUnsyncedCount(0);
+        setLastCloudSyncAt(syncedAt);
+        setCloudSyncStatus('synced');
+        setNotice(
+          'Cloud Synced: All changes saved and synced to Google Cloud Firestore.'
+        );
+      } catch (err) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(formatCloudSyncError(err));
+      } finally {
+        setCloudSyncBusy(false);
+      }
+    })();
+  }, [
+    firebaseUser,
+    cloudSyncBusy,
+    uploadPendingOrLocalBannerBinary,
+    recordAllCloudSliceFingerprints,
+    applyRemoteWorkspacePayload,
+  ]);
+
+  const autoCloudSyncProps: AutoCloudSyncSharedProps = useMemo(
+    () => ({
+      firebaseUser,
+      autoCloudSyncEnabled,
+      status: cloudSyncStatus,
+      lastSyncedAt: lastCloudSyncAt,
+      error: cloudSyncError,
+      busy: cloudSyncBusy,
+      pendingLocalChanges: cloudUnsyncedCount,
+      needsAnonymousAuthSetup,
+      onRetryAutoConnect: handleRetryAutoConnectCloudSync,
+      onSignInGoogleSync: handleSignInGoogleCloudSync,
+      onSyncNow: handleManualCloudSyncNow,
+      onDismissError: () => setCloudSyncError(null),
+    }),
+    [
+      firebaseUser,
+      autoCloudSyncEnabled,
+      cloudSyncStatus,
+      lastCloudSyncAt,
+      cloudSyncError,
+      cloudSyncBusy,
+      cloudUnsyncedCount,
+      needsAnonymousAuthSetup,
+      handleRetryAutoConnectCloudSync,
+      handleSignInGoogleCloudSync,
+      handleManualCloudSyncNow,
+    ]
   );
 
   // Initial server hydration + live SSE / BroadcastChannel / storage auto-sync subscription
@@ -2679,6 +2731,51 @@ export default function App() {
       `Saved Exam Schedule for ${normalized.subjectHeader} — ${normalized.section} (${normalized.term}).`
     );
   };
+
+  // Automatic Exam Auto-Vanish Engine:
+  // When an exam schedule reaches its configured autoVanishAt deadline, automatically remove
+  // the Exam Schedule, Test Questionnaire, and TOS while strictly preserving Exam Results & Consolidated MPS.
+  useEffect(() => {
+    const runAutoVanishCheck = () => {
+      const current = latestWorkspaceRef.current;
+      const result = applyAutoVanishCleanup(
+        current.schedules,
+        current.examPackages,
+        Date.now()
+      );
+      if (!result.changed) return;
+
+      setSchedules(result.nextSchedules);
+      if (result.clearedPackages.length > 0) {
+        setExamPackages(result.nextExamPackages);
+      }
+
+      const activeUser = firebaseUserRef.current;
+      if (activeUser) {
+        for (const vanishedSc of result.vanishedSchedules) {
+          void deleteScheduleFromCloud(vanishedSc.id).catch((err) => {
+            console.error('Auto-vanish cloud schedule delete failed:', err);
+          });
+        }
+        for (const clearedPkg of result.clearedPackages) {
+          void syncExamPackageToCloud(clearedPkg, activeUser).catch((err) => {
+            console.error('Auto-vanish cloud exam package clear failed:', err);
+          });
+        }
+      }
+
+      const vanishedNames = result.vanishedSchedules
+        .map((s) => `${s.subjectHeader} (${s.section})`)
+        .join(', ');
+      setNotice(
+        `Auto-Vanish completed for ${vanishedNames}: Exam Schedule, Questionnaire, and TOS have been removed. Exam Results and Consolidated MPS remain permanently saved.`
+      );
+    };
+
+    runAutoVanishCheck();
+    const timer = window.setInterval(runAutoVanishCheck, 30000);
+    return () => window.clearInterval(timer);
+  }, [schedules, examPackages]);
 
   const handleDeleteSchedule = (scheduleId: string) => {
     const target = schedules.find((s) => s.id === scheduleId);
@@ -4462,29 +4559,6 @@ export default function App() {
             </p>
           </div>
         </div>
-
-        {/* Optional Admin Cloud Write Bar (only shown to staff when not yet signed into Google on this device) */}
-        {needsAnonymousAuthSetup && !firebaseUser && activeAccount.role !== 'student' && (
-          <div className="no-print bg-emerald-50/90 border-b border-emerald-200 px-3 sm:px-5 lg:px-7 py-2">
-            <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950">
-              <p className="leading-snug">
-                <strong className="font-bold text-emerald-800">Auto Cloud Sync Active:</strong> Published Preview data, Banner, Questionnaires, TOS &amp; Schedules are synced on this device. Connect <strong>blesstajale@gmail.com</strong> if you want to push new admin edits to Cloud Firestore from this device.
-              </p>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={cloudSyncBusy}
-                  onClick={handleSignInGoogleCloudSync}
-                  className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-white bg-[#661224] hover:bg-[#7B162C] rounded-md disabled:opacity-60 transition-colors cursor-pointer"
-                >
-                  <span>
-                    {cloudSyncBusy ? 'Connecting...' : 'Connect blesstajale@gmail.com'}
-                  </span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
 
         {/* Top Workspace Header */}
         <header className="no-print sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-stone-200 px-2.5 sm:px-5 lg:px-7 py-2 sm:py-3 flex items-center justify-between gap-1.5 sm:gap-4">

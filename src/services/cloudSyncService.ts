@@ -2,6 +2,7 @@ import { signInAnonymously, signInWithPopup, signOut, User } from 'firebase/auth
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -227,9 +228,9 @@ function serializePortalConfig(
     workspaceId: PORTAL_WORKSPACE_ID,
     schoolYear: clampStr(schoolYear || 'SY 2026–2027', 40, 'SY 2026–2027'),
     updatedBy: clampStr(
-      user.displayName || user.email || 'SUKOD Auto Sync',
+      user.displayName || user.email || 'SUKOD Cloud Synced',
       120,
-      'SUKOD Auto Sync'
+      'SUKOD Cloud Synced'
     ),
   };
   if (typeof options?.schoolName === 'string' && options.schoolName.trim().length > 0) {
@@ -418,23 +419,55 @@ function serializeExamPackage(pkg: SubjectExamPackage, ownerUid: string) {
     questions: deepClean((pkg.questions || []).slice(0, 200)),
     updatedAtStr: clampStr(pkg.updatedAt || new Date().toISOString(), 64),
   };
+  const updateMutable: Record<string, unknown> = { ...mutable };
   if (pkg.shsCategory) mutable.shsCategory = clampStr(pkg.shsCategory, 80);
   if (typeof pkg.targetItemCount === 'number' && Number.isFinite(pkg.targetItemCount) && pkg.targetItemCount > 0) {
     mutable.targetItemCount = Math.min(300, Math.max(1, Math.round(pkg.targetItemCount)));
   }
-  if (pkg.examTitle) mutable.examTitle = clampStr(pkg.examTitle, 200);
-  if (pkg.examInstructions) mutable.examInstructions = clampStr(pkg.examInstructions, 2000);
-  if (pkg.tosSourceName) mutable.tosSourceName = clampStr(pkg.tosSourceName, 200);
+  if (pkg.examTitle) {
+    mutable.examTitle = clampStr(pkg.examTitle, 200);
+    updateMutable.examTitle = mutable.examTitle;
+  } else {
+    updateMutable.examTitle = deleteField();
+  }
+  if (pkg.examInstructions) {
+    mutable.examInstructions = clampStr(pkg.examInstructions, 2000);
+    updateMutable.examInstructions = mutable.examInstructions;
+  } else {
+    updateMutable.examInstructions = deleteField();
+  }
+  if (pkg.tosSourceName) {
+    mutable.tosSourceName = clampStr(pkg.tosSourceName, 200);
+    updateMutable.tosSourceName = mutable.tosSourceName;
+  } else {
+    updateMutable.tosSourceName = deleteField();
+  }
   if (pkg.questionnaireSourceName) {
     mutable.questionnaireSourceName = clampStr(pkg.questionnaireSourceName, 200);
+    updateMutable.questionnaireSourceName = mutable.questionnaireSourceName;
+  } else {
+    updateMutable.questionnaireSourceName = deleteField();
   }
-  if (pkg.sourceFingerprint) mutable.sourceFingerprint = clampStr(pkg.sourceFingerprint, 128);
+  if (pkg.sourceFingerprint) {
+    mutable.sourceFingerprint = clampStr(pkg.sourceFingerprint, 128);
+    updateMutable.sourceFingerprint = mutable.sourceFingerprint;
+  } else {
+    updateMutable.sourceFingerprint = deleteField();
+  }
   if (pkg.tosSourceFingerprint) {
     mutable.tosSourceFingerprint = clampStr(pkg.tosSourceFingerprint, 128);
+    updateMutable.tosSourceFingerprint = mutable.tosSourceFingerprint;
+  } else {
+    updateMutable.tosSourceFingerprint = deleteField();
   }
   if (pkg.importMetadata && typeof pkg.importMetadata === 'object') {
     mutable.importMetadata = deepClean(pkg.importMetadata);
+    updateMutable.importMetadata = mutable.importMetadata;
+  } else {
+    updateMutable.importMetadata = deleteField();
   }
+  if (mutable.shsCategory) updateMutable.shsCategory = mutable.shsCategory;
+  if (mutable.targetItemCount !== undefined) updateMutable.targetItemCount = mutable.targetItemCount;
 
   return {
     docId,
@@ -446,7 +479,7 @@ function serializeExamPackage(pkg: SubjectExamPackage, ownerUid: string) {
       updatedAt: serverTimestamp(),
     },
     updateData: {
-      ...mutable,
+      ...updateMutable,
       updatedAt: serverTimestamp(),
     },
   };
@@ -474,9 +507,42 @@ function serializeSchedule(sch: ExamScheduleConfig, ownerUid: string) {
       ? sch.assignedStudentLrns.slice(0, 250).map((l) => clampStr(l, 24))
       : [],
     isActive: Boolean(sch.isActive),
+    autoVanishEnabled: Boolean(sch.autoVanishEnabled),
   };
-  if (sch.shsCategory) mutable.shsCategory = clampStr(sch.shsCategory, 80);
-  if (sch.retakeDateTime) mutable.retakeDateTime = clampStr(sch.retakeDateTime, 40);
+  const updateMutable: Record<string, unknown> = { ...mutable };
+  if (sch.shsCategory) {
+    mutable.shsCategory = clampStr(sch.shsCategory, 80);
+    updateMutable.shsCategory = mutable.shsCategory;
+  }
+  if (sch.retakeDateTime) {
+    mutable.retakeDateTime = clampStr(sch.retakeDateTime, 40);
+    updateMutable.retakeDateTime = mutable.retakeDateTime;
+  } else {
+    updateMutable.retakeDateTime = deleteField();
+  }
+
+  const validUnits = ['days', 'weeks', 'months', 'years'] as const;
+  if (sch.autoVanishEnabled && sch.autoVanishAt) {
+    const safeAmt = Math.min(365, Math.max(1, Math.round(safeNum(sch.autoVanishAmount, 15))));
+    const safeUnit = validUnits.includes(sch.autoVanishUnit as (typeof validUnits)[number])
+      ? sch.autoVanishUnit!
+      : 'days';
+    const safeTime = clampStr(sch.autoVanishTime || '17:00', 10, '17:00');
+    const safeAt = clampStr(sch.autoVanishAt, 40);
+    mutable.autoVanishAmount = safeAmt;
+    mutable.autoVanishUnit = safeUnit;
+    mutable.autoVanishTime = safeTime;
+    mutable.autoVanishAt = safeAt;
+    updateMutable.autoVanishAmount = safeAmt;
+    updateMutable.autoVanishUnit = safeUnit;
+    updateMutable.autoVanishTime = safeTime;
+    updateMutable.autoVanishAt = safeAt;
+  } else {
+    updateMutable.autoVanishAmount = deleteField();
+    updateMutable.autoVanishUnit = deleteField();
+    updateMutable.autoVanishTime = deleteField();
+    updateMutable.autoVanishAt = deleteField();
+  }
 
   return {
     docId,
@@ -488,7 +554,7 @@ function serializeSchedule(sch: ExamScheduleConfig, ownerUid: string) {
       updatedAt: serverTimestamp(),
     },
     updateData: {
-      ...mutable,
+      ...updateMutable,
       updatedAt: serverTimestamp(),
     },
   };
@@ -719,6 +785,20 @@ function deserializeSchedule(data: Record<string, unknown>): ExamScheduleConfig 
       ? (data.assignedStudentLrns as string[])
       : [],
     isActive: Boolean(data.isActive),
+    autoVanishEnabled: Boolean(data.autoVanishEnabled),
+    autoVanishAmount:
+      typeof data.autoVanishAmount === 'number' && Number.isFinite(data.autoVanishAmount)
+        ? data.autoVanishAmount
+        : undefined,
+    autoVanishUnit:
+      data.autoVanishUnit === 'days' ||
+      data.autoVanishUnit === 'weeks' ||
+      data.autoVanishUnit === 'months' ||
+      data.autoVanishUnit === 'years'
+        ? data.autoVanishUnit
+        : undefined,
+    autoVanishTime: data.autoVanishTime ? String(data.autoVanishTime) : undefined,
+    autoVanishAt: data.autoVanishAt ? String(data.autoVanishAt) : undefined,
   };
 }
 
@@ -1504,39 +1584,17 @@ export async function pushFullWorkspaceToCloud(
 ): Promise<{ syncedCount: number; syncedAt: string }> {
   try {
     const existingIdsByCol = new Map<string, Set<string>>();
-
-    if (clearExistingFirst) {
-      const cols = Object.values(CLOUD_COLLECTIONS);
-      for (const colName of cols) {
+    const cols = Object.values(CLOUD_COLLECTIONS);
+    await Promise.all(
+      cols.map(async (colName) => {
         const snap = await getDocs(scopedCollectionQuery(colName, user));
-        if (snap.empty) continue;
-        let delBatch = writeBatch(db);
-        let count = 0;
+        const set = new Set<string>();
         for (const d of snap.docs) {
-          delBatch.delete(d.ref);
-          count += 1;
-          if (count >= 400) {
-            await delBatch.commit();
-            delBatch = writeBatch(db);
-            count = 0;
-          }
+          set.add(d.id);
         }
-        if (count > 0) await delBatch.commit();
-      }
-    } else {
-      // One bounded read per collection to determine existing workspace docs & preserve createdAt
-      const cols = Object.values(CLOUD_COLLECTIONS);
-      await Promise.all(
-        cols.map(async (colName) => {
-          const snap = await getDocs(scopedCollectionQuery(colName, user));
-          const set = new Set<string>();
-          for (const d of snap.docs) {
-            set.add(d.id);
-          }
-          existingIdsByCol.set(colName, set);
-        })
-      );
-    }
+        existingIdsByCol.set(colName, set);
+      })
+    );
 
     const rawOps: Array<{
       col: string;
@@ -1685,6 +1743,34 @@ export async function pushFullWorkspaceToCloud(
             syncedCount += 1;
           }
         }
+      }
+    }
+
+    // When replacing the old cloud data store, remove obsolete documents not present in the pushed workspace
+    // AFTER all current records have been upserted so other connected devices never see an empty state.
+    if (clearExistingFirst) {
+      const pushedIdsByCol = new Map<string, Set<string>>();
+      for (const op of ops) {
+        let set = pushedIdsByCol.get(op.col);
+        if (!set) {
+          set = new Set<string>();
+          pushedIdsByCol.set(op.col, set);
+        }
+        set.add(op.docId);
+      }
+      const staleRefs: Array<ReturnType<typeof doc>> = [];
+      for (const [colName, existingSet] of existingIdsByCol.entries()) {
+        const keepSet = pushedIdsByCol.get(colName);
+        for (const existingId of existingSet) {
+          if (!keepSet?.has(existingId)) {
+            staleRefs.push(doc(db, colName, existingId));
+          }
+        }
+      }
+      for (let i = 0; i < staleRefs.length; i += 400) {
+        const delBatch = writeBatch(db);
+        staleRefs.slice(i, i + 400).forEach((ref) => delBatch.delete(ref));
+        await delBatch.commit();
       }
     }
 

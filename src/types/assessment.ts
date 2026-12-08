@@ -216,6 +216,8 @@ export interface StudentRecord {
   registeredAt: string;
 }
 
+export type AutoVanishUnit = 'days' | 'weeks' | 'months' | 'years';
+
 export interface ExamScheduleConfig {
   id: string;
   sectionAssessmentId: string;
@@ -236,6 +238,12 @@ export interface ExamScheduleConfig {
   randomizeQuestions: boolean; // On / Off — original order preserved for Item Analysis
   assignedStudentLrns: string[];
   isActive: boolean;
+  // Auto-vanish expiry for Questionnaire, TOS, and Exam Schedule (Results & Consolidated MPS remain preserved)
+  autoVanishEnabled?: boolean;
+  autoVanishAmount?: number;
+  autoVanishUnit?: AutoVanishUnit;
+  autoVanishTime?: string; // 24-hour "HH:mm" e.g. "17:00" for 5:00 P.M.
+  autoVanishAt?: string;   // ISO timestamp when schedule, questionnaire, and TOS automatically vanish
 }
 
 export interface LockEventRecord {

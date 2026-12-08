@@ -221,6 +221,11 @@
         "randomizeQuestions": { "type": "boolean" },
         "assignedStudentLrns": { "type": "array" },
         "isActive": { "type": "boolean" },
+        "autoVanishEnabled": { "type": "boolean" },
+        "autoVanishAmount": { "type": "number" },
+        "autoVanishUnit": { "type": "string", "enum": ["days", "weeks", "months", "years"] },
+        "autoVanishTime": { "type": "string", "maxLength": 10 },
+        "autoVanishAt": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
