@@ -24,7 +24,10 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
       const rewrittenPath = parsed.searchParams.get('__api_path');
       if (
         rewrittenPath !== null &&
-        (parsed.pathname === '/api/index' || parsed.pathname === '/api')
+        (parsed.pathname === '/api/index' ||
+          parsed.pathname === '/api/index.js' ||
+          parsed.pathname === '/api/index.ts' ||
+          parsed.pathname === '/api')
       ) {
         parsed.searchParams.delete('__api_path');
         const remainingQuery = parsed.searchParams.toString();

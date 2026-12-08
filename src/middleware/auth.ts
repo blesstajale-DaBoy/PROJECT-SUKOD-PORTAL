@@ -1,5 +1,4 @@
 import type { NextFunction, Request, Response } from 'express';
-import { adminAuth } from '../lib/firebase-admin.ts';
 import { getOrCreateUser } from '../db/users.ts';
 
 export interface AuthenticatedUserContext {
@@ -13,6 +12,11 @@ declare global {
       user?: AuthenticatedUserContext;
     }
   }
+}
+
+async function getAdminAuth() {
+  const mod = await import('../lib/firebase-admin.ts');
+  return mod.adminAuth;
 }
 
 export async function requireAuth(
@@ -33,6 +37,7 @@ export async function requireAuth(
   }
 
   try {
+    const adminAuth = await getAdminAuth();
     const decoded = await adminAuth.verifyIdToken(token);
     const email = decoded.email ?? '';
     await getOrCreateUser(decoded.uid, email);
@@ -61,6 +66,7 @@ export async function optionalAuth(
   }
 
   try {
+    const adminAuth = await getAdminAuth();
     const decoded = await adminAuth.verifyIdToken(token);
     const email = decoded.email ?? '';
     await getOrCreateUser(decoded.uid, email);

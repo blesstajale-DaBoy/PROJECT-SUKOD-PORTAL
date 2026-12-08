@@ -117,7 +117,7 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
   const handleHeaderButtonClick = () => {
     const willOpen = !open;
     setOpen(willOpen);
-    if (willOpen && !isSyncing) {
+    if (willOpen && !isSyncing && status !== 'error') {
       onSyncNow();
     }
   };
