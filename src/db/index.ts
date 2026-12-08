@@ -57,7 +57,8 @@ function buildPoolConfig(): PoolConfig {
       ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
       max: maxConnections,
       connectionTimeoutMillis: 30000,
-      idleTimeoutMillis: 30000,
+      idleTimeoutMillis: 10000,
+      allowExitOnIdle: true,
       keepAlive: true,
     };
   }
@@ -88,7 +89,8 @@ function buildPoolConfig(): PoolConfig {
         ...(disableSsl ? {} : { ssl: { rejectUnauthorized: false } }),
         max: maxConnections,
         connectionTimeoutMillis: 30000,
-        idleTimeoutMillis: 20000,
+        idleTimeoutMillis: 10000,
+        allowExitOnIdle: true,
         keepAlive: true,
       };
     } catch {
@@ -104,16 +106,46 @@ function buildPoolConfig(): PoolConfig {
     database: process.env.SQL_DB_NAME,
     max: maxConnections,
     connectionTimeoutMillis: 30000,
-    idleTimeoutMillis: 30000,
+    idleTimeoutMillis: 10000,
+    allowExitOnIdle: true,
     keepAlive: true,
   };
 }
 
-const pool = globalThis._postgresPool ?? new Pool(buildPoolConfig());
+function isExpectedIdleDisconnect(err: unknown): boolean {
+  const e = err as { code?: string; message?: string } | null;
+  const code = String(e?.code || '');
+  const msg = String(e?.message || '').toLowerCase();
+  return (
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === '57P01' ||
+    code === '57P02' ||
+    code === '57P03' ||
+    code === '08006' ||
+    msg.includes('connection terminated unexpectedly') ||
+    msg.includes('connection terminated') ||
+    msg.includes('terminating connection') ||
+    msg.includes('client has encountered a connection error') ||
+    msg.includes('econnreset')
+  );
+}
 
-pool.on('error', (err) => {
-  console.error('Unexpected idle database client error:', err.message);
-});
+function createManagedPool(): Pool {
+  const managedPool = new Pool(buildPoolConfig());
+  managedPool.on('error', (err) => {
+    // Cloud SQL Developer Edition and serverless Postgres (Neon/Supabase) routinely close idle
+    // sockets when scaling to zero; pg.Pool automatically evicts dead idle clients and reconnects.
+    if (isExpectedIdleDisconnect(err)) {
+      return;
+    }
+    console.warn('Database pool client notice:', err.message);
+  });
+  return managedPool;
+}
+
+const pool = globalThis._postgresPool ?? createManagedPool();
 
 if (process.env.NODE_ENV !== 'production' || process.env.VERCEL) {
   globalThis._postgresPool = pool;
