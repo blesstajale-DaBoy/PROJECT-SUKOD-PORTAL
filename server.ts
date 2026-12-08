@@ -577,7 +577,8 @@ async function sendPasswordChangedEmail(params: {
   roleLabel: string;
   changedAtIso: string;
 }): Promise<{ status: 'sent' | 'smtp_not_configured' | 'failed'; message: string }> {
-  const host = process.env.SMTP_HOST?.trim();
+  const rawHost = process.env.SMTP_HOST?.trim() || '';
+  const host = /^(none|disabled|optional|n\/a|skip|-)$/i.test(rawHost) ? '' : rawHost;
   const user = process.env.SMTP_USER?.trim();
   const pass = process.env.SMTP_PASS?.trim();
   const port = Number(process.env.SMTP_PORT) || 587;

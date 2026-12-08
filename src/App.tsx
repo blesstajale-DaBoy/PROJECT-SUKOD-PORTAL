@@ -1028,7 +1028,7 @@ export default function App() {
   }, [cloudSyncBusy]);
 
   const handleManualCloudSyncNow = useCallback(() => {
-    if (!firebaseUser || cloudSyncBusy) return;
+    if (cloudSyncBusy) return;
     setCloudSyncBusy(true);
     setCloudSyncStatus('syncing');
     setCloudSyncError(null);
@@ -1036,9 +1036,16 @@ export default function App() {
     const snapshot = latestWorkspaceRef.current;
     void (async () => {
       try {
+        let activeUser = firebaseUser;
+        if (!activeUser) {
+          activeUser = await signInWithGoogleForCloudSync();
+          setFirebaseUser(activeUser);
+          setNeedsAnonymousAuthSetup(false);
+        }
+
         const enrichedBanner = await uploadPendingOrLocalBannerBinary(
           snapshot.portalBanner,
-          firebaseUser
+          activeUser
         );
         const payloadToPush: FullWorkspacePayload = {
           ...snapshot,
@@ -1051,19 +1058,29 @@ export default function App() {
         ) {
           setPortalBanner(enrichedBanner);
         }
+
         const res = await pushFullWorkspaceToCloud(
           payloadToPush,
-          firebaseUser,
+          activeUser,
           false
         );
-        lastCloudPushedFingerprintRef.current =
-          computeWorkspaceFingerprint(payloadToPush);
+
+        const fp = computeWorkspaceFingerprint(payloadToPush);
+        const serverRes = await pushServerWorkspaceState(payloadToPush, fp);
+        if (serverRes.ok) {
+          lastCommittedFingerprintRef.current = fp;
+          if (typeof serverRes.revision === 'number') {
+            lastSyncedRevisionRef.current = serverRes.revision;
+          }
+        }
+
+        lastCloudPushedFingerprintRef.current = fp;
         recordAllCloudSliceFingerprints(payloadToPush);
         setCloudUnsyncedCount(0);
         setLastCloudSyncAt(res.syncedAt);
         setCloudSyncStatus('synced');
         setNotice(
-          `Cloud sync completed (${res.syncedCount} workspace records synchronized between Preview and Live Published).`
+          `Cloud Synced: All changes saved and synced to Google Cloud Firestore (${res.syncedCount} records intact for publishing).`
         );
       } catch (err) {
         setCloudSyncStatus('error');
