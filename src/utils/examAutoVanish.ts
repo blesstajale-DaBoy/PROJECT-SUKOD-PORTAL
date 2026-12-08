@@ -2,7 +2,7 @@ import type {
   AutoVanishUnit,
   ExamScheduleConfig,
   SubjectExamPackage,
-} from '../types/assessment';
+} from '../types/assessment.ts';
 
 export const AUTO_VANISH_UNITS: Array<{ value: AutoVanishUnit; label: string }> = [
   { value: 'days', label: 'Day(s)' },

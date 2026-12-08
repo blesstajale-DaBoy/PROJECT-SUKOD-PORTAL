@@ -87,12 +87,17 @@ export function loadLocalSyncMeta(): {
   }
 }
 
-export async function fetchServerWorkspaceState(): Promise<WorkspaceSyncEnvelope | null> {
+export async function fetchServerWorkspaceState(
+  timeoutMs = 12_000
+): Promise<WorkspaceSyncEnvelope | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch('/api/workspace/state', {
       method: 'GET',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
+      signal: controller.signal,
     });
     if (!response.ok) return null;
     const ct = response.headers.get('content-type') || '';
@@ -100,19 +105,24 @@ export async function fetchServerWorkspaceState(): Promise<WorkspaceSyncEnvelope
     return (await response.json()) as WorkspaceSyncEnvelope;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 export async function pushServerWorkspaceState(
   payload: FullWorkspacePayload,
   fingerprint: string,
-  options?: { keepalive?: boolean }
+  options?: { keepalive?: boolean; timeoutMs?: number }
 ): Promise<{ ok: boolean; revision?: number; updatedAt?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 15_000);
   try {
     const response = await fetch('/api/workspace/state', {
       method: 'PUT',
       keepalive: Boolean(options?.keepalive),
       headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
       body: JSON.stringify({
         clientId: TAB_CLIENT_ID,
         fingerprint,
@@ -134,6 +144,8 @@ export async function pushServerWorkspaceState(
     };
   } catch {
     return { ok: false };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

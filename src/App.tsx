@@ -940,6 +940,11 @@ export default function App() {
             lastSyncedRevisionRef.current,
             serverEnvelope.revision
           );
+          setCloudSyncStatus('synced');
+          setCloudSyncError(null);
+          if (serverEnvelope.updatedAt) {
+            setLastCloudSyncAt((prev) => prev || serverEnvelope.updatedAt);
+          }
         }
       } finally {
         pollInFlight = false;
@@ -948,31 +953,79 @@ export default function App() {
 
     void (async () => {
       setCloudSyncStatus('connecting');
-      const localSnapshot = latestWorkspaceRef.current;
-      const localFp = computeWorkspaceFingerprint(localSnapshot);
-      const localMeta = loadLocalSyncMeta();
-      const serverEnvelope = await fetchServerWorkspaceState();
-      if (!active) return;
+      try {
+        const localSnapshot = latestWorkspaceRef.current;
+        const localFp = computeWorkspaceFingerprint(localSnapshot);
+        const localMeta = loadLocalSyncMeta();
+        let serverEnvelope = await fetchServerWorkspaceState();
+        if (!active) return;
 
-      if (serverEnvelope?.initialized && serverEnvelope.payload) {
-        const serverFp =
-          serverEnvelope.fingerprint || computeWorkspaceFingerprint(serverEnvelope.payload);
-        const localStillHasDemoSeed =
-          localSnapshot.accounts.some((a) => a.id === 'teacher-english') &&
-          !serverEnvelope.payload.accounts.some((a) => a.id === 'teacher-english');
+        // One automatic retry for brief cold-start wakeups before reporting offline/retry state
+        if (!serverEnvelope) {
+          await new Promise((resolve) => window.setTimeout(resolve, 2000));
+          if (!active) return;
+          serverEnvelope = await fetchServerWorkspaceState();
+          if (!active) return;
+        }
 
-        const localHasNewerUnsyncedEdits =
-          !localStillHasDemoSeed &&
-          Boolean(localMeta?.updatedAt) &&
-          Boolean(serverEnvelope.updatedAt) &&
-          localMeta!.updatedAt > serverEnvelope.updatedAt &&
-          localFp !== serverFp;
+        if (!serverEnvelope) {
+          setCloudSyncStatus('error');
+          setCloudSyncError('Unable to reach the shared portal server. Click Cloud Synced to retry.');
+          serverHydratedRef.current = true;
+          return;
+        }
 
-        if (localHasNewerUnsyncedEdits) {
+        if (serverEnvelope.initialized && serverEnvelope.payload) {
+          const serverFp =
+            serverEnvelope.fingerprint || computeWorkspaceFingerprint(serverEnvelope.payload);
+          const localStillHasDemoSeed =
+            localSnapshot.accounts.some((a) => a.id === 'teacher-english') &&
+            !serverEnvelope.payload.accounts.some((a) => a.id === 'teacher-english');
+
+          const localHasNewerUnsyncedEdits =
+            !localStillHasDemoSeed &&
+            Boolean(localMeta?.updatedAt) &&
+            Boolean(serverEnvelope.updatedAt) &&
+            localMeta!.updatedAt > serverEnvelope.updatedAt &&
+            localFp !== serverFp;
+
+          if (localHasNewerUnsyncedEdits) {
+            const pushed = await pushServerWorkspaceState(localSnapshot, localFp);
+            if (active && pushed.ok) {
+              lastCommittedFingerprintRef.current = localFp;
+              lastSyncedRevisionRef.current = pushed.revision ?? serverEnvelope.revision + 1;
+              const syncedAt = pushed.updatedAt || new Date().toISOString();
+              saveLocalSyncMeta({
+                revision: lastSyncedRevisionRef.current,
+                updatedAt: syncedAt,
+                fingerprint: localFp,
+                clientId: getRealtimeClientId(),
+              });
+              setLastCloudSyncAt(syncedAt);
+            }
+          } else if (serverFp !== localFp || localStillHasDemoSeed) {
+            applyRemoteWorkspacePayload(
+              serverEnvelope.payload,
+              serverEnvelope.revision,
+              serverEnvelope.updatedAt,
+              serverFp
+            );
+            setLastCloudSyncAt(serverEnvelope.updatedAt || new Date().toISOString());
+          } else {
+            lastCommittedFingerprintRef.current = serverFp;
+            lastSyncedRevisionRef.current = serverEnvelope.revision;
+            setLastCloudSyncAt(serverEnvelope.updatedAt || new Date().toISOString());
+          }
+
+          setCloudSyncStatus('synced');
+          setCloudSyncError(null);
+        } else {
+          // Seed shared database automatically on first run when server explicitly reports uninitialized
           const pushed = await pushServerWorkspaceState(localSnapshot, localFp);
-          if (active && pushed.ok) {
+          if (!active) return;
+          if (pushed.ok) {
             lastCommittedFingerprintRef.current = localFp;
-            lastSyncedRevisionRef.current = pushed.revision ?? serverEnvelope.revision + 1;
+            lastSyncedRevisionRef.current = pushed.revision ?? 1;
             const syncedAt = pushed.updatedAt || new Date().toISOString();
             saveLocalSyncMeta({
               revision: lastSyncedRevisionRef.current,
@@ -981,43 +1034,21 @@ export default function App() {
               clientId: getRealtimeClientId(),
             });
             setLastCloudSyncAt(syncedAt);
+            setCloudSyncStatus('synced');
+            setCloudSyncError(null);
+          } else {
+            setCloudSyncStatus('error');
+            setCloudSyncError('Unable to initialize shared cloud sync. Click Cloud Synced to retry.');
           }
-        } else if (serverFp !== localFp || localStillHasDemoSeed) {
-          applyRemoteWorkspacePayload(
-            serverEnvelope.payload,
-            serverEnvelope.revision,
-            serverEnvelope.updatedAt,
-            serverFp
-          );
-          setLastCloudSyncAt(serverEnvelope.updatedAt || new Date().toISOString());
-        } else {
-          lastCommittedFingerprintRef.current = serverFp;
-          lastSyncedRevisionRef.current = serverEnvelope.revision;
-          setLastCloudSyncAt(serverEnvelope.updatedAt || new Date().toISOString());
         }
-
-        setCloudSyncStatus('synced');
-        setCloudSyncError(null);
-      } else {
-        // Seed shared database automatically on first run so all other devices & tabs receive this state
-        const pushed = await pushServerWorkspaceState(localSnapshot, localFp);
-        if (active && pushed.ok) {
-          lastCommittedFingerprintRef.current = localFp;
-          lastSyncedRevisionRef.current = pushed.revision ?? 1;
-          const syncedAt = pushed.updatedAt || new Date().toISOString();
-          saveLocalSyncMeta({
-            revision: lastSyncedRevisionRef.current,
-            updatedAt: syncedAt,
-            fingerprint: localFp,
-            clientId: getRealtimeClientId(),
-          });
-          setLastCloudSyncAt(syncedAt);
-          setCloudSyncStatus('synced');
-          setCloudSyncError(null);
+      } catch {
+        if (active) {
+          setCloudSyncStatus('error');
+          setCloudSyncError('Unable to connect to shared cloud sync. Click Cloud Synced to retry.');
         }
+      } finally {
+        serverHydratedRef.current = true;
       }
-
-      serverHydratedRef.current = true;
     })();
 
     const unsubscribeRealtime = subscribeRealtimeWorkspace({
@@ -4188,6 +4219,12 @@ export default function App() {
                 alt={portalBanner?.altText || `${schoolName} Portal Banner`}
                 width={2210}
                 height={315}
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  if (img.dataset.fallbackApplied) return;
+                  img.dataset.fallbackApplied = '1';
+                  img.src = '/sukod-portal-banner.gif';
+                }}
                 className="w-full h-full object-cover block"
               />
             </div>

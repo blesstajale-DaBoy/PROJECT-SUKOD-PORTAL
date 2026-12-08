@@ -1,21 +1,21 @@
 import {
   ALL_GRADE_LEVELS,
-  CompetencyAnalysisRow,
-  ComputedProficiencyBand,
-  ComputedSectionMetrics,
-  Department,
-  ItemAnalysisRow,
-  ItemPerformanceStat,
   JHS_LEARNING_AREAS,
-  MasteryStatus,
-  ProficiencyDistribution,
-  SchoolConsolidatedSummary,
-  SectionAssessment,
-  SHSSubjectCategory,
-  StudentExamSubmission,
-  SubjectExamPackage,
-  TermOption,
-} from '../types/assessment';
+  type CompetencyAnalysisRow,
+  type ComputedProficiencyBand,
+  type ComputedSectionMetrics,
+  type Department,
+  type ItemAnalysisRow,
+  type ItemPerformanceStat,
+  type MasteryStatus,
+  type ProficiencyDistribution,
+  type SchoolConsolidatedSummary,
+  type SectionAssessment,
+  type SHSSubjectCategory,
+  type StudentExamSubmission,
+  type SubjectExamPackage,
+  type TermOption,
+} from '../types/assessment.ts';
 
 export const PROFICIENCY_BAND_META: Array<{
   key: keyof ProficiencyDistribution;

@@ -955,6 +955,12 @@ export const GrenadeLoginScreen: React.FC<GrenadeLoginScreenProps> = ({
               alt={portalBanner.altText || `${schoolName} Portal Banner`}
               width={2210}
               height={315}
+              onError={(e) => {
+                const img = e.currentTarget;
+                if (img.dataset.fallbackApplied) return;
+                img.dataset.fallbackApplied = '1';
+                img.src = '/sukod-portal-banner.gif';
+              }}
               className="w-full h-full object-cover block"
             />
           </div>

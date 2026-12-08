@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import {
+import type {
   Department,
   ExamQuestion,
   ItemAnalysisRow,
@@ -9,7 +9,7 @@ import {
   TeacherProfile,
   TermOption,
   TOSEntry,
-} from '../types/assessment';
+} from '../types/assessment.ts';
 import {
   computeSchoolSummary,
   computeSectionMetrics,
@@ -17,7 +17,7 @@ import {
   getMasteryLabel,
   inferDepartmentFromGrade,
   round2,
-} from './calculations';
+} from './calculations.ts';
 
 export interface ParsedExcelResult {
   mode: 'summary-sheet' | 'raw-scores';

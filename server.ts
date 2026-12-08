@@ -2684,10 +2684,12 @@ export function createApiApp() {
         Boolean(requestedVersion) &&
         (!cachedSqlBanner || !cachedSqlBanner.versionStamp.includes(requestedVersion));
 
+      const cacheHeader = requestedVersion ? 'public, max-age=300' : 'no-cache';
+
       const shared = await loadSharedBannerOrSeed(forceRefresh);
       if (shared) {
         res.setHeader('Content-Type', 'image/gif');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Cache-Control', cacheHeader);
         res.send(shared.buffer);
         return;
       }
@@ -2695,7 +2697,7 @@ export function createApiApp() {
       if (fs.existsSync(PORTAL_BANNER_FILE)) {
         const gifBuffer = fs.readFileSync(PORTAL_BANNER_FILE);
         res.setHeader('Content-Type', 'image/gif');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Cache-Control', cacheHeader);
         res.send(gifBuffer);
         return;
       }
@@ -2703,7 +2705,7 @@ export function createApiApp() {
       if (fs.existsSync(PUBLISHED_BANNER_FILE)) {
         const gifBuffer = fs.readFileSync(PUBLISHED_BANNER_FILE);
         res.setHeader('Content-Type', 'image/gif');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Cache-Control', cacheHeader);
         res.send(gifBuffer);
         return;
       }
