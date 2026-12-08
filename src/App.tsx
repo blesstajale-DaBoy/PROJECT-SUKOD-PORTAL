@@ -495,31 +495,19 @@ export default function App() {
     let active = true;
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       if (!active) return;
+      setFirebaseUser(user);
+      setNeedsAnonymousAuthSetup(false);
       if (user) {
-        setFirebaseUser(user);
-        setNeedsAnonymousAuthSetup(false);
-        return;
-      }
-
-      setFirebaseUser(null);
-      if (!autoConnectAttemptedRef.current) {
-        autoConnectAttemptedRef.current = true;
-        setCloudSyncStatus('connecting');
-        void ensureAutoCloudSession().catch((err) => {
-          if (!active) return;
-          if (isAnonymousAuthDisabledError(err)) {
-            setNeedsAnonymousAuthSetup(true);
-            setCloudSyncError(null);
-            setCloudSyncStatus('synced');
-            setLastCloudSyncAt((prev) => prev || new Date().toISOString());
-            return;
-          }
-          setCloudSyncStatus('error');
-          setCloudSyncError(formatCloudSyncError(err));
-          console.error('Automatic Firebase session setup failed:', err);
-        });
-      } else {
-        setCloudSyncStatus('synced');
+        void user
+          .getIdToken()
+          .then((token) =>
+            fetch('/api/auth/me', {
+              headers: { Authorization: `Bearer ${token}` },
+            })
+          )
+          .catch(() => {
+            // Non-blocking profile sync
+          });
       }
     });
     return () => {
@@ -595,408 +583,23 @@ export default function App() {
     }
   }, [cloudUnsyncedCount]);
 
-  // Immediate Live Published hydration for non-PII portal branding, GIF banner & published exam packages
-  // even before Firebase Auth finishes (or if Anonymous Auth is not yet enabled on Live Published)
+  // Clear any legacy Blob URL whenever portalBanner changes; GIF banners are now served
+  // directly from the unified shared server endpoint (/api/banner/image?v=...).
   useEffect(() => {
-    if (firebaseUser) return;
-    const unsubPublic = subscribeToPublicPublishedPortal({
-      onHydrate: (partial) => {
-        cloudHydratedRef.current = true;
-        applyingRemoteUpdateRef.current = true;
-        if (partial.schoolName) setSchoolName(partial.schoolName);
-        if (partial.schoolYear) setSchoolYear(partial.schoolYear);
-        if ('portalBanner' in partial) {
-          setPortalBanner(partial.portalBanner ?? null);
-        }
-        if (partial.examPackages && partial.examPackages.length > 0) {
-          setExamPackages(partial.examPackages);
-        }
-        if (partial.schedules) {
-          setSchedules(partial.schedules);
-        }
-        setCloudSyncStatus('synced');
-        setLastCloudSyncAt(new Date().toISOString());
-      },
-    });
-    return () => {
-      unsubPublic();
-    };
-  }, [firebaseUser]);
-
-  // Bidirectional Real-Time Always-On Auto Cloud Sync (Preview <-> Live Published)
-  useEffect(() => {
-    if (!firebaseUser) {
-      fullCloudHydratedRef.current = false;
-      return;
+    if (bannerBlobUrlRef.current) {
+      URL.revokeObjectURL(bannerBlobUrlRef.current);
+      bannerBlobUrlRef.current = null;
     }
+    hydratedBannerVersionRef.current = '';
+    setResolvedBannerImgSrc(null);
+  }, [portalBanner]);
 
-    let cancelled = false;
-    let unsubCloud: (() => void) | null = null;
-    fullCloudHydratedRef.current = false;
-
-    setCloudSyncStatus('connecting');
-    setCloudSyncError(null);
-
-    void (async () => {
-      try {
-        await ensureUserProfile(firebaseUser);
-        if (cancelled) return;
-
-        unsubCloud = subscribeToCloudWorkspace(firebaseUser, {
-          onHydrate: (partial) => {
-            cloudHydratedRef.current = true;
-            applyingRemoteUpdateRef.current = true;
-            const prevWs = latestWorkspaceRef.current;
-            if (partial.schoolName || partial.schoolYear || 'portalBanner' in partial) {
-              const nextName = partial.schoolName || prevWs.schoolName;
-              const nextSy = partial.schoolYear || prevWs.schoolYear;
-              const nextBanner =
-                'portalBanner' in partial ? partial.portalBanner ?? null : prevWs.portalBanner ?? null;
-              lastCloudSliceFingerprintsRef.current.portalConfig = hashCloudSlice({
-                schoolName: nextName,
-                schoolYear: nextSy,
-                portalBanner: nextBanner,
-              });
-            }
-            if (partial.schoolName) setSchoolName(partial.schoolName);
-            if (partial.schoolYear) setSchoolYear(partial.schoolYear);
-            if ('portalBanner' in partial) {
-              setPortalBanner(partial.portalBanner ?? null);
-            }
-            if (partial.accounts && partial.accounts.length > 0) {
-              const normalized = normalizePortalAccounts(partial.accounts);
-              lastCloudSliceFingerprintsRef.current.accounts = hashCloudSlice(normalized.accounts);
-              setAccounts(normalized.accounts);
-              if (
-                normalized.changedAccounts.length > 0 &&
-                !cloudAdminMigrationDoneRef.current
-              ) {
-                cloudAdminMigrationDoneRef.current = true;
-                void (async () => {
-                  for (const acc of normalized.changedAccounts) {
-                    try {
-                      await syncAccountToCloud(acc, firebaseUser);
-                    } catch {
-                      // Non-blocking migration sync
-                    }
-                  }
-                })();
-              }
-            }
-            if (partial.students) {
-              lastCloudSliceFingerprintsRef.current.students = hashCloudSlice(partial.students);
-              setStudents(partial.students);
-            }
-            if (partial.assessments) {
-              lastCloudSliceFingerprintsRef.current.assessments = hashCloudSlice(partial.assessments);
-              setAssessments(partial.assessments);
-            }
-            if (partial.examPackages) {
-              lastCloudSliceFingerprintsRef.current.examPackages = hashCloudSlice(partial.examPackages);
-              setExamPackages(partial.examPackages);
-            }
-            if (partial.schedules) {
-              lastCloudSliceFingerprintsRef.current.schedules = hashCloudSlice(partial.schedules);
-              setSchedules(partial.schedules);
-            }
-            if (partial.activityLogs) {
-              lastCloudSliceFingerprintsRef.current.activityLogs = hashCloudSlice(partial.activityLogs);
-              setActivityLogs(partial.activityLogs);
-            }
-            if (partial.retakeRequests) {
-              lastCloudSliceFingerprintsRef.current.retakeRequests = hashCloudSlice(partial.retakeRequests);
-              setRetakeRequests(partial.retakeRequests);
-            }
-            // Also bridge subsequent live Firestore changes into the active server workspace so
-            // any unlinked phone/browser on Live Published receives updates immediately via SSE.
-            if (fullCloudHydratedRef.current) {
-              window.setTimeout(() => {
-                if (cancelled) return;
-                const snapNow = latestWorkspaceRef.current;
-                const fpNow = computeWorkspaceFingerprint(snapNow);
-                if (fpNow !== lastCommittedFingerprintRef.current) {
-                  void pushServerWorkspaceState(snapNow, fpNow).then((res) => {
-                    if (res.ok) {
-                      lastCommittedFingerprintRef.current = fpNow;
-                      if (typeof res.revision === 'number') {
-                        lastSyncedRevisionRef.current = res.revision;
-                      }
-                    }
-                  });
-                }
-              }, 250);
-            }
-          },
-          onInitialEmpty: async () => {
-            const current = latestWorkspaceRef.current;
-            const enrichedBanner = await uploadPendingOrLocalBannerBinary(
-              current.portalBanner,
-              firebaseUser
-            );
-            const seedPayload: FullWorkspacePayload = {
-              ...current,
-              portalBanner: enrichedBanner ?? null,
-            };
-            if (
-              enrichedBanner &&
-              enrichedBanner.chunkCount &&
-              enrichedBanner.chunkCount !== current.portalBanner?.chunkCount
-            ) {
-              setPortalBanner(enrichedBanner);
-            }
-            const res = await pushFullWorkspaceToCloud(
-              seedPayload,
-              firebaseUser,
-              false
-            );
-            lastCloudPushedFingerprintRef.current =
-              computeWorkspaceFingerprint(seedPayload);
-            recordAllCloudSliceFingerprints(seedPayload);
-            setCloudUnsyncedCount(0);
-            setLastCloudSyncAt(res.syncedAt);
-          },
-          onAllCollectionsHydrated: () => {
-            if (cancelled) return;
-            const hydratedSnapshot = latestWorkspaceRef.current;
-            recordAllCloudSliceFingerprints(hydratedSnapshot);
-            fullCloudHydratedRef.current = true;
-            // Bridge authoritative Cloud Firestore state into the container server so any
-            // teacher or student device connected to Live Published receives all updates in real time.
-            const hydratedFp = computeWorkspaceFingerprint(hydratedSnapshot);
-            if (hydratedFp !== lastCommittedFingerprintRef.current) {
-              void pushServerWorkspaceState(hydratedSnapshot, hydratedFp).then((res) => {
-                if (res.ok) {
-                  lastCommittedFingerprintRef.current = hydratedFp;
-                  if (typeof res.revision === 'number') {
-                    lastSyncedRevisionRef.current = res.revision;
-                  }
-                }
-              });
-            }
-          },
-          onSyncMeta: (meta) => {
-            if (cancelled) return;
-            setCloudSyncStatus(meta.status);
-            if (meta.lastSyncedAt) {
-              setLastCloudSyncAt(meta.lastSyncedAt);
-            }
-            if (meta.error) {
-              setCloudSyncError(meta.error);
-              console.error('Cloud sync notice:', meta.error);
-            } else if (meta.status === 'synced') {
-              setCloudSyncError(null);
-            }
-          },
-        });
-      } catch (err) {
-        if (!cancelled) {
-          setCloudSyncStatus('error');
-          setCloudSyncError(formatCloudSyncError(err));
-          console.error('Unable to initialize cloud sync:', err);
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      fullCloudHydratedRef.current = false;
-      if (unsubCloud) unsubCloud();
-    };
-  }, [
-    firebaseUser,
-    uploadPendingOrLocalBannerBinary,
-    hashCloudSlice,
-    recordAllCloudSliceFingerprints,
-  ]);
-
-  // Hydrate cloud-chunked GIF banner into a local Blob ObjectURL so Preview and Live Published
-  // render the exact animated 2210×315 GIF even across separate containers.
-  useEffect(() => {
-    if (!portalBanner) {
-      if (bannerBlobUrlRef.current) {
-        URL.revokeObjectURL(bannerBlobUrlRef.current);
-        bannerBlobUrlRef.current = null;
-      }
-      hydratedBannerVersionRef.current = '';
-      setResolvedBannerImgSrc(null);
-      return;
-    }
-
-    if (
-      portalBanner.bannerVersion &&
-      portalBanner.chunkCount &&
-      portalBanner.chunkCount > 0
-    ) {
-      if (
-        hydratedBannerVersionRef.current === portalBanner.bannerVersion &&
-        bannerBlobUrlRef.current
-      ) {
-        return;
-      }
-
-      let active = true;
-      const targetVersion = portalBanner.bannerVersion;
-      const targetChunkCount = portalBanner.chunkCount;
-
-      void fetchBannerBinaryFromCloud(targetVersion, targetChunkCount)
-        .then((rawBase64) => {
-          if (!active || !rawBase64) return;
-          const nextBlobUrl = base64ToGifBlobUrl(rawBase64);
-          if (bannerBlobUrlRef.current) {
-            URL.revokeObjectURL(bannerBlobUrlRef.current);
-          }
-          bannerBlobUrlRef.current = nextBlobUrl;
-          hydratedBannerVersionRef.current = targetVersion;
-          setResolvedBannerImgSrc(nextBlobUrl);
-        })
-        .catch((err) => {
-          console.error('Unable to hydrate cloud GIF banner chunks:', err);
-        });
-
-      return () => {
-        active = false;
-      };
-    }
-
-    // Auto-backfill an existing local Preview banner (uploaded before cloud chunk sync) to Firestore
-    if (
-      firebaseUser &&
-      portalBanner.url.startsWith('/api/banner/image') &&
-      backfilledBannerUrlRef.current !== portalBanner.url
-    ) {
-      backfilledBannerUrlRef.current = portalBanner.url;
-      let active = true;
-      void uploadPendingOrLocalBannerBinary(portalBanner, firebaseUser)
-        .then((enriched) => {
-          if (!active || !enriched || !enriched.chunkCount) return;
-          setPortalBanner(enriched);
-          return syncPortalConfigToCloud(
-            {
-              schoolName: latestWorkspaceRef.current.schoolName,
-              schoolYear: latestWorkspaceRef.current.schoolYear,
-              portalBanner: enriched,
-            },
-            firebaseUser
-          );
-        })
-        .catch(() => {
-          // Non-blocking fallback
-        });
-
-      return () => {
-        active = false;
-      };
-    }
-  }, [
-    firebaseUser,
-    portalBanner,
-    uploadPendingOrLocalBannerBinary,
-  ]);
-
-  // Debounced automatic push of pending local edits when connecting to Auto Cloud Sync
-  useEffect(() => {
-    if (cloudReconnectPushTimerRef.current) {
-      clearTimeout(cloudReconnectPushTimerRef.current);
-      cloudReconnectPushTimerRef.current = null;
-    }
-
-    if (
-      !firebaseUser ||
-      (cloudUnsyncedCount === 0 && !pendingBannerUploadRef.current) ||
-      cloudSyncBusy
-    ) {
-      return;
-    }
-
-    cloudReconnectPushTimerRef.current = setTimeout(() => {
-      cloudReconnectPushTimerRef.current = null;
-      const snapshot = latestWorkspaceRef.current;
-
-      setCloudSyncStatus('syncing');
-      void (async () => {
-        try {
-          const enrichedBanner = await uploadPendingOrLocalBannerBinary(
-            snapshot.portalBanner,
-            firebaseUser
-          );
-          const payloadToPush: FullWorkspacePayload = {
-            ...snapshot,
-            portalBanner: enrichedBanner ?? null,
-          };
-          const fp = computeWorkspaceFingerprint(payloadToPush);
-          if (
-            fp === lastCloudPushedFingerprintRef.current &&
-            !enrichedBanner?.chunkCount
-          ) {
-            setCloudUnsyncedCount(0);
-            setCloudSyncStatus('synced');
-            return;
-          }
-          if (
-            enrichedBanner &&
-            enrichedBanner.chunkCount &&
-            enrichedBanner.chunkCount !== snapshot.portalBanner?.chunkCount
-          ) {
-            setPortalBanner(enrichedBanner);
-          }
-          const res = await pushFullWorkspaceToCloud(
-            payloadToPush,
-            firebaseUser,
-            false
-          );
-          lastCloudPushedFingerprintRef.current = fp;
-          recordAllCloudSliceFingerprints(payloadToPush);
-          setCloudUnsyncedCount(0);
-          setLastCloudSyncAt(res.syncedAt);
-          setCloudSyncStatus('synced');
-          setCloudSyncError(null);
-        } catch (err) {
-          setCloudSyncStatus('error');
-          setCloudSyncError(formatCloudSyncError(err));
-        }
-      })();
-    }, 1200);
-
-    return () => {
-      if (cloudReconnectPushTimerRef.current) {
-        clearTimeout(cloudReconnectPushTimerRef.current);
-        cloudReconnectPushTimerRef.current = null;
-      }
-    };
-  }, [
-    firebaseUser,
-    cloudUnsyncedCount,
-    cloudSyncBusy,
-    uploadPendingOrLocalBannerBinary,
-    recordAllCloudSliceFingerprints,
-  ]);
-
-  const runCloudSync = useCallback(
-    (task: (user: User) => Promise<unknown>) => {
-      if (!firebaseUser) {
-        setCloudUnsyncedCount((prev) => prev + 1);
-        return;
-      }
-      setCloudSyncStatus('syncing');
-      void task(firebaseUser)
-        .then(() => {
-          lastCloudPushedFingerprintRef.current = computeWorkspaceFingerprint(
-            latestWorkspaceRef.current
-          );
-          recordAllCloudSliceFingerprints(latestWorkspaceRef.current);
-          setCloudSyncStatus('synced');
-          setLastCloudSyncAt(new Date().toISOString());
-          setCloudSyncError(null);
-        })
-        .catch((err) => {
-          setCloudUnsyncedCount((prev) => prev + 1);
-          setCloudSyncStatus('error');
-          setCloudSyncError(formatCloudSyncError(err));
-          console.error('Auto Cloud Sync write failed:', err);
-        });
-    },
-    [firebaseUser, recordAllCloudSliceFingerprints]
-  );
+  // All workspace state changes are automatically persisted to the unified shared database
+  // via the debounced workspace sync watcher below, so individual mutation hooks do not need
+  // separate Gmail-authenticated Firestore writes.
+  const runCloudSync = useCallback((_task: (user: User) => Promise<unknown>) => {
+    // Handled automatically by unified shared server sync (/api/workspace/state)
+  }, []);
 
   const handleSignInGoogleCloudSync = useCallback(() => {
     if (cloudSyncBusy) return;
@@ -1101,12 +704,6 @@ export default function App() {
 
   const applyRemoteWorkspacePayload = useCallback(
     (payload: FullWorkspacePayload, revision: number, updatedAt: string, fingerprint: string) => {
-      // When authenticated Cloud Firestore is already hydrating all collections in real time,
-      // never allow ephemeral container-local /api/workspace/state or SSE broadcasts to overwrite cloud data.
-      if (cloudHydratedRef.current && firebaseUserRef.current) {
-        return;
-      }
-
       const normalizedAccounts =
         payload.accounts && payload.accounts.length > 0
           ? normalizePortalAccounts(payload.accounts).accounts
@@ -1145,16 +742,13 @@ export default function App() {
         pushDebounceTimerRef.current = null;
       }
 
-      // Preserve Firestore-hydrated public fields (school branding, GIF banner, published exam packages & schedules)
-      if (!cloudHydratedRef.current) {
-        setSchoolName(normalizedPayload.schoolName || DEFAULT_SCHOOL_NAME);
-        setSchoolYear(normalizedPayload.schoolYear);
-        if ('portalBanner' in payload) {
-          setPortalBanner(normalizedPayload.portalBanner ?? null);
-        }
-        setExamPackages(normalizedPayload.examPackages);
-        setSchedules(normalizedPayload.schedules);
+      setSchoolName(normalizedPayload.schoolName || DEFAULT_SCHOOL_NAME);
+      setSchoolYear(normalizedPayload.schoolYear);
+      if ('portalBanner' in payload) {
+        setPortalBanner(normalizedPayload.portalBanner ?? null);
       }
+      setExamPackages(normalizedPayload.examPackages);
+      setSchedules(normalizedPayload.schedules);
       setAccounts(normalizedPayload.accounts);
       setStudents(normalizedPayload.students);
       setAssessments(normalizedPayload.assessments);
@@ -1180,79 +774,68 @@ export default function App() {
     const snapshot = latestWorkspaceRef.current;
     void (async () => {
       try {
-        const activeUser = firebaseUser;
-
-        if (activeUser) {
-          const enrichedBanner = await uploadPendingOrLocalBannerBinary(
-            snapshot.portalBanner,
-            activeUser
-          );
-          const payloadToPush: FullWorkspacePayload = {
-            ...snapshot,
-            portalBanner: enrichedBanner ?? null,
-          };
-          if (
-            enrichedBanner &&
-            enrichedBanner.chunkCount &&
-            enrichedBanner.chunkCount !== snapshot.portalBanner?.chunkCount
-          ) {
-            setPortalBanner(enrichedBanner);
-          }
-
-          // Replace old cloud data store with the full current Preview workspace
-          const res = await pushFullWorkspaceToCloud(
-            payloadToPush,
-            activeUser,
-            true
-          );
-
-          const fp = computeWorkspaceFingerprint(payloadToPush);
-          const serverRes = await pushServerWorkspaceState(payloadToPush, fp);
-          if (serverRes.ok) {
-            lastCommittedFingerprintRef.current = fp;
-            if (typeof serverRes.revision === 'number') {
-              lastSyncedRevisionRef.current = serverRes.revision;
-            }
-          }
-
-          lastCloudPushedFingerprintRef.current = fp;
-          recordAllCloudSliceFingerprints(payloadToPush);
-          setCloudUnsyncedCount(0);
-          setLastCloudSyncAt(res.syncedAt);
-          setCloudSyncStatus('synced');
-          setNotice(
-            `Cloud Synced: All changes saved and synced to Google Cloud Firestore (${res.syncedCount} records updated for all devices & browsers).`
-          );
-          return;
-        }
-
-        // No Gmail sign-in required: synchronize seamlessly with live server workspace & refresh latest data
         const localFp = computeWorkspaceFingerprint(snapshot);
-        const serverEnvelope = await fetchServerWorkspaceState();
-        const localMeta = loadLocalSyncMeta();
-        const serverUpdatedAt = serverEnvelope?.updatedAt || '';
-        const localUpdatedAt = localMeta?.updatedAt || '';
+        const hasPendingLocalChanges =
+          Boolean(pendingPushRef.current) || localFp !== lastCommittedFingerprintRef.current;
 
-        if (
-          serverEnvelope?.initialized &&
-          serverEnvelope.payload &&
-          serverEnvelope.fingerprint &&
-          serverEnvelope.fingerprint !== localFp &&
-          (!localUpdatedAt || serverUpdatedAt > localUpdatedAt)
-        ) {
-          applyRemoteWorkspacePayload(
-            serverEnvelope.payload,
-            serverEnvelope.revision,
-            serverEnvelope.updatedAt,
-            serverEnvelope.fingerprint
-          );
-          const syncedAt = serverEnvelope.updatedAt || new Date().toISOString();
+        if (hasPendingLocalChanges) {
+          const serverRes = await pushServerWorkspaceState(snapshot, localFp);
+          if (!serverRes.ok) {
+            throw new Error('Could not save your changes to the shared cloud.');
+          }
+          const syncedAt = serverRes.updatedAt || new Date().toISOString();
+          lastCommittedFingerprintRef.current = localFp;
+          pendingPushRef.current = null;
+          if (typeof serverRes.revision === 'number') {
+            lastSyncedRevisionRef.current = serverRes.revision;
+          }
+          saveLocalSyncMeta({
+            revision: lastSyncedRevisionRef.current,
+            updatedAt: syncedAt,
+            fingerprint: localFp,
+            clientId: getRealtimeClientId(),
+          });
           setCloudUnsyncedCount(0);
           setLastCloudSyncAt(syncedAt);
           setCloudSyncStatus('synced');
           setNotice(
-            'Loaded the latest published server data. Sign in once under Link Cloud Sync to pull live updates directly from Google Cloud Firestore.'
+            'Cloud Synced: All changes saved and synchronized across Preview, Live Published, and all devices.'
           );
+          return;
+        }
+
+        const serverEnvelope = await fetchServerWorkspaceState();
+        if (serverEnvelope?.initialized && serverEnvelope.payload) {
+          const serverFp =
+            serverEnvelope.fingerprint || computeWorkspaceFingerprint(serverEnvelope.payload);
+          if (
+            serverFp !== localFp ||
+            serverEnvelope.revision > lastSyncedRevisionRef.current
+          ) {
+            applyRemoteWorkspacePayload(
+              serverEnvelope.payload,
+              serverEnvelope.revision,
+              serverEnvelope.updatedAt,
+              serverFp
+            );
+            const syncedAt = serverEnvelope.updatedAt || new Date().toISOString();
+            setCloudUnsyncedCount(0);
+            setLastCloudSyncAt(syncedAt);
+            setCloudSyncStatus('synced');
+            setNotice(
+              'Cloud Synced: Loaded the latest shared updates automatically across all devices.'
+            );
+            return;
+          }
+          const syncedAt = serverEnvelope.updatedAt || new Date().toISOString();
+          lastSyncedRevisionRef.current = Math.max(
+            lastSyncedRevisionRef.current,
+            serverEnvelope.revision
+          );
+          setCloudUnsyncedCount(0);
+          setLastCloudSyncAt(syncedAt);
+          setCloudSyncStatus('synced');
+          setNotice('Cloud Synced: Your device already has the latest shared portal data.');
           return;
         }
 
@@ -1274,22 +857,20 @@ export default function App() {
         setLastCloudSyncAt(syncedAt);
         setCloudSyncStatus('synced');
         setNotice(
-          'Saved to this server. Sign in once under Link Cloud Sync to sync directly with Google Cloud Firestore across devices.'
+          'Cloud Synced: All changes saved and synchronized across Preview, Live Published, and all devices.'
         );
       } catch (err) {
         setCloudSyncStatus('error');
-        setCloudSyncError(formatCloudSyncError(err));
+        setCloudSyncError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to sync with the shared cloud right now. Please try again.'
+        );
       } finally {
         setCloudSyncBusy(false);
       }
     })();
-  }, [
-    firebaseUser,
-    cloudSyncBusy,
-    uploadPendingOrLocalBannerBinary,
-    recordAllCloudSliceFingerprints,
-    applyRemoteWorkspacePayload,
-  ]);
+  }, [cloudSyncBusy, applyRemoteWorkspacePayload]);
 
   const autoCloudSyncProps: AutoCloudSyncSharedProps = useMemo(
     () => ({
@@ -1321,11 +902,52 @@ export default function App() {
     ]
   );
 
-  // Initial server hydration + live SSE / BroadcastChannel / storage auto-sync subscription
+  // Initial shared database hydration + live SSE / BroadcastChannel / cross-device sync polling
   useEffect(() => {
     let active = true;
+    let pollInFlight = false;
+
+    const pullLatestFromSharedServer = async () => {
+      if (!active || pollInFlight || pendingPushRef.current) return;
+      pollInFlight = true;
+      try {
+        const serverEnvelope = await fetchServerWorkspaceState();
+        if (!active || !serverEnvelope?.initialized || !serverEnvelope.payload) return;
+        if (pendingPushRef.current) return;
+
+        const currentFp = computeWorkspaceFingerprint(latestWorkspaceRef.current);
+        const serverFp =
+          serverEnvelope.fingerprint || computeWorkspaceFingerprint(serverEnvelope.payload);
+        const localMeta = loadLocalSyncMeta();
+        const serverIsNewer =
+          serverEnvelope.revision > lastSyncedRevisionRef.current ||
+          (serverFp !== currentFp &&
+            Boolean(serverEnvelope.updatedAt) &&
+            (!localMeta?.updatedAt || serverEnvelope.updatedAt > localMeta.updatedAt));
+
+        if (serverIsNewer && serverFp !== currentFp) {
+          applyRemoteWorkspacePayload(
+            serverEnvelope.payload,
+            serverEnvelope.revision,
+            serverEnvelope.updatedAt,
+            serverFp
+          );
+          setCloudSyncStatus('synced');
+          setLastCloudSyncAt(serverEnvelope.updatedAt || new Date().toISOString());
+          setCloudSyncError(null);
+        } else {
+          lastSyncedRevisionRef.current = Math.max(
+            lastSyncedRevisionRef.current,
+            serverEnvelope.revision
+          );
+        }
+      } finally {
+        pollInFlight = false;
+      }
+    };
 
     void (async () => {
+      setCloudSyncStatus('connecting');
       const localSnapshot = latestWorkspaceRef.current;
       const localFp = computeWorkspaceFingerprint(localSnapshot);
       const localMeta = loadLocalSyncMeta();
@@ -1333,33 +955,13 @@ export default function App() {
       if (!active) return;
 
       if (serverEnvelope?.initialized && serverEnvelope.payload) {
-        // Only skip server baseline hydration when ALL 8 collections are authenticated & hydrated from Firestore.
-        // Partial public Firestore listeners (portal_config, exam_packages, schedules) must NOT block
-        // loading the full published Preview workspace (accounts, assessments, students, logs, retakes).
-        if (fullCloudHydratedRef.current && firebaseUserRef.current) {
-          lastCommittedFingerprintRef.current = localFp;
-          lastSyncedRevisionRef.current = serverEnvelope.revision;
-          serverHydratedRef.current = true;
-          return;
-        }
         const serverFp =
           serverEnvelope.fingerprint || computeWorkspaceFingerprint(serverEnvelope.payload);
-        const BASELINE_VER_KEY = 'sukod_portal_baseline_ver_v1';
-        let storedBaselineVer = '';
-        try {
-          storedBaselineVer = localStorage.getItem(BASELINE_VER_KEY) || '';
-        } catch {
-          storedBaselineVer = '';
-        }
-        const serverBaselineVer = serverEnvelope.baselineVersion || '';
-        const serverHasNewerBaseline =
-          Boolean(serverBaselineVer) && serverBaselineVer !== storedBaselineVer;
         const localStillHasDemoSeed =
           localSnapshot.accounts.some((a) => a.id === 'teacher-english') &&
           !serverEnvelope.payload.accounts.some((a) => a.id === 'teacher-english');
 
         const localHasNewerUnsyncedEdits =
-          !serverHasNewerBaseline &&
           !localStillHasDemoSeed &&
           Boolean(localMeta?.updatedAt) &&
           Boolean(serverEnvelope.updatedAt) &&
@@ -1371,50 +973,47 @@ export default function App() {
           if (active && pushed.ok) {
             lastCommittedFingerprintRef.current = localFp;
             lastSyncedRevisionRef.current = pushed.revision ?? serverEnvelope.revision + 1;
+            const syncedAt = pushed.updatedAt || new Date().toISOString();
             saveLocalSyncMeta({
               revision: lastSyncedRevisionRef.current,
-              updatedAt: pushed.updatedAt || new Date().toISOString(),
+              updatedAt: syncedAt,
               fingerprint: localFp,
               clientId: getRealtimeClientId(),
             });
+            setLastCloudSyncAt(syncedAt);
           }
-        } else if (serverFp !== localFp || serverHasNewerBaseline || localStillHasDemoSeed) {
+        } else if (serverFp !== localFp || localStillHasDemoSeed) {
           applyRemoteWorkspacePayload(
             serverEnvelope.payload,
             serverEnvelope.revision,
             serverEnvelope.updatedAt,
             serverFp
           );
+          setLastCloudSyncAt(serverEnvelope.updatedAt || new Date().toISOString());
         } else {
           lastCommittedFingerprintRef.current = serverFp;
           lastSyncedRevisionRef.current = serverEnvelope.revision;
+          setLastCloudSyncAt(serverEnvelope.updatedAt || new Date().toISOString());
         }
 
-        if (serverBaselineVer) {
-          try {
-            localStorage.setItem(BASELINE_VER_KEY, serverBaselineVer);
-          } catch {
-            // Ignore storage errors
-          }
-        }
-        if (!firebaseUserRef.current) {
-          setCloudSyncStatus('synced');
-          setLastCloudSyncAt(
-            (prev) => prev || serverEnvelope.updatedAt || new Date().toISOString()
-          );
-        }
+        setCloudSyncStatus('synced');
+        setCloudSyncError(null);
       } else {
-        // Seed server automatically on first run so all other devices & tabs receive this state
+        // Seed shared database automatically on first run so all other devices & tabs receive this state
         const pushed = await pushServerWorkspaceState(localSnapshot, localFp);
         if (active && pushed.ok) {
           lastCommittedFingerprintRef.current = localFp;
           lastSyncedRevisionRef.current = pushed.revision ?? 1;
+          const syncedAt = pushed.updatedAt || new Date().toISOString();
           saveLocalSyncMeta({
             revision: lastSyncedRevisionRef.current,
-            updatedAt: pushed.updatedAt || new Date().toISOString(),
+            updatedAt: syncedAt,
             fingerprint: localFp,
             clientId: getRealtimeClientId(),
           });
+          setLastCloudSyncAt(syncedAt);
+          setCloudSyncStatus('synced');
+          setCloudSyncError(null);
         }
       }
 
@@ -1433,11 +1032,32 @@ export default function App() {
           update.updatedAt,
           update.fingerprint
         );
+        setCloudSyncStatus('synced');
+        setLastCloudSyncAt(update.updatedAt || new Date().toISOString());
       },
     });
 
+    const handleWindowFocus = () => {
+      void pullLatestFromSharedServer();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void pullLatestFromSharedServer();
+      }
+    };
+    window.addEventListener('focus', handleWindowFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const pollInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void pullLatestFromSharedServer();
+      }
+    }, 15_000);
+
     return () => {
       active = false;
+      window.removeEventListener('focus', handleWindowFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.clearInterval(pollInterval);
       unsubscribeRealtime();
     };
   }, [applyRemoteWorkspacePayload, readLocalStorageWorkspace]);
@@ -1526,6 +1146,7 @@ export default function App() {
       const pending = pendingPushRef.current;
       if (!pending || pending.fingerprint === lastCommittedFingerprintRef.current) return;
 
+      setCloudSyncStatus('syncing');
       void pushServerWorkspaceState(pending.payload, pending.fingerprint).then((res) => {
         if (res.ok) {
           lastCommittedFingerprintRef.current = pending.fingerprint;
@@ -1535,12 +1156,21 @@ export default function App() {
           if (pendingPushRef.current?.fingerprint === pending.fingerprint) {
             pendingPushRef.current = null;
           }
+          const syncedAt = res.updatedAt || new Date().toISOString();
           saveLocalSyncMeta({
             revision: lastSyncedRevisionRef.current,
-            updatedAt: res.updatedAt || new Date().toISOString(),
+            updatedAt: syncedAt,
             fingerprint: pending.fingerprint,
             clientId: getRealtimeClientId(),
           });
+          setCloudUnsyncedCount(0);
+          setLastCloudSyncAt(syncedAt);
+          setCloudSyncStatus('synced');
+          setCloudSyncError(null);
+        } else {
+          setCloudUnsyncedCount((prev) => prev + 1);
+          setCloudSyncStatus('error');
+          setCloudSyncError('Unable to save latest changes right now. Click Cloud Synced to retry.');
         }
       });
     }, 300);

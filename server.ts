@@ -31,6 +31,15 @@ import type {
   TOSEntry,
 } from './src/types/assessment.ts';
 import { applyAutoVanishCleanup } from './src/utils/examAutoVanish.ts';
+import { isCloudSqlConfigured } from './src/db/index.ts';
+import {
+  deleteBannerRecord,
+  getBannerRecord,
+  getWorkspaceRecord,
+  upsertBannerRecord,
+  upsertWorkspaceRecord,
+} from './src/db/workspaceRepository.ts';
+import { requireAuth } from './src/middleware/auth.ts';
 
 function getServerGeminiClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -1813,6 +1822,11 @@ export function createApiApp() {
     });
   });
 
+  app.get('/api/auth/me', requireAuth, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ uid: req.user?.uid ?? '', email: req.user?.email ?? '' });
+  });
+
   interface ServerPortalBannerConfig {
     url: string;
     sourceType: 'local' | 'google';
@@ -2201,16 +2215,35 @@ export function createApiApp() {
     };
   }
 
-  function commitAndBroadcastWorkspace(
+  async function commitAndBroadcastWorkspace(
     rawPayload: unknown,
     clientIdRaw: unknown,
     fingerprintRaw: unknown
-  ): { ok: true; revision: number; updatedAt: string; changed: boolean } | { ok: false; error: string } {
+  ): Promise<
+    { ok: true; revision: number; updatedAt: string; changed: boolean } | { ok: false; error: string }
+  > {
     const validated = validateWorkspacePayload(rawPayload);
     if (!validated) {
       return { ok: false, error: 'Invalid workspace snapshot payload.' };
     }
-    const serializedPayload = JSON.stringify(validated);
+
+    // Apply exam auto-vanish cleanup before persisting so expired questionnaires/TOS/schedules never resurface
+    const schedulesArr = Array.isArray(validated.schedules)
+      ? (validated.schedules as ExamScheduleConfig[])
+      : [];
+    const packagesArr = Array.isArray(validated.examPackages)
+      ? (validated.examPackages as SubjectExamPackage[])
+      : [];
+    const vanishedCleanup = applyAutoVanishCleanup(schedulesArr, packagesArr, Date.now());
+    const finalPayload = vanishedCleanup.changed
+      ? {
+          ...validated,
+          schedules: vanishedCleanup.nextSchedules,
+          examPackages: vanishedCleanup.nextExamPackages,
+        }
+      : validated;
+
+    const serializedPayload = JSON.stringify(finalPayload);
     if (Buffer.byteLength(serializedPayload, 'utf-8') > MAX_UPLOAD_BYTES) {
       return { ok: false, error: 'Workspace snapshot exceeds maximum sync payload size.' };
     }
@@ -2218,13 +2251,50 @@ export function createApiApp() {
       typeof clientIdRaw === 'string' && clientIdRaw.trim()
         ? clientIdRaw.trim().slice(0, 80)
         : 'anonymous-tab';
+    const computedFp = crypto.createHash('sha256').update(serializedPayload).digest('hex');
     const fingerprint =
-      typeof fingerprintRaw === 'string' && fingerprintRaw.trim()
+      !vanishedCleanup.changed && typeof fingerprintRaw === 'string' && fingerprintRaw.trim()
         ? fingerprintRaw.trim().slice(0, 128)
-        : crypto.createHash('sha256').update(serializedPayload).digest('hex');
+        : computedFp;
 
-    // No-op skip if identical to already-committed snapshot
-    if (liveWorkspaceEnvelope.initialized && liveWorkspaceEnvelope.fingerprint === fingerprint) {
+    let baseRevision = liveWorkspaceEnvelope.revision;
+    if (isCloudSqlConfigured()) {
+      try {
+        const existingSql = await getWorkspaceRecord();
+        if (existingSql) {
+          baseRevision = Math.max(baseRevision, existingSql.revision);
+          const existingPayload = validateWorkspacePayload(existingSql.state);
+          if (existingPayload) {
+            const existingFp = crypto
+              .createHash('sha256')
+              .update(JSON.stringify(existingPayload))
+              .digest('hex');
+            if (existingFp === computedFp) {
+              liveWorkspaceEnvelope = {
+                initialized: true,
+                revision: existingSql.revision,
+                updatedAt: existingSql.updatedAtIso,
+                updatedByClientId: existingSql.updatedBy,
+                fingerprint,
+                baselineVersion: liveWorkspaceEnvelope.baselineVersion,
+                payload: existingPayload,
+              };
+              return {
+                ok: true,
+                revision: existingSql.revision,
+                updatedAt: existingSql.updatedAtIso,
+                changed: false,
+              };
+            }
+          }
+        }
+      } catch (err) {
+        console.error(
+          'Workspace pre-write lookup failed:',
+          err instanceof Error ? err.message : err
+        );
+      }
+    } else if (liveWorkspaceEnvelope.initialized && liveWorkspaceEnvelope.fingerprint === fingerprint) {
       return {
         ok: true,
         revision: liveWorkspaceEnvelope.revision,
@@ -2233,8 +2303,26 @@ export function createApiApp() {
       };
     }
 
-    const nextRevision = liveWorkspaceEnvelope.revision + 1;
+    const nextRevision = baseRevision + 1;
     const nowIso = new Date().toISOString();
+
+    if (isCloudSqlConfigured()) {
+      try {
+        await upsertWorkspaceRecord({
+          revision: nextRevision,
+          updatedAtIso: nowIso,
+          updatedBy: clientId,
+          state: finalPayload as unknown as Record<string, unknown>,
+        });
+      } catch (err) {
+        console.error(
+          'Workspace database write failed:',
+          err instanceof Error ? err.message : err
+        );
+        return { ok: false, error: 'Failed to save workspace changes to shared storage.' };
+      }
+    }
+
     liveWorkspaceEnvelope = {
       initialized: true,
       revision: nextRevision,
@@ -2244,7 +2332,7 @@ export function createApiApp() {
       baselineVersion: CAN_WRITE_PUBLISHED_BASELINE
         ? `preview-sync-${Date.now()}`
         : liveWorkspaceEnvelope.baselineVersion,
-      payload: validated,
+      payload: finalPayload,
     };
 
     saveWorkspaceEnvelopeToDisk(liveWorkspaceEnvelope);
@@ -2255,7 +2343,7 @@ export function createApiApp() {
       updatedAt: nowIso,
       clientId,
       fingerprint,
-      payload: validated,
+      payload: finalPayload,
     })}\n\n`;
 
     for (const subscriber of sseSyncClients) {
@@ -2274,8 +2362,8 @@ export function createApiApp() {
     return { ok: true, revision: nextRevision, updatedAt: nowIso, changed: true };
   }
 
-  function pruneAutoVanishedExamsOnServer(): void {
-    if (!liveWorkspaceEnvelope.initialized || !liveWorkspaceEnvelope.payload) return;
+  function pruneAutoVanishedExamsOnServer(): boolean {
+    if (!liveWorkspaceEnvelope.initialized || !liveWorkspaceEnvelope.payload) return false;
     const schedulesArr = Array.isArray(liveWorkspaceEnvelope.payload.schedules)
       ? (liveWorkspaceEnvelope.payload.schedules as ExamScheduleConfig[])
       : [];
@@ -2283,7 +2371,7 @@ export function createApiApp() {
       ? (liveWorkspaceEnvelope.payload.examPackages as SubjectExamPackage[])
       : [];
     const cleanup = applyAutoVanishCleanup(schedulesArr, packagesArr, Date.now());
-    if (!cleanup.changed) return;
+    if (!cleanup.changed) return false;
 
     const nextPayload = {
       ...liveWorkspaceEnvelope.payload,
@@ -2307,331 +2395,98 @@ export function createApiApp() {
       payload: nextPayload,
     };
     saveWorkspaceEnvelopeToDisk(liveWorkspaceEnvelope);
+    return true;
   }
 
   pruneAutoVanishedExamsOnServer();
 
-  // Live Google Cloud Firestore overlay for GET /api/workspace/state:
-  // Keeps Preview and Live Published unified on the same live Google Cloud Firestore database
-  // for School Name, School Year, GIF Banner, Questionnaires, TOS, and Published Schedules.
-  let lastPublicCloudOverlayAt = 0;
-  let inFlightCloudOverlay: Promise<void> | null = null;
+  // Lazily synchronize the unified shared database (Cloud SQL PostgreSQL) on request.
+  // Both Preview and Live Published read/write this single authoritative record so all
+  // devices and browsers automatically see the exact same data with zero sign-in prompts.
+  async function syncWorkspaceFromSharedDatabase(): Promise<void> {
+    if (!isCloudSqlConfigured()) return;
+    try {
+      const existing = await getWorkspaceRecord();
+      if (existing) {
+        const validated = validateWorkspacePayload(existing.state);
+        if (validated) {
+          const schedulesArr = Array.isArray(validated.schedules)
+            ? (validated.schedules as ExamScheduleConfig[])
+            : [];
+          const packagesArr = Array.isArray(validated.examPackages)
+            ? (validated.examPackages as SubjectExamPackage[])
+            : [];
+          const cleanup = applyAutoVanishCleanup(schedulesArr, packagesArr, Date.now());
+          let finalPayload = validated;
+          let finalRevision = existing.revision;
+          let finalUpdatedAt = existing.updatedAtIso;
+          let finalUpdatedBy = existing.updatedBy;
 
-  function decodeFsValue(val: Record<string, unknown> | undefined): unknown {
-    if (!val || typeof val !== 'object') return undefined;
-    if ('nullValue' in val) return null;
-    if ('booleanValue' in val) return Boolean(val.booleanValue);
-    if ('stringValue' in val) return String(val.stringValue);
-    if ('integerValue' in val) return Number(val.integerValue);
-    if ('doubleValue' in val) return Number(val.doubleValue);
-    if ('timestampValue' in val) return String(val.timestampValue);
-    if ('arrayValue' in val) {
-      const arr = (val.arrayValue as { values?: Array<Record<string, unknown>> })?.values;
-      return Array.isArray(arr) ? arr.map((item) => decodeFsValue(item)) : [];
-    }
-    if ('mapValue' in val) {
-      const fields =
-        (val.mapValue as { fields?: Record<string, Record<string, unknown>> })?.fields || {};
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(fields)) {
-        out[k] = decodeFsValue(v);
-      }
-      return out;
-    }
-    return undefined;
-  }
-
-  function decodeFsDocFields(
-    fields: Record<string, Record<string, unknown>> | undefined
-  ): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    if (!fields || typeof fields !== 'object') return out;
-    for (const [k, v] of Object.entries(fields)) {
-      out[k] = decodeFsValue(v);
-    }
-    return out;
-  }
-
-  async function syncPublicCloudOverlayToServer(): Promise<void> {
-    if (!liveWorkspaceEnvelope.initialized || !liveWorkspaceEnvelope.payload) return;
-    if (Date.now() - lastPublicCloudOverlayAt < 10_000) return;
-    if (inFlightCloudOverlay) {
-      await inFlightCloudOverlay;
-      return;
-    }
-
-    inFlightCloudOverlay = (async () => {
-      try {
-        const cfg = loadFirebaseAppletConfig();
-        if (!cfg) return;
-        const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-          cfg.projectId
-        )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents`;
-        const runQueryUrl = `${base}:runQuery?key=${encodeURIComponent(cfg.apiKey)}`;
-
-        const [configResp, pkgResp, schedResp] = await Promise.all([
-          fetch(`${base}/portal_config/main?key=${encodeURIComponent(cfg.apiKey)}`).catch(() => null),
-          fetch(runQueryUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              structuredQuery: {
-                from: [{ collectionId: 'exam_packages' }],
-                where: {
-                  fieldFilter: {
-                    field: { fieldPath: 'workspaceId' },
-                    op: 'EQUAL',
-                    value: { stringValue: 'sukod-bnhs-main' },
-                  },
-                },
-                limit: 250,
-              },
-            }),
-          }).catch(() => null),
-          fetch(runQueryUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              structuredQuery: {
-                from: [{ collectionId: 'schedules' }],
-                where: {
-                  compositeFilter: {
-                    op: 'AND',
-                    filters: [
-                      {
-                        fieldFilter: {
-                          field: { fieldPath: 'workspaceId' },
-                          op: 'EQUAL',
-                          value: { stringValue: 'sukod-bnhs-main' },
-                        },
-                      },
-                      {
-                        fieldFilter: {
-                          field: { fieldPath: 'assignedStudentLrns' },
-                          op: 'EQUAL',
-                          value: { arrayValue: {} },
-                        },
-                      },
-                    ],
-                  },
-                },
-                limit: 250,
-              },
-            }),
-          }).catch(() => null),
-        ]);
-
-        let latestCloudMs = 0;
-        const trackUpdateTime = (iso: unknown) => {
-          if (typeof iso === 'string') {
-            const ms = Date.parse(iso);
-            if (Number.isFinite(ms) && ms > latestCloudMs) latestCloudMs = ms;
+          if (cleanup.changed) {
+            finalPayload = {
+              ...validated,
+              schedules: cleanup.nextSchedules,
+              examPackages: cleanup.nextExamPackages,
+            };
+            finalRevision = existing.revision + 1;
+            finalUpdatedAt = new Date().toISOString();
+            finalUpdatedBy = 'auto-vanish-scheduler';
+            try {
+              await upsertWorkspaceRecord({
+                revision: finalRevision,
+                updatedAtIso: finalUpdatedAt,
+                updatedBy: finalUpdatedBy,
+                state: finalPayload as unknown as Record<string, unknown>,
+              });
+            } catch (writeErr) {
+              console.error(
+                'Failed to persist auto-vanished cleanup:',
+                writeErr instanceof Error ? writeErr.message : writeErr
+              );
+            }
           }
-        };
 
-        let nextSchoolName = liveWorkspaceEnvelope.payload!.schoolName;
-        let nextSchoolYear = liveWorkspaceEnvelope.payload!.schoolYear;
-        let nextBanner = liveWorkspaceEnvelope.payload!.portalBanner;
-        let hasCloudConfig = false;
+          const fp = crypto
+            .createHash('sha256')
+            .update(JSON.stringify(finalPayload))
+            .digest('hex');
 
-        if (configResp && configResp.ok) {
-          const cfgDoc = (await configResp.json()) as {
-            updateTime?: string;
-            fields?: Record<string, Record<string, unknown>>;
+          liveWorkspaceEnvelope = {
+            initialized: true,
+            revision: finalRevision,
+            updatedAt: finalUpdatedAt,
+            updatedByClientId: finalUpdatedBy,
+            fingerprint: fp,
+            baselineVersion: liveWorkspaceEnvelope.baselineVersion,
+            payload: finalPayload,
           };
-          trackUpdateTime(cfgDoc.updateTime);
-          const f = decodeFsDocFields(cfgDoc.fields);
-          if (typeof f.schoolName === 'string' && f.schoolName.trim()) {
-            nextSchoolName = f.schoolName.trim();
-            hasCloudConfig = true;
-          }
-          if (typeof f.schoolYear === 'string' && f.schoolYear.trim()) {
-            nextSchoolYear = f.schoolYear.trim();
-            hasCloudConfig = true;
-          }
-          if (typeof f.bannerUrl === 'string') {
-            hasCloudConfig = true;
-            nextBanner = f.bannerUrl.trim()
-              ? sanitizePortalBanner({
-                  url: f.bannerUrl,
-                  sourceType: f.bannerSourceType,
-                  sourceName: f.bannerSourceName,
-                  googleUrl: f.bannerGoogleUrl,
-                  altText: f.bannerAltText,
-                  width: f.bannerWidth,
-                  height: f.bannerHeight,
-                  bannerVersion: f.bannerVersion,
-                  chunkCount: f.bannerChunkCount,
-                  updatedAt: f.bannerUpdatedAt,
-                })
-              : null;
-          }
+          saveWorkspaceEnvelopeToDisk(liveWorkspaceEnvelope);
+          return;
         }
-
-        let cloudPackages: SubjectExamPackage[] | null = null;
-        if (pkgResp && pkgResp.ok) {
-          const rows = (await pkgResp.json()) as Array<{
-            document?: { updateTime?: string; fields?: Record<string, Record<string, unknown>> };
-          }>;
-          if (Array.isArray(rows)) {
-            const parsedPkgs: SubjectExamPackage[] = [];
-            for (const row of rows) {
-              if (!row.document?.fields) continue;
-              trackUpdateTime(row.document.updateTime);
-              const d = decodeFsDocFields(row.document.fields);
-              parsedPkgs.push({
-                id: String(d.id || ''),
-                subjectHeader: String(d.subjectHeader || ''),
-                subject: String(d.subject || ''),
-                department: d.department === 'SHS' ? 'SHS' : 'JHS',
-                gradeLevel: String(d.gradeLevel || 'Grade 7'),
-                shsCategory: d.shsCategory as SubjectExamPackage['shsCategory'],
-                term: (d.term as SubjectExamPackage['term']) || 'Term 1',
-                targetItemCount:
-                  typeof d.targetItemCount === 'number' ? d.targetItemCount : undefined,
-                examTitle: typeof d.examTitle === 'string' ? d.examTitle : undefined,
-                examInstructions:
-                  typeof d.examInstructions === 'string' ? d.examInstructions : undefined,
-                tosEntries: Array.isArray(d.tosEntries)
-                  ? (d.tosEntries as SubjectExamPackage['tosEntries'])
-                  : [],
-                tosSourceName:
-                  typeof d.tosSourceName === 'string' ? d.tosSourceName : undefined,
-                questions: Array.isArray(d.questions)
-                  ? (d.questions as SubjectExamPackage['questions'])
-                  : [],
-                questionnaireSourceName:
-                  typeof d.questionnaireSourceName === 'string'
-                    ? d.questionnaireSourceName
-                    : undefined,
-                sourceFingerprint:
-                  typeof d.sourceFingerprint === 'string' ? d.sourceFingerprint : undefined,
-                tosSourceFingerprint:
-                  typeof d.tosSourceFingerprint === 'string'
-                    ? d.tosSourceFingerprint
-                    : undefined,
-                importMetadata:
-                  d.importMetadata && typeof d.importMetadata === 'object'
-                    ? (d.importMetadata as SubjectExamPackage['importMetadata'])
-                    : undefined,
-                updatedAt: String(d.updatedAtStr || new Date().toISOString()),
-              });
-            }
-            if (parsedPkgs.length > 0) cloudPackages = parsedPkgs;
-          }
-        }
-
-        let cloudPublicSchedules: ExamScheduleConfig[] | null = null;
-        if (schedResp && schedResp.ok) {
-          const rows = (await schedResp.json()) as Array<{
-            document?: { updateTime?: string; fields?: Record<string, Record<string, unknown>> };
-          }>;
-          if (Array.isArray(rows)) {
-            const parsedScheds: ExamScheduleConfig[] = [];
-            for (const row of rows) {
-              if (!row.document?.fields) continue;
-              trackUpdateTime(row.document.updateTime);
-              const d = decodeFsDocFields(row.document.fields);
-              parsedScheds.push({
-                id: String(d.id || ''),
-                sectionAssessmentId: String(d.sectionAssessmentId || ''),
-                subjectHeader: String(d.subjectHeader || ''),
-                subject: String(d.subject || ''),
-                section: String(d.section || ''),
-                department: d.department === 'SHS' ? 'SHS' : 'JHS',
-                gradeLevel: String(d.gradeLevel || 'Grade 7'),
-                shsCategory: d.shsCategory as ExamScheduleConfig['shsCategory'],
-                term: (d.term as ExamScheduleConfig['term']) || 'Term 1',
-                startDateTime: String(d.startDateTime || ''),
-                endDateTime: String(d.endDateTime || ''),
-                totalTimeLimitMinutes: Number(d.totalTimeLimitMinutes) || 60,
-                perQuestionTimeLimitMinutes: Number(d.perQuestionTimeLimitMinutes) || 0,
-                passingScorePct: Number(d.passingScorePct) || 75,
-                allowRetake: Boolean(d.allowRetake),
-                retakeDateTime:
-                  typeof d.retakeDateTime === 'string' ? d.retakeDateTime : undefined,
-                randomizeQuestions: Boolean(d.randomizeQuestions),
-                assignedStudentLrns: Array.isArray(d.assignedStudentLrns)
-                  ? (d.assignedStudentLrns as string[])
-                  : [],
-                isActive: Boolean(d.isActive),
-                autoVanishEnabled: Boolean(d.autoVanishEnabled),
-                autoVanishAmount:
-                  typeof d.autoVanishAmount === 'number' ? d.autoVanishAmount : undefined,
-                autoVanishUnit:
-                  d.autoVanishUnit === 'days' ||
-                  d.autoVanishUnit === 'weeks' ||
-                  d.autoVanishUnit === 'months' ||
-                  d.autoVanishUnit === 'years'
-                    ? d.autoVanishUnit
-                    : undefined,
-                autoVanishTime:
-                  typeof d.autoVanishTime === 'string' ? d.autoVanishTime : undefined,
-                autoVanishAt: typeof d.autoVanishAt === 'string' ? d.autoVanishAt : undefined,
-              });
-            }
-            cloudPublicSchedules = parsedScheds;
-          }
-        }
-
-        lastPublicCloudOverlayAt = Date.now();
-        const envelopeMs = Date.parse(liveWorkspaceEnvelope.updatedAt || '') || 0;
-        if (!hasCloudConfig && !cloudPackages && cloudPublicSchedules === null) return;
-        if (latestCloudMs <= envelopeMs) return;
-
-        const currentPayload = liveWorkspaceEnvelope.payload!;
-        const existingTargetedSchedules = (
-          Array.isArray(currentPayload.schedules)
-            ? (currentPayload.schedules as ExamScheduleConfig[])
-            : []
-        ).filter((s) => Array.isArray(s.assignedStudentLrns) && s.assignedStudentLrns.length > 0);
-
-        const mergedSchedules =
-          cloudPublicSchedules !== null
-            ? [...cloudPublicSchedules, ...existingTargetedSchedules]
-            : (currentPayload.schedules as ExamScheduleConfig[]);
-        const mergedPackages =
-          cloudPackages !== null
-            ? cloudPackages
-            : (currentPayload.examPackages as SubjectExamPackage[]);
-
-        const cleaned = applyAutoVanishCleanup(mergedSchedules, mergedPackages, Date.now());
-        const nextPayload = {
-          ...currentPayload,
-          schoolName: nextSchoolName,
-          schoolYear: nextSchoolYear,
-          portalBanner: nextBanner,
-          examPackages: cleaned.nextExamPackages,
-          schedules: cleaned.nextSchedules,
-        };
-        const nextFp = crypto
-          .createHash('sha256')
-          .update(JSON.stringify(nextPayload))
-          .digest('hex');
-
-        if (nextFp === liveWorkspaceEnvelope.fingerprint) return;
-
-        liveWorkspaceEnvelope = {
-          ...liveWorkspaceEnvelope,
-          revision: liveWorkspaceEnvelope.revision + 1,
-          updatedAt: new Date(latestCloudMs).toISOString(),
-          updatedByClientId: 'firestore-cloud-bridge',
-          fingerprint: nextFp,
-          payload: nextPayload,
-        };
-        saveWorkspaceEnvelopeToDisk(liveWorkspaceEnvelope);
-      } catch {
-        lastPublicCloudOverlayAt = Date.now();
-      } finally {
-        inFlightCloudOverlay = null;
       }
-    })();
 
-    await inFlightCloudOverlay;
+      // First-time lazy seed: migrate the current saved Preview/baseline snapshot into the shared database
+      if (liveWorkspaceEnvelope.initialized && liveWorkspaceEnvelope.payload) {
+        pruneAutoVanishedExamsOnServer();
+        const seedRev = Math.max(1, liveWorkspaceEnvelope.revision);
+        const seedUpdatedAt = liveWorkspaceEnvelope.updatedAt || new Date().toISOString();
+        await upsertWorkspaceRecord({
+          revision: seedRev,
+          updatedAtIso: seedUpdatedAt,
+          updatedBy: liveWorkspaceEnvelope.updatedByClientId || 'initial-seed',
+          state: liveWorkspaceEnvelope.payload as unknown as Record<string, unknown>,
+        });
+      }
+    } catch (err) {
+      console.error(
+        'Shared workspace read error:',
+        err instanceof Error ? err.message : err
+      );
+    }
   }
 
   app.get('/api/workspace/state', async (_req: Request, res: Response) => {
-    await syncPublicCloudOverlayToServer();
+    await syncWorkspaceFromSharedDatabase();
     pruneAutoVanishedExamsOnServer();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -2645,13 +2500,17 @@ export function createApiApp() {
     });
   });
 
-  app.put('/api/workspace/state', (req: Request, res: Response) => {
+  app.put('/api/workspace/state', async (req: Request, res: Response) => {
     const body = req.body as {
       clientId?: unknown;
       fingerprint?: unknown;
       payload?: unknown;
     };
-    const result = commitAndBroadcastWorkspace(body?.payload, body?.clientId, body?.fingerprint);
+    const result = await commitAndBroadcastWorkspace(
+      body?.payload,
+      body?.clientId,
+      body?.fingerprint
+    );
     if (!result.ok) {
       res.status(400).json({ error: result.error });
       return;
@@ -2659,7 +2518,7 @@ export function createApiApp() {
     res.json(result);
   });
 
-  app.post('/api/workspace/beacon', (req: Request, res: Response) => {
+  app.post('/api/workspace/beacon', async (req: Request, res: Response) => {
     let parsed: { clientId?: unknown; fingerprint?: unknown; payload?: unknown } | null = null;
     if (typeof req.body === 'string') {
       try {
@@ -2678,7 +2537,11 @@ export function createApiApp() {
       res.status(400).json({ error: 'Invalid beacon body.' });
       return;
     }
-    const result = commitAndBroadcastWorkspace(parsed.payload, parsed.clientId, parsed.fingerprint);
+    const result = await commitAndBroadcastWorkspace(
+      parsed.payload,
+      parsed.clientId,
+      parsed.fingerprint
+    );
     if (!result.ok) {
       res.status(400).json({ error: result.error });
       return;
@@ -2687,201 +2550,146 @@ export function createApiApp() {
   });
 
   // ==================== PORTAL GIF BANNER ROUTES (2210 × 315 px) ====================
-  // In-memory cache for Firestore-hydrated banner so Live Published serves the Preview banner
-  // immediately even when ephemeral container disk has no local .sukod-portal-banner.gif
-  let cachedCloudBannerMeta: { fetchedAt: number; banner: ServerPortalBannerConfig | null } | null = null;
-  let cachedCloudBannerGif: { version: string; buffer: Buffer } | null = null;
+  // Unified banner cache hydrated from shared Cloud SQL database so Preview and Live Published
+  // serve the exact same animated GIF banner immediately without ephemeral disk drift.
+  let cachedSqlBanner: {
+    fetchedAt: number;
+    versionStamp: string;
+    meta: ServerPortalBannerConfig;
+    buffer: Buffer;
+  } | null = null;
 
   function invalidateCloudBannerCache() {
-    cachedCloudBannerMeta = null;
-    cachedCloudBannerGif = null;
+    cachedSqlBanner = null;
   }
 
-  function loadFirebaseAppletConfig(): {
-    projectId: string;
-    firestoreDatabaseId: string;
-    apiKey: string;
-  } | null {
-    try {
-      const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
-      if (!fs.existsSync(cfgPath)) return null;
-      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as {
-        projectId?: string;
-        firestoreDatabaseId?: string;
-        apiKey?: string;
-      };
-      if (!raw.projectId || !raw.apiKey) return null;
-      return {
-        projectId: raw.projectId,
-        firestoreDatabaseId: raw.firestoreDatabaseId || '(default)',
-        apiKey: raw.apiKey,
-      };
-    } catch {
-      return null;
-    }
+  function buildBannerMetaFromRecord(
+    record: {
+      fileName: string;
+      sourceUrl: string | null;
+      altText: string | null;
+      versionStamp: string;
+      uploadedAtIso: string;
+    },
+    width: number,
+    height: number
+  ): ServerPortalBannerConfig {
+    return {
+      url: `/api/banner/image?v=${encodeURIComponent(record.versionStamp)}`,
+      sourceType: record.sourceUrl ? 'google' : 'local',
+      sourceName: record.fileName || 'portal-banner.gif',
+      googleUrl: record.sourceUrl || undefined,
+      altText: record.altText || undefined,
+      width,
+      height,
+      bannerVersion: record.versionStamp,
+      updatedAt: record.uploadedAtIso || new Date().toISOString(),
+    };
   }
 
-  async function fetchCloudBannerMetaFromFirestore(
+  async function loadSharedBannerOrSeed(
     forceRefresh = false
-  ): Promise<ServerPortalBannerConfig | null> {
+  ): Promise<{ meta: ServerPortalBannerConfig; buffer: Buffer } | null> {
     if (
       !forceRefresh &&
-      cachedCloudBannerMeta &&
-      Date.now() - cachedCloudBannerMeta.fetchedAt < 15_000
+      cachedSqlBanner &&
+      Date.now() - cachedSqlBanner.fetchedAt < 5_000
     ) {
-      return cachedCloudBannerMeta.banner;
+      return { meta: cachedSqlBanner.meta, buffer: cachedSqlBanner.buffer };
     }
-    const cfg = loadFirebaseAppletConfig();
-    if (!cfg) return null;
-    try {
-      const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-        cfg.projectId
-      )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents`;
-      const resp = await fetch(`${base}/portal_config/main?key=${encodeURIComponent(cfg.apiKey)}`);
-      if (!resp.ok) {
-        cachedCloudBannerMeta = { fetchedAt: Date.now(), banner: null };
-        return null;
-      }
-      const docJson = (await resp.json()) as {
-        fields?: Record<string, { stringValue?: string; integerValue?: string; doubleValue?: number }>;
-      };
-      const f = docJson.fields || {};
-      const str = (k: string) => (typeof f[k]?.stringValue === 'string' ? f[k].stringValue!.trim() : '');
-      const num = (k: string, fallback: number) => {
-        const raw = f[k]?.integerValue ?? f[k]?.doubleValue;
-        const parsed = Number(raw);
-        return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : fallback;
-      };
-      const bannerUrl = str('bannerUrl');
-      if (!bannerUrl) {
-        cachedCloudBannerMeta = { fetchedAt: Date.now(), banner: null };
-        return null;
-      }
-      const banner: ServerPortalBannerConfig = {
-        url: bannerUrl,
-        sourceType: str('bannerSourceType') === 'google' ? 'google' : 'local',
-        sourceName: str('bannerSourceName') || 'portal-banner.gif',
-        googleUrl: str('bannerGoogleUrl') || undefined,
-        altText: str('bannerAltText') || undefined,
-        width: num('bannerWidth', 2210),
-        height: num('bannerHeight', 315),
-        bannerVersion: str('bannerVersion') || undefined,
-        chunkCount: num('bannerChunkCount', 0) || undefined,
-        updatedAt: str('bannerUpdatedAt') || new Date().toISOString(),
-      };
-      cachedCloudBannerMeta = { fetchedAt: Date.now(), banner };
-      return banner;
-    } catch {
-      return cachedCloudBannerMeta?.banner ?? null;
-    }
-  }
 
-  async function fetchCloudBannerGifFromFirestore(
-    banner: ServerPortalBannerConfig
-  ): Promise<Buffer | null> {
-    if (!banner.bannerVersion || !banner.chunkCount || banner.chunkCount <= 0) {
-      return null;
-    }
-    if (
-      cachedCloudBannerGif &&
-      cachedCloudBannerGif.version === banner.bannerVersion &&
-      cachedCloudBannerGif.buffer.length > 0
-    ) {
-      return cachedCloudBannerGif.buffer;
-    }
-    const cfg = loadFirebaseAppletConfig();
-    if (!cfg) return null;
-    try {
-      const cleanVer = banner.bannerVersion.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-      const count = Math.min(80, Math.max(1, Math.round(banner.chunkCount)));
-      const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-        cfg.projectId
-      )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents`;
-      const chunkResults = await Promise.all(
-        Array.from({ length: count }, async (_, idx) => {
-          const docId = `banner_${cleanVer}_${idx}`;
-          const resp = await fetch(
-            `${base}/portal_banner_chunks/${encodeURIComponent(docId)}?key=${encodeURIComponent(
-              cfg.apiKey
-            )}`
-          );
-          if (!resp.ok) return null;
-          const j = (await resp.json()) as {
-            fields?: { chunkData?: { stringValue?: string } };
-          };
-          return j.fields?.chunkData?.stringValue || null;
-        })
-      );
-      if (chunkResults.some((part) => !part)) return null;
-      const gifBuf = Buffer.from(chunkResults.join(''), 'base64');
-      validateGifBuffer(gifBuf);
-      cachedCloudBannerGif = { version: banner.bannerVersion, buffer: gifBuf };
+    if (isCloudSqlConfigured()) {
       try {
-        savePersistedBannerGif(gifBuf);
-        savePersistedBannerMeta(banner);
-      } catch {
-        // Ignore read-only disk environments
+        const record = await getBannerRecord();
+        if (record && record.imageBase64) {
+          const buffer = Buffer.from(record.imageBase64, 'base64');
+          const { width, height } = validateGifBuffer(buffer);
+          const meta = buildBannerMetaFromRecord(record, width, height);
+          cachedSqlBanner = {
+            fetchedAt: Date.now(),
+            versionStamp: record.versionStamp,
+            meta,
+            buffer,
+          };
+          return { meta, buffer };
+        }
+
+        // First-time lazy seed of existing on-disk GIF banner into Cloud SQL
+        const localGifPath = fs.existsSync(PORTAL_BANNER_FILE)
+          ? PORTAL_BANNER_FILE
+          : fs.existsSync(PUBLISHED_BANNER_FILE)
+            ? PUBLISHED_BANNER_FILE
+            : null;
+        if (localGifPath) {
+          const buffer = fs.readFileSync(localGifPath);
+          const { width, height } = validateGifBuffer(buffer);
+          const localMeta = loadPersistedBannerMeta();
+          const versionStamp =
+            localMeta?.bannerVersion ||
+            localMeta?.url?.match(/[?&]v=([^&]+)/)?.[1] ||
+            `bv_${Date.now()}`;
+          const uploadedAtIso = localMeta?.updatedAt || new Date().toISOString();
+          const fileName = localMeta?.sourceName || 'sukod-portal-banner.gif';
+          const sourceUrl = localMeta?.googleUrl || null;
+          const altText = localMeta?.altText || null;
+
+          await upsertBannerRecord({
+            mimeType: 'image/gif',
+            fileName,
+            sourceUrl,
+            altText,
+            versionStamp,
+            uploadedAtIso,
+            imageBase64: buffer.toString('base64'),
+          });
+
+          const meta = buildBannerMetaFromRecord(
+            { fileName, sourceUrl, altText, versionStamp, uploadedAtIso },
+            width,
+            height
+          );
+          cachedSqlBanner = {
+            fetchedAt: Date.now(),
+            versionStamp,
+            meta,
+            buffer,
+          };
+          return { meta, buffer };
+        }
+      } catch (err) {
+        console.error(
+          'Shared banner read error:',
+          err instanceof Error ? err.message : err
+        );
       }
-      return gifBuf;
-    } catch {
-      return null;
     }
+
+    return null;
   }
 
   app.get('/api/banner/meta', async (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    const localMeta = loadPersistedBannerMeta();
-    if (localMeta) {
-      res.json({ banner: localMeta });
+    const shared = await loadSharedBannerOrSeed(false);
+    if (shared) {
+      res.json({ banner: shared.meta });
       return;
     }
-    const cloudMeta = await fetchCloudBannerMetaFromFirestore(false);
-    res.json({ banner: cloudMeta });
+    res.json({ banner: loadPersistedBannerMeta() });
   });
 
   app.get('/api/banner/image', async (req: Request, res: Response) => {
     try {
       const requestedVersion = typeof req.query.v === 'string' ? req.query.v.trim() : '';
-      const localMeta = loadPersistedBannerMeta();
-      const localMatchesRequest =
-        fs.existsSync(PORTAL_BANNER_FILE) &&
-        (!requestedVersion ||
-          Boolean(localMeta?.url?.includes(`v=${requestedVersion}`)) ||
-          Boolean(localMeta?.bannerVersion?.includes(requestedVersion)));
+      const forceRefresh =
+        Boolean(requestedVersion) &&
+        (!cachedSqlBanner || !cachedSqlBanner.versionStamp.includes(requestedVersion));
 
-      if (localMatchesRequest) {
-        const gifBuffer = fs.readFileSync(PORTAL_BANNER_FILE);
+      const shared = await loadSharedBannerOrSeed(forceRefresh);
+      if (shared) {
         res.setHeader('Content-Type', 'image/gif');
         res.setHeader('Cache-Control', 'no-cache');
-        res.send(gifBuffer);
+        res.send(shared.buffer);
         return;
-      }
-
-      // Hydrate active GIF banner directly from Firestore chunks (Preview -> Live Published sync)
-      const cloudMeta = await fetchCloudBannerMetaFromFirestore(Boolean(requestedVersion));
-      if (cloudMeta) {
-        const cloudBuf = await fetchCloudBannerGifFromFirestore(cloudMeta);
-        if (cloudBuf) {
-          res.setHeader('Content-Type', 'image/gif');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.send(cloudBuf);
-          return;
-        }
-      }
-
-      const fallbackMeta = cloudMeta || localMeta;
-      if (fallbackMeta?.googleUrl) {
-        try {
-          const downloaded = await downloadGifFromGoogleOrHttpsLink(fallbackMeta.googleUrl, null);
-          validateGifBuffer(downloaded.buffer);
-          savePersistedBannerGif(downloaded.buffer);
-          res.setHeader('Content-Type', 'image/gif');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.send(downloaded.buffer);
-          return;
-        } catch {
-          // Fall through to local file or 404
-        }
       }
 
       if (fs.existsSync(PORTAL_BANNER_FILE)) {
@@ -2906,7 +2714,7 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/banner/upload', (req: Request, res: Response) => {
+  app.post('/api/banner/upload', async (req: Request, res: Response) => {
     try {
       const { fileBase64, fileName, altText } = (req.body || {}) as {
         fileBase64?: unknown;
@@ -2927,27 +2735,45 @@ export function createApiApp() {
         typeof fileName === 'string' && fileName.trim()
           ? fileName.trim().slice(0, 200)
           : 'portal-banner.gif';
+      const resolvedFileName = cleanName.toLowerCase().endsWith('.gif')
+        ? cleanName
+        : `${cleanName}.gif`;
       const cleanAlt =
         typeof altText === 'string' && altText.trim()
           ? altText.trim().slice(0, 200)
           : undefined;
 
-      const versionStamp = Date.now();
-      const bannerVersion = `bv_${versionStamp}`;
-      const chunkCount = Math.ceil(cleanedBase64.length / 200_000);
+      const versionStamp = `bv_${Date.now()}`;
+
+      if (isCloudSqlConfigured()) {
+        await upsertBannerRecord({
+          mimeType: 'image/gif',
+          fileName: resolvedFileName,
+          sourceUrl: null,
+          altText: cleanAlt ?? null,
+          versionStamp,
+          uploadedAtIso: nowIso,
+          imageBase64: cleanedBase64,
+        });
+      }
+
       const banner: ServerPortalBannerConfig = {
-        url: `/api/banner/image?v=${versionStamp}`,
+        url: `/api/banner/image?v=${encodeURIComponent(versionStamp)}`,
         sourceType: 'local',
-        sourceName: cleanName.toLowerCase().endsWith('.gif') ? cleanName : `${cleanName}.gif`,
+        sourceName: resolvedFileName,
         altText: cleanAlt,
         width,
         height,
-        bannerVersion,
-        chunkCount: chunkCount <= 80 ? chunkCount : undefined,
+        bannerVersion: versionStamp,
         updatedAt: nowIso,
       };
       savePersistedBannerMeta(banner);
-      invalidateCloudBannerCache();
+      cachedSqlBanner = {
+        fetchedAt: Date.now(),
+        versionStamp,
+        meta: banner,
+        buffer,
+      };
       res.json({ banner, bannerBase64: cleanedBase64 });
     } catch (err) {
       res.status(400).json({
@@ -2980,24 +2806,40 @@ export function createApiApp() {
           ? altText.trim().slice(0, 200)
           : undefined;
       const base64Data = buffer.toString('base64');
-      const versionStamp = Date.now();
-      const bannerVersion = `bv_${versionStamp}`;
-      const chunkCount = Math.ceil(base64Data.length / 200_000);
+      const versionStamp = `bv_${Date.now()}`;
+      const cleanFileName = fileName.slice(0, 200);
+      const cleanGoogleUrl = googleUrl.trim().slice(0, 500);
+
+      if (isCloudSqlConfigured()) {
+        await upsertBannerRecord({
+          mimeType: 'image/gif',
+          fileName: cleanFileName,
+          sourceUrl: cleanGoogleUrl,
+          altText: cleanAlt ?? null,
+          versionStamp,
+          uploadedAtIso: nowIso,
+          imageBase64: base64Data,
+        });
+      }
 
       const banner: ServerPortalBannerConfig = {
-        url: `/api/banner/image?v=${versionStamp}`,
+        url: `/api/banner/image?v=${encodeURIComponent(versionStamp)}`,
         sourceType: 'google',
-        sourceName: fileName.slice(0, 200),
-        googleUrl: googleUrl.trim().slice(0, 500),
+        sourceName: cleanFileName,
+        googleUrl: cleanGoogleUrl,
         altText: cleanAlt,
         width,
         height,
-        bannerVersion,
-        chunkCount: chunkCount <= 80 ? chunkCount : undefined,
+        bannerVersion: versionStamp,
         updatedAt: nowIso,
       };
       savePersistedBannerMeta(banner);
-      invalidateCloudBannerCache();
+      cachedSqlBanner = {
+        fetchedAt: Date.now(),
+        versionStamp,
+        meta: banner,
+        buffer,
+      };
       res.json({ banner, bannerBase64: base64Data });
     } catch (err) {
       res.status(400).json({
@@ -3008,7 +2850,8 @@ export function createApiApp() {
 
   app.patch('/api/banner', async (req: Request, res: Response) => {
     try {
-      const existing = loadPersistedBannerMeta() || (await fetchCloudBannerMetaFromFirestore(false));
+      const shared = await loadSharedBannerOrSeed(false);
+      const existing = shared?.meta || loadPersistedBannerMeta();
       if (!existing) {
         res.status(404).json({ error: 'No active portal banner found to edit.' });
         return;
@@ -3017,16 +2860,33 @@ export function createApiApp() {
         altText?: unknown;
         sourceName?: unknown;
       };
+      const nextAlt =
+        typeof altText === 'string' ? altText.trim().slice(0, 200) || undefined : existing.altText;
+      const nextSourceName =
+        typeof sourceName === 'string' && sourceName.trim()
+          ? sourceName.trim().slice(0, 200)
+          : existing.sourceName;
+      const nowIso = new Date().toISOString();
+
       const updated: ServerPortalBannerConfig = {
         ...existing,
-        altText:
-          typeof altText === 'string' ? altText.trim().slice(0, 200) || undefined : existing.altText,
-        sourceName:
-          typeof sourceName === 'string' && sourceName.trim()
-            ? sourceName.trim().slice(0, 200)
-            : existing.sourceName,
-        updatedAt: new Date().toISOString(),
+        altText: nextAlt,
+        sourceName: nextSourceName,
+        updatedAt: nowIso,
       };
+
+      if (isCloudSqlConfigured() && shared) {
+        await upsertBannerRecord({
+          mimeType: 'image/gif',
+          fileName: nextSourceName,
+          sourceUrl: updated.googleUrl ?? null,
+          altText: nextAlt ?? null,
+          versionStamp: updated.bannerVersion || `bv_${Date.now()}`,
+          uploadedAtIso: nowIso,
+          imageBase64: shared.buffer.toString('base64'),
+        });
+      }
+
       savePersistedBannerMeta(updated);
       invalidateCloudBannerCache();
       res.json({ banner: updated });
@@ -3037,10 +2897,19 @@ export function createApiApp() {
     }
   });
 
-  app.delete('/api/banner', (_req: Request, res: Response) => {
-    savePersistedBannerMeta(null);
-    invalidateCloudBannerCache();
-    res.json({ ok: true });
+  app.delete('/api/banner', async (_req: Request, res: Response) => {
+    try {
+      if (isCloudSqlConfigured()) {
+        await deleteBannerRecord();
+      }
+      savePersistedBannerMeta(null);
+      invalidateCloudBannerCache();
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to remove portal banner.',
+      });
+    }
   });
 
   app.get('/api/workspace/stream', (req: Request, res: Response) => {
