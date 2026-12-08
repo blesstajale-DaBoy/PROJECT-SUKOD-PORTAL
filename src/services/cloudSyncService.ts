@@ -1279,12 +1279,10 @@ export function subscribeToPublicPublishedPortal(callbacks: {
         limit(CLOUD_COLLECTION_QUERY_LIMIT)
       ),
       (snap) => {
-        if (snap.size > 0) {
-          const list = snap.docs.map((d) =>
-            deserializeSchedule(d.data() as Record<string, unknown>)
-          );
-          callbacks.onHydrate({ schedules: list });
-        }
+        const list = snap.docs.map((d) =>
+          deserializeSchedule(d.data() as Record<string, unknown>)
+        );
+        callbacks.onHydrate({ schedules: list });
       },
       (err) => {
         console.warn('Public exam schedules listener notice:', err);

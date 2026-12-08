@@ -2311,7 +2311,327 @@ export function createApiApp() {
 
   pruneAutoVanishedExamsOnServer();
 
-  app.get('/api/workspace/state', (_req: Request, res: Response) => {
+  // Live Google Cloud Firestore overlay for GET /api/workspace/state:
+  // Keeps Preview and Live Published unified on the same live Google Cloud Firestore database
+  // for School Name, School Year, GIF Banner, Questionnaires, TOS, and Published Schedules.
+  let lastPublicCloudOverlayAt = 0;
+  let inFlightCloudOverlay: Promise<void> | null = null;
+
+  function decodeFsValue(val: Record<string, unknown> | undefined): unknown {
+    if (!val || typeof val !== 'object') return undefined;
+    if ('nullValue' in val) return null;
+    if ('booleanValue' in val) return Boolean(val.booleanValue);
+    if ('stringValue' in val) return String(val.stringValue);
+    if ('integerValue' in val) return Number(val.integerValue);
+    if ('doubleValue' in val) return Number(val.doubleValue);
+    if ('timestampValue' in val) return String(val.timestampValue);
+    if ('arrayValue' in val) {
+      const arr = (val.arrayValue as { values?: Array<Record<string, unknown>> })?.values;
+      return Array.isArray(arr) ? arr.map((item) => decodeFsValue(item)) : [];
+    }
+    if ('mapValue' in val) {
+      const fields =
+        (val.mapValue as { fields?: Record<string, Record<string, unknown>> })?.fields || {};
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(fields)) {
+        out[k] = decodeFsValue(v);
+      }
+      return out;
+    }
+    return undefined;
+  }
+
+  function decodeFsDocFields(
+    fields: Record<string, Record<string, unknown>> | undefined
+  ): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    if (!fields || typeof fields !== 'object') return out;
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFsValue(v);
+    }
+    return out;
+  }
+
+  async function syncPublicCloudOverlayToServer(): Promise<void> {
+    if (!liveWorkspaceEnvelope.initialized || !liveWorkspaceEnvelope.payload) return;
+    if (Date.now() - lastPublicCloudOverlayAt < 10_000) return;
+    if (inFlightCloudOverlay) {
+      await inFlightCloudOverlay;
+      return;
+    }
+
+    inFlightCloudOverlay = (async () => {
+      try {
+        const cfg = loadFirebaseAppletConfig();
+        if (!cfg) return;
+        const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+          cfg.projectId
+        )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents`;
+        const runQueryUrl = `${base}:runQuery?key=${encodeURIComponent(cfg.apiKey)}`;
+
+        const [configResp, pkgResp, schedResp] = await Promise.all([
+          fetch(`${base}/portal_config/main?key=${encodeURIComponent(cfg.apiKey)}`).catch(() => null),
+          fetch(runQueryUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              structuredQuery: {
+                from: [{ collectionId: 'exam_packages' }],
+                where: {
+                  fieldFilter: {
+                    field: { fieldPath: 'workspaceId' },
+                    op: 'EQUAL',
+                    value: { stringValue: 'sukod-bnhs-main' },
+                  },
+                },
+                limit: 250,
+              },
+            }),
+          }).catch(() => null),
+          fetch(runQueryUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              structuredQuery: {
+                from: [{ collectionId: 'schedules' }],
+                where: {
+                  compositeFilter: {
+                    op: 'AND',
+                    filters: [
+                      {
+                        fieldFilter: {
+                          field: { fieldPath: 'workspaceId' },
+                          op: 'EQUAL',
+                          value: { stringValue: 'sukod-bnhs-main' },
+                        },
+                      },
+                      {
+                        fieldFilter: {
+                          field: { fieldPath: 'assignedStudentLrns' },
+                          op: 'EQUAL',
+                          value: { arrayValue: {} },
+                        },
+                      },
+                    ],
+                  },
+                },
+                limit: 250,
+              },
+            }),
+          }).catch(() => null),
+        ]);
+
+        let latestCloudMs = 0;
+        const trackUpdateTime = (iso: unknown) => {
+          if (typeof iso === 'string') {
+            const ms = Date.parse(iso);
+            if (Number.isFinite(ms) && ms > latestCloudMs) latestCloudMs = ms;
+          }
+        };
+
+        let nextSchoolName = liveWorkspaceEnvelope.payload!.schoolName;
+        let nextSchoolYear = liveWorkspaceEnvelope.payload!.schoolYear;
+        let nextBanner = liveWorkspaceEnvelope.payload!.portalBanner;
+        let hasCloudConfig = false;
+
+        if (configResp && configResp.ok) {
+          const cfgDoc = (await configResp.json()) as {
+            updateTime?: string;
+            fields?: Record<string, Record<string, unknown>>;
+          };
+          trackUpdateTime(cfgDoc.updateTime);
+          const f = decodeFsDocFields(cfgDoc.fields);
+          if (typeof f.schoolName === 'string' && f.schoolName.trim()) {
+            nextSchoolName = f.schoolName.trim();
+            hasCloudConfig = true;
+          }
+          if (typeof f.schoolYear === 'string' && f.schoolYear.trim()) {
+            nextSchoolYear = f.schoolYear.trim();
+            hasCloudConfig = true;
+          }
+          if (typeof f.bannerUrl === 'string') {
+            hasCloudConfig = true;
+            nextBanner = f.bannerUrl.trim()
+              ? sanitizePortalBanner({
+                  url: f.bannerUrl,
+                  sourceType: f.bannerSourceType,
+                  sourceName: f.bannerSourceName,
+                  googleUrl: f.bannerGoogleUrl,
+                  altText: f.bannerAltText,
+                  width: f.bannerWidth,
+                  height: f.bannerHeight,
+                  bannerVersion: f.bannerVersion,
+                  chunkCount: f.bannerChunkCount,
+                  updatedAt: f.bannerUpdatedAt,
+                })
+              : null;
+          }
+        }
+
+        let cloudPackages: SubjectExamPackage[] | null = null;
+        if (pkgResp && pkgResp.ok) {
+          const rows = (await pkgResp.json()) as Array<{
+            document?: { updateTime?: string; fields?: Record<string, Record<string, unknown>> };
+          }>;
+          if (Array.isArray(rows)) {
+            const parsedPkgs: SubjectExamPackage[] = [];
+            for (const row of rows) {
+              if (!row.document?.fields) continue;
+              trackUpdateTime(row.document.updateTime);
+              const d = decodeFsDocFields(row.document.fields);
+              parsedPkgs.push({
+                id: String(d.id || ''),
+                subjectHeader: String(d.subjectHeader || ''),
+                subject: String(d.subject || ''),
+                department: d.department === 'SHS' ? 'SHS' : 'JHS',
+                gradeLevel: String(d.gradeLevel || 'Grade 7'),
+                shsCategory: d.shsCategory as SubjectExamPackage['shsCategory'],
+                term: (d.term as SubjectExamPackage['term']) || 'Term 1',
+                targetItemCount:
+                  typeof d.targetItemCount === 'number' ? d.targetItemCount : undefined,
+                examTitle: typeof d.examTitle === 'string' ? d.examTitle : undefined,
+                examInstructions:
+                  typeof d.examInstructions === 'string' ? d.examInstructions : undefined,
+                tosEntries: Array.isArray(d.tosEntries)
+                  ? (d.tosEntries as SubjectExamPackage['tosEntries'])
+                  : [],
+                tosSourceName:
+                  typeof d.tosSourceName === 'string' ? d.tosSourceName : undefined,
+                questions: Array.isArray(d.questions)
+                  ? (d.questions as SubjectExamPackage['questions'])
+                  : [],
+                questionnaireSourceName:
+                  typeof d.questionnaireSourceName === 'string'
+                    ? d.questionnaireSourceName
+                    : undefined,
+                sourceFingerprint:
+                  typeof d.sourceFingerprint === 'string' ? d.sourceFingerprint : undefined,
+                tosSourceFingerprint:
+                  typeof d.tosSourceFingerprint === 'string'
+                    ? d.tosSourceFingerprint
+                    : undefined,
+                importMetadata:
+                  d.importMetadata && typeof d.importMetadata === 'object'
+                    ? (d.importMetadata as SubjectExamPackage['importMetadata'])
+                    : undefined,
+                updatedAt: String(d.updatedAtStr || new Date().toISOString()),
+              });
+            }
+            if (parsedPkgs.length > 0) cloudPackages = parsedPkgs;
+          }
+        }
+
+        let cloudPublicSchedules: ExamScheduleConfig[] | null = null;
+        if (schedResp && schedResp.ok) {
+          const rows = (await schedResp.json()) as Array<{
+            document?: { updateTime?: string; fields?: Record<string, Record<string, unknown>> };
+          }>;
+          if (Array.isArray(rows)) {
+            const parsedScheds: ExamScheduleConfig[] = [];
+            for (const row of rows) {
+              if (!row.document?.fields) continue;
+              trackUpdateTime(row.document.updateTime);
+              const d = decodeFsDocFields(row.document.fields);
+              parsedScheds.push({
+                id: String(d.id || ''),
+                sectionAssessmentId: String(d.sectionAssessmentId || ''),
+                subjectHeader: String(d.subjectHeader || ''),
+                subject: String(d.subject || ''),
+                section: String(d.section || ''),
+                department: d.department === 'SHS' ? 'SHS' : 'JHS',
+                gradeLevel: String(d.gradeLevel || 'Grade 7'),
+                shsCategory: d.shsCategory as ExamScheduleConfig['shsCategory'],
+                term: (d.term as ExamScheduleConfig['term']) || 'Term 1',
+                startDateTime: String(d.startDateTime || ''),
+                endDateTime: String(d.endDateTime || ''),
+                totalTimeLimitMinutes: Number(d.totalTimeLimitMinutes) || 60,
+                perQuestionTimeLimitMinutes: Number(d.perQuestionTimeLimitMinutes) || 0,
+                passingScorePct: Number(d.passingScorePct) || 75,
+                allowRetake: Boolean(d.allowRetake),
+                retakeDateTime:
+                  typeof d.retakeDateTime === 'string' ? d.retakeDateTime : undefined,
+                randomizeQuestions: Boolean(d.randomizeQuestions),
+                assignedStudentLrns: Array.isArray(d.assignedStudentLrns)
+                  ? (d.assignedStudentLrns as string[])
+                  : [],
+                isActive: Boolean(d.isActive),
+                autoVanishEnabled: Boolean(d.autoVanishEnabled),
+                autoVanishAmount:
+                  typeof d.autoVanishAmount === 'number' ? d.autoVanishAmount : undefined,
+                autoVanishUnit:
+                  d.autoVanishUnit === 'days' ||
+                  d.autoVanishUnit === 'weeks' ||
+                  d.autoVanishUnit === 'months' ||
+                  d.autoVanishUnit === 'years'
+                    ? d.autoVanishUnit
+                    : undefined,
+                autoVanishTime:
+                  typeof d.autoVanishTime === 'string' ? d.autoVanishTime : undefined,
+                autoVanishAt: typeof d.autoVanishAt === 'string' ? d.autoVanishAt : undefined,
+              });
+            }
+            cloudPublicSchedules = parsedScheds;
+          }
+        }
+
+        lastPublicCloudOverlayAt = Date.now();
+        const envelopeMs = Date.parse(liveWorkspaceEnvelope.updatedAt || '') || 0;
+        if (!hasCloudConfig && !cloudPackages && cloudPublicSchedules === null) return;
+        if (latestCloudMs <= envelopeMs) return;
+
+        const currentPayload = liveWorkspaceEnvelope.payload!;
+        const existingTargetedSchedules = (
+          Array.isArray(currentPayload.schedules)
+            ? (currentPayload.schedules as ExamScheduleConfig[])
+            : []
+        ).filter((s) => Array.isArray(s.assignedStudentLrns) && s.assignedStudentLrns.length > 0);
+
+        const mergedSchedules =
+          cloudPublicSchedules !== null
+            ? [...cloudPublicSchedules, ...existingTargetedSchedules]
+            : (currentPayload.schedules as ExamScheduleConfig[]);
+        const mergedPackages =
+          cloudPackages !== null
+            ? cloudPackages
+            : (currentPayload.examPackages as SubjectExamPackage[]);
+
+        const cleaned = applyAutoVanishCleanup(mergedSchedules, mergedPackages, Date.now());
+        const nextPayload = {
+          ...currentPayload,
+          schoolName: nextSchoolName,
+          schoolYear: nextSchoolYear,
+          portalBanner: nextBanner,
+          examPackages: cleaned.nextExamPackages,
+          schedules: cleaned.nextSchedules,
+        };
+        const nextFp = crypto
+          .createHash('sha256')
+          .update(JSON.stringify(nextPayload))
+          .digest('hex');
+
+        if (nextFp === liveWorkspaceEnvelope.fingerprint) return;
+
+        liveWorkspaceEnvelope = {
+          ...liveWorkspaceEnvelope,
+          revision: liveWorkspaceEnvelope.revision + 1,
+          updatedAt: new Date(latestCloudMs).toISOString(),
+          updatedByClientId: 'firestore-cloud-bridge',
+          fingerprint: nextFp,
+          payload: nextPayload,
+        };
+        saveWorkspaceEnvelopeToDisk(liveWorkspaceEnvelope);
+      } catch {
+        lastPublicCloudOverlayAt = Date.now();
+      } finally {
+        inFlightCloudOverlay = null;
+      }
+    })();
+
+    await inFlightCloudOverlay;
+  }
+
+  app.get('/api/workspace/state', async (_req: Request, res: Response) => {
+    await syncPublicCloudOverlayToServer();
     pruneAutoVanishedExamsOnServer();
     res.setHeader('Cache-Control', 'no-store');
     res.json({

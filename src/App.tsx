@@ -611,7 +611,7 @@ export default function App() {
         if (partial.examPackages && partial.examPackages.length > 0) {
           setExamPackages(partial.examPackages);
         }
-        if (partial.schedules && partial.schedules.length > 0) {
+        if (partial.schedules) {
           setSchedules(partial.schedules);
         }
         setCloudSyncStatus('synced');
@@ -706,6 +706,25 @@ export default function App() {
             if (partial.retakeRequests) {
               lastCloudSliceFingerprintsRef.current.retakeRequests = hashCloudSlice(partial.retakeRequests);
               setRetakeRequests(partial.retakeRequests);
+            }
+            // Also bridge subsequent live Firestore changes into the active server workspace so
+            // any unlinked phone/browser on Live Published receives updates immediately via SSE.
+            if (fullCloudHydratedRef.current) {
+              window.setTimeout(() => {
+                if (cancelled) return;
+                const snapNow = latestWorkspaceRef.current;
+                const fpNow = computeWorkspaceFingerprint(snapNow);
+                if (fpNow !== lastCommittedFingerprintRef.current) {
+                  void pushServerWorkspaceState(snapNow, fpNow).then((res) => {
+                    if (res.ok) {
+                      lastCommittedFingerprintRef.current = fpNow;
+                      if (typeof res.revision === 'number') {
+                        lastSyncedRevisionRef.current = res.revision;
+                      }
+                    }
+                  });
+                }
+              }, 250);
             }
           },
           onInitialEmpty: async () => {
@@ -1232,7 +1251,7 @@ export default function App() {
           setLastCloudSyncAt(syncedAt);
           setCloudSyncStatus('synced');
           setNotice(
-            'Cloud Synced: Loaded the latest saved data from Google Cloud Firestore.'
+            'Loaded the latest published server data. Sign in once under Link Cloud Sync to pull live updates directly from Google Cloud Firestore.'
           );
           return;
         }
@@ -1255,7 +1274,7 @@ export default function App() {
         setLastCloudSyncAt(syncedAt);
         setCloudSyncStatus('synced');
         setNotice(
-          'Cloud Synced: All changes saved and synced to Google Cloud Firestore.'
+          'Saved to this server. Sign in once under Link Cloud Sync to sync directly with Google Cloud Firestore across devices.'
         );
       } catch (err) {
         setCloudSyncStatus('error');
