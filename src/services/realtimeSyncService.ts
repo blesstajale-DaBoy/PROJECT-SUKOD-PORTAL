@@ -102,22 +102,53 @@ export async function fetchServerWorkspaceState(
     const response = await fetch('/api/workspace/state', {
       method: 'GET',
       cache: 'no-store',
+      credentials: 'same-origin',
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
+    const finalUrl = (response.url || '').toLowerCase();
+    const isAiStudioPreviewHost =
+      typeof window !== 'undefined' &&
+      window.location.hostname.toLowerCase().startsWith('ais-dev-');
+    const redirectedToAuthGate =
+      finalUrl.includes('__cookie_check') ||
+      finalUrl.includes('accounts.google.com') ||
+      finalUrl.includes('/servicelogin');
+
+    if (redirectedToAuthGate) {
+      lastWorkspaceFetchError = isAiStudioPreviewHost
+        ? 'This AI Studio Preview link only syncs inside your signed-in AI Studio browser. Open your live Vercel or Published portal URL on other devices and browsers.'
+        : 'The sync server redirected to a sign-in page. Open the public live portal link instead of a private preview link.';
+      return null;
+    }
+
     if (!response.ok) {
+      let serverMsg = '';
+      try {
+        const ctErr = response.headers.get('content-type') || '';
+        if (ctErr.includes('application/json')) {
+          const parsedErr = (await response.json()) as { error?: string };
+          if (typeof parsedErr?.error === 'string' && parsedErr.error.trim()) {
+            serverMsg = parsedErr.error.trim();
+          }
+        }
+      } catch {
+        // Ignore non-JSON error body
+      }
       lastWorkspaceFetchError =
-        response.status === 404
-          ? 'The live sync API was not found (HTTP 404). Make sure the latest code is pushed to GitHub and redeployed on Vercel.'
+        serverMsg ||
+        (response.status === 404
+          ? 'The live sync API was not found (HTTP 404). Push the latest code to GitHub so Vercel redeploys the /api server.'
           : response.status >= 500
-            ? `The live sync server returned an error (HTTP ${response.status}). Check your Vercel deployment logs and database environment variable.`
-            : `Unable to load shared portal data (HTTP ${response.status}).`;
+            ? `The live sync server returned an error (HTTP ${response.status}). Check your Vercel deployment and database environment variable.`
+            : `Unable to load shared portal data (HTTP ${response.status}).`);
       return null;
     }
     const ct = response.headers.get('content-type') || '';
     if (!ct.includes('application/json')) {
-      lastWorkspaceFetchError =
-        'The live sync API returned an unexpected page instead of data. Redeploy the latest build on Vercel.';
+      lastWorkspaceFetchError = isAiStudioPreviewHost
+        ? 'This AI Studio Preview link cannot be accessed from an unsigned browser. Open your live Vercel or Published portal link on other devices.'
+        : 'The live sync API returned an HTML page instead of portal data. Push the latest code to GitHub and redeploy on Vercel.';
       return null;
     }
     lastWorkspaceFetchError = null;
@@ -153,6 +184,7 @@ async function sendWorkspaceSaveRequest(
     const response = await fetch('/api/workspace/state', {
       method,
       keepalive,
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       signal: controller.signal,
       body: JSON.stringify({
@@ -315,7 +347,7 @@ export function subscribeRealtimeWorkspace(options: {
   let closed = false;
   let eventSource: EventSource | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let reconnectDelayMs = 1500;
+  let reconnectDelayMs = 3000;
   let channel: BroadcastChannel | null = null;
 
   const pullLatestFromServer = async (source: 'sse' | 'poll') => {
@@ -334,16 +366,16 @@ export function subscribeRealtimeWorkspace(options: {
     });
   };
 
-  // 1. Live Server-Sent Events (SSE) stream with auto-reconnect
+  // 1. Live Server-Sent Events (SSE) stream with gentle backoff for serverless hosts
   const connectStream = () => {
     if (closed || typeof EventSource === 'undefined') return;
     try {
       const url = `/api/workspace/stream?clientId=${encodeURIComponent(TAB_CLIENT_ID)}`;
-      const es = new EventSource(url);
+      const es = new EventSource(url, { withCredentials: true });
       eventSource = es;
 
       es.onopen = () => {
-        reconnectDelayMs = 1500;
+        reconnectDelayMs = 3000;
       };
 
       es.onmessage = (event) => {
@@ -392,7 +424,7 @@ export function subscribeRealtimeWorkspace(options: {
         if (eventSource === es) eventSource = null;
         if (!closed) {
           reconnectTimer = setTimeout(() => {
-            reconnectDelayMs = Math.min(reconnectDelayMs * 1.7, 15000);
+            reconnectDelayMs = Math.min(Math.round(reconnectDelayMs * 2), 60_000);
             connectStream();
           }, reconnectDelayMs);
         }

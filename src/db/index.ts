@@ -73,6 +73,7 @@ function buildPoolConfig(): PoolConfig {
       const password = decodeURIComponent(parsed.password || '');
       const database = decodeURIComponent((parsed.pathname || '').replace(/^\/+/, ''));
       const sslMode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
+      const optionsParam = parsed.searchParams.get('options') || '';
       const isLocalHost =
         host === 'localhost' || host === '127.0.0.1' || host === '::1';
       const disableSsl = sslMode === 'disable' || isLocalHost;
@@ -83,6 +84,7 @@ function buildPoolConfig(): PoolConfig {
         user,
         password,
         database,
+        ...(optionsParam ? { options: optionsParam } : {}),
         ...(disableSsl ? {} : { ssl: { rejectUnauthorized: false } }),
         max: maxConnections,
         connectionTimeoutMillis: 30000,
@@ -113,7 +115,7 @@ pool.on('error', (err) => {
   console.error('Unexpected idle database client error:', err.message);
 });
 
-if (process.env.NODE_ENV !== 'production') {
+if (process.env.NODE_ENV !== 'production' || process.env.VERCEL) {
   globalThis._postgresPool = pool;
 }
 

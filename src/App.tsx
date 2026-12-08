@@ -1105,14 +1105,18 @@ export default function App() {
     };
   }, [applyRemoteWorkspacePayload, readLocalStorageWorkspace]);
 
-  // Hydrate server-persisted GIF banner metadata on mount without ever wiping out a cloud-synced banner
+  // Hydrate server-persisted GIF banner metadata on mount without ever triggering a premature push
   useEffect(() => {
     let active = true;
-    void fetch('/api/banner/meta', { cache: 'no-store' })
+    void fetch('/api/banner/meta', { cache: 'no-store', credentials: 'same-origin' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { banner?: PortalBannerConfig | null } | null) => {
         if (!active || !data || !data.banner) return;
-        setPortalBanner((prev) => (prev ? prev : data.banner ?? null));
+        setPortalBanner((prev) => {
+          if (prev) return prev;
+          applyingRemoteUpdateRef.current = true;
+          return data.banner ?? null;
+        });
       })
       .catch(() => {
         // Non-blocking fallback
@@ -1161,6 +1165,11 @@ export default function App() {
     if (applyingRemoteUpdateRef.current) {
       applyingRemoteUpdateRef.current = false;
       lastCommittedFingerprintRef.current = fp;
+      return;
+    }
+
+    // Never push local/seed state before initial server hydration finishes on a fresh browser
+    if (!serverHydratedRef.current) {
       return;
     }
 

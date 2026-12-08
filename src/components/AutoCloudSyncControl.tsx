@@ -205,24 +205,45 @@ export const AutoCloudSyncControl: React.FC<AutoCloudSyncSharedProps> = ({
               </div>
             )}
 
-            <div className="p-2.5 rounded-md bg-emerald-50/85 border border-emerald-200 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <span
-                  aria-hidden="true"
-                  className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0"
-                />
-                <div className="min-w-0">
-                  <p className="font-semibold text-emerald-950">Shared Cloud Sync Active</p>
-                  <p className="text-[11px] text-emerald-800 truncate">
-                    Preview &amp; Live Published stay identical automatically
-                  </p>
+            {status === 'error' ? (
+              <div className="p-2.5 rounded-md bg-amber-50 border border-amber-200 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    aria-hidden="true"
+                    className="w-2.5 h-2.5 rounded-full bg-red-500 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-amber-950">Shared Cloud Sync Needs Retry</p>
+                    <p className="text-[11px] text-amber-800 truncate">
+                      Click Sync Now below once the live server is reachable
+                    </p>
+                  </div>
                 </div>
+                <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-red-700 shrink-0">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  Retry
+                </span>
               </div>
-              <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-700 shrink-0">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                Live
-              </span>
-            </div>
+            ) : (
+              <div className="p-2.5 rounded-md bg-emerald-50/85 border border-emerald-200 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    aria-hidden="true"
+                    className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-emerald-950">Shared Cloud Sync Active</p>
+                    <p className="text-[11px] text-emerald-800 truncate">
+                      Preview &amp; Live Published stay identical automatically
+                    </p>
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-700 shrink-0">
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Live
+                </span>
+              </div>
+            )}
 
             <p className="text-[11px] text-stone-700 leading-relaxed">
               <strong>All changes are automatically saved and updated</strong> across laptops, mobile phones, and browsers — teachers and students never need to sign in to Gmail to see the latest portal data.

@@ -1794,8 +1794,12 @@ export function createApiApp() {
       path.resolve(__dirname, ...segments),
       path.resolve(process.cwd(), ...segments),
       path.resolve(__dirname, '..', ...segments),
+      path.resolve('/var/task', ...segments),
       ...(segments[0] === 'public'
-        ? [path.resolve(process.cwd(), 'dist', ...segments.slice(1))]
+        ? [
+            path.resolve(process.cwd(), 'dist', ...segments.slice(1)),
+            path.resolve('/var/task', 'dist', ...segments.slice(1)),
+          ]
         : []),
     ];
     for (const candidate of candidates) {
@@ -1813,6 +1817,20 @@ export function createApiApp() {
   const PUBLISHED_BANNER_META_FILE = resolveBundledFile('public', 'sukod-portal-banner.json');
   const CAN_WRITE_PUBLISHED_BASELINE = !process.env.VERCEL && process.env.NODE_ENV !== 'production';
   const MAX_BANNER_BYTES = 15 * 1024 * 1024; // 15 MB GIF limit
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      dbConfigured: isCloudSqlConfigured(),
+      hosting: process.env.VERCEL
+        ? 'Vercel'
+        : process.env.K_SERVICE
+        ? 'Google Cloud Run'
+        : 'Google AI Studio',
+      timestamp: new Date().toISOString(),
+    });
+  });
 
   // Deployment & runtime version verification endpoint
   app.get('/api/system/version', (_req: Request, res: Response) => {
@@ -2959,6 +2977,14 @@ export function createApiApp() {
       })}\n\n`
     );
 
+    // Serverless functions (Vercel) cannot hold open infinite SSE streams without timing out;
+    // end cleanly after handshake so clients rely on lightweight polling & focus sync.
+    if (process.env.VERCEL) {
+      sseSyncClients.delete(subscriber);
+      res.end();
+      return;
+    }
+
     const heartbeat = setInterval(() => {
       if (res.writableEnded) {
         clearInterval(heartbeat);
@@ -4013,7 +4039,8 @@ async function startStandaloneServer() {
   } else {
     process.env.VITE_CONFIG_NATIVE_IGNORE_WARNING ??= 'true';
     process.env.DISABLE_HMR ??= 'true';
-    const { createServer: createViteServer } = await import('vite');
+    const viteModule = 'vite';
+    const { createServer: createViteServer } = (await import(viteModule)) as typeof import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
