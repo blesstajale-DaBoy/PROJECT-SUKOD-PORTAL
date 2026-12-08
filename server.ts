@@ -2177,20 +2177,15 @@ export function createApiApp() {
   function validateWorkspacePayload(raw: unknown): StoredWorkspaceEnvelope['payload'] | null {
     if (!raw || typeof raw !== 'object') return null;
     const obj = raw as Record<string, unknown>;
-    if (
-      typeof obj.schoolYear !== 'string' ||
-      obj.schoolYear.trim().length < 2 ||
-      obj.schoolYear.length > 64 ||
-      !Array.isArray(obj.accounts) ||
-      !Array.isArray(obj.students) ||
-      !Array.isArray(obj.assessments) ||
-      !Array.isArray(obj.examPackages) ||
-      !Array.isArray(obj.schedules) ||
-      !Array.isArray(obj.activityLogs) ||
-      !Array.isArray(obj.retakeRequests)
-    ) {
+    if (!Array.isArray(obj.accounts) || !Array.isArray(obj.assessments)) {
       return null;
     }
+    const cleanSchoolYear =
+      typeof obj.schoolYear === 'string' &&
+      obj.schoolYear.trim().length >= 2 &&
+      obj.schoolYear.trim().length <= 64
+        ? obj.schoolYear.trim()
+        : 'SY 2026–2027';
     const cleanSchoolName =
       typeof obj.schoolName === 'string' && obj.schoolName.trim().length >= 2
         ? obj.schoolName.trim().slice(0, 140)
@@ -2203,15 +2198,15 @@ export function createApiApp() {
       : loadPersistedBannerMeta();
     return {
       schoolName: cleanSchoolName,
-      schoolYear: obj.schoolYear.trim(),
+      schoolYear: cleanSchoolYear,
       portalBanner: cleanBanner,
       accounts: obj.accounts,
-      students: obj.students,
+      students: Array.isArray(obj.students) ? obj.students : [],
       assessments: obj.assessments,
-      examPackages: obj.examPackages,
-      schedules: obj.schedules,
-      activityLogs: obj.activityLogs,
-      retakeRequests: obj.retakeRequests,
+      examPackages: Array.isArray(obj.examPackages) ? obj.examPackages : [],
+      schedules: Array.isArray(obj.schedules) ? obj.schedules : [],
+      activityLogs: Array.isArray(obj.activityLogs) ? obj.activityLogs : [],
+      retakeRequests: Array.isArray(obj.retakeRequests) ? obj.retakeRequests : [],
     };
   }
 
@@ -2220,11 +2215,12 @@ export function createApiApp() {
     clientIdRaw: unknown,
     fingerprintRaw: unknown
   ): Promise<
-    { ok: true; revision: number; updatedAt: string; changed: boolean } | { ok: false; error: string }
+    | { ok: true; revision: number; updatedAt: string; changed: boolean }
+    | { ok: false; error: string; statusCode?: number }
   > {
     const validated = validateWorkspacePayload(rawPayload);
     if (!validated) {
-      return { ok: false, error: 'Invalid workspace snapshot payload.' };
+      return { ok: false, error: 'Invalid workspace snapshot payload.', statusCode: 400 };
     }
 
     // Apply exam auto-vanish cleanup before persisting so expired questionnaires/TOS/schedules never resurface
@@ -2319,7 +2315,11 @@ export function createApiApp() {
           'Workspace database write failed:',
           err instanceof Error ? err.message : err
         );
-        return { ok: false, error: 'Failed to save workspace changes to shared storage.' };
+        return {
+          ok: false,
+          error: 'Shared storage is briefly waking up. Please try again in a moment.',
+          statusCode: 503,
+        };
       }
     }
 
@@ -2500,7 +2500,7 @@ export function createApiApp() {
     });
   });
 
-  app.put('/api/workspace/state', async (req: Request, res: Response) => {
+  const handleSaveWorkspaceState = async (req: Request, res: Response) => {
     const body = req.body as {
       clientId?: unknown;
       fingerprint?: unknown;
@@ -2512,11 +2512,14 @@ export function createApiApp() {
       body?.fingerprint
     );
     if (!result.ok) {
-      res.status(400).json({ error: result.error });
+      res.status(result.statusCode ?? 400).json({ error: result.error });
       return;
     }
     res.json(result);
-  });
+  };
+
+  app.put('/api/workspace/state', handleSaveWorkspaceState);
+  app.post('/api/workspace/state', handleSaveWorkspaceState);
 
   app.post('/api/workspace/beacon', async (req: Request, res: Response) => {
     let parsed: { clientId?: unknown; fingerprint?: unknown; payload?: unknown } | null = null;

@@ -88,7 +88,7 @@ export function loadLocalSyncMeta(): {
 }
 
 export async function fetchServerWorkspaceState(
-  timeoutMs = 12_000
+  timeoutMs = 30_000
 ): Promise<WorkspaceSyncEnvelope | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -110,18 +110,27 @@ export async function fetchServerWorkspaceState(
   }
 }
 
-export async function pushServerWorkspaceState(
+async function sendWorkspaceSaveRequest(
+  method: 'POST' | 'PUT',
   payload: FullWorkspacePayload,
   fingerprint: string,
-  options?: { keepalive?: boolean; timeoutMs?: number }
-): Promise<{ ok: boolean; revision?: number; updatedAt?: string }> {
+  keepalive: boolean,
+  timeoutMs: number
+): Promise<{
+  ok: boolean;
+  revision?: number;
+  updatedAt?: string;
+  status?: number;
+  error?: string;
+  retryable?: boolean;
+}> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 15_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch('/api/workspace/state', {
-      method: 'PUT',
-      keepalive: Boolean(options?.keepalive),
-      headers: { 'Content-Type': 'application/json' },
+      method,
+      keepalive,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       signal: controller.signal,
       body: JSON.stringify({
         clientId: TAB_CLIENT_ID,
@@ -129,24 +138,105 @@ export async function pushServerWorkspaceState(
         payload,
       }),
     });
-    if (!response.ok) return { ok: false };
     const ct = response.headers.get('content-type') || '';
-    if (!ct.includes('application/json')) return { ok: false };
-    const data = (await response.json()) as {
-      ok?: boolean;
-      revision?: number;
-      updatedAt?: string;
-    };
+    const isJson = ct.includes('application/json');
+    const data = isJson
+      ? ((await response.json().catch(() => null)) as {
+          ok?: boolean;
+          revision?: number;
+          updatedAt?: string;
+          error?: string;
+        } | null)
+      : null;
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        error:
+          data?.error ||
+          (response.status === 404
+            ? 'Shared portal server is not reachable yet. Please refresh or republish.'
+            : response.status === 413
+              ? 'Workspace data exceeds maximum sync size.'
+              : `Sync server returned HTTP ${response.status}.`),
+        retryable: response.status === 405 || response.status >= 500 || response.status === 408,
+      };
+    }
+
+    if (!data || !data.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        error: data?.error || 'Unexpected response while saving changes.',
+        retryable: true,
+      };
+    }
+
     return {
-      ok: Boolean(data.ok),
+      ok: true,
       revision: data.revision,
       updatedAt: data.updatedAt,
+      status: response.status,
     };
-  } catch {
-    return { ok: false };
+  } catch (err) {
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
+    return {
+      ok: false,
+      error: isAbort
+        ? 'Cloud server took too long to respond while waking up. Retrying...'
+        : 'Network interruption while saving changes.',
+      retryable: true,
+    };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function pushServerWorkspaceState(
+  payload: FullWorkspacePayload,
+  fingerprint: string,
+  options?: { keepalive?: boolean; timeoutMs?: number }
+): Promise<{ ok: boolean; revision?: number; updatedAt?: string; error?: string }> {
+  const keepalive = Boolean(options?.keepalive);
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+
+  // Use POST first (universally permitted across school/mobile proxies), falling back to PUT or retrying once on cold start
+  const first = await sendWorkspaceSaveRequest('POST', payload, fingerprint, keepalive, timeoutMs);
+  if (first.ok) {
+    return { ok: true, revision: first.revision, updatedAt: first.updatedAt };
+  }
+
+  if (first.status === 405 || first.status === 404) {
+    const putFallback = await sendWorkspaceSaveRequest(
+      'PUT',
+      payload,
+      fingerprint,
+      keepalive,
+      timeoutMs
+    );
+    if (putFallback.ok) {
+      return { ok: true, revision: putFallback.revision, updatedAt: putFallback.updatedAt };
+    }
+    return { ok: false, error: putFallback.error || first.error };
+  }
+
+  if (first.retryable && !keepalive) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const retry = await sendWorkspaceSaveRequest(
+      'POST',
+      payload,
+      fingerprint,
+      false,
+      timeoutMs
+    );
+    if (retry.ok) {
+      return { ok: true, revision: retry.revision, updatedAt: retry.updatedAt };
+    }
+    return { ok: false, error: retry.error || first.error };
+  }
+
+  return { ok: false, error: first.error };
 }
 
 export function sendWorkspaceBeacon(

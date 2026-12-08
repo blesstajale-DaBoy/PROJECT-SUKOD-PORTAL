@@ -776,12 +776,15 @@ export default function App() {
       try {
         const localFp = computeWorkspaceFingerprint(snapshot);
         const hasPendingLocalChanges =
-          Boolean(pendingPushRef.current) || localFp !== lastCommittedFingerprintRef.current;
+          Boolean(pendingPushRef.current) ||
+          (serverHydratedRef.current && localFp !== lastCommittedFingerprintRef.current);
 
         if (hasPendingLocalChanges) {
           const serverRes = await pushServerWorkspaceState(snapshot, localFp);
           if (!serverRes.ok) {
-            throw new Error('Could not save your changes to the shared cloud.');
+            throw new Error(
+              serverRes.error || 'Unable to save changes to shared cloud right now. Please try again.'
+            );
           }
           const syncedAt = serverRes.updatedAt || new Date().toISOString();
           lastCommittedFingerprintRef.current = localFp;
@@ -840,19 +843,22 @@ export default function App() {
         }
 
         const serverRes = await pushServerWorkspaceState(snapshot, localFp);
-        const syncedAt = serverRes.updatedAt || new Date().toISOString();
-        if (serverRes.ok) {
-          lastCommittedFingerprintRef.current = localFp;
-          if (typeof serverRes.revision === 'number') {
-            lastSyncedRevisionRef.current = serverRes.revision;
-          }
-          saveLocalSyncMeta({
-            revision: lastSyncedRevisionRef.current,
-            updatedAt: syncedAt,
-            fingerprint: localFp,
-            clientId: getRealtimeClientId(),
-          });
+        if (!serverRes.ok) {
+          throw new Error(
+            serverRes.error || 'Unable to sync with shared cloud right now. Please try again.'
+          );
         }
+        const syncedAt = serverRes.updatedAt || new Date().toISOString();
+        lastCommittedFingerprintRef.current = localFp;
+        if (typeof serverRes.revision === 'number') {
+          lastSyncedRevisionRef.current = serverRes.revision;
+        }
+        saveLocalSyncMeta({
+          revision: lastSyncedRevisionRef.current,
+          updatedAt: syncedAt,
+          fingerprint: localFp,
+          clientId: getRealtimeClientId(),
+        });
         setCloudUnsyncedCount(0);
         setLastCloudSyncAt(syncedAt);
         setCloudSyncStatus('synced');

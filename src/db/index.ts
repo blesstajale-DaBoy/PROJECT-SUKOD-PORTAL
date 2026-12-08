@@ -23,7 +23,9 @@ const pool =
     password: process.env.SQL_PASSWORD,
     database: process.env.SQL_DB_NAME,
     max: 10,
-    connectionTimeoutMillis: 15000,
+    connectionTimeoutMillis: 30000,
+    idleTimeoutMillis: 30000,
+    keepAlive: true,
   });
 
 pool.on('error', (err) => {
