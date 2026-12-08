@@ -1,5 +1,6 @@
 import { db } from './index.ts';
 import { users, type UserRecord } from './schema.ts';
+import { ensureExternalSchemaReady } from './workspaceRepository.ts';
 
 export async function getOrCreateUser(uid: string, email: string): Promise<UserRecord> {
   const safeUid = uid.trim();
@@ -9,6 +10,7 @@ export async function getOrCreateUser(uid: string, email: string): Promise<UserR
   }
 
   try {
+    await ensureExternalSchemaReady();
     const [user] = await db
       .insert(users)
       .values({ id: safeUid, email: safeEmail })

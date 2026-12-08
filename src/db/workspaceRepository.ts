@@ -1,5 +1,9 @@
-import { eq } from 'drizzle-orm';
-import { db, isCloudSqlConfigured } from './index.ts';
+import { eq, sql } from 'drizzle-orm';
+import {
+  db,
+  isCloudSqlConfigured,
+  isExternalPostgresConfigured,
+} from './index.ts';
 import {
   portalBanners,
   portalWorkspaces,
@@ -28,7 +32,9 @@ export interface BannerSnapshotInput {
 }
 
 function isTransientDbError(error: unknown): boolean {
-  const err = error as { code?: string; message?: string; cause?: { code?: string; message?: string } } | null;
+  const err = error as
+    | { code?: string; message?: string; cause?: { code?: string; message?: string } }
+    | null;
   const code = String(err?.code || err?.cause?.code || '');
   const msg = String(err?.message || err?.cause?.message || '').toLowerCase();
   return (
@@ -63,11 +69,66 @@ async function withTransientDbRetry<T>(operation: () => Promise<T>): Promise<T> 
   }
 }
 
+let externalSchemaReadyPromise: Promise<void> | null = null;
+
+/**
+ * Lazily ensures required tables exist when connected to a fresh external PostgreSQL
+ * database (e.g., Neon or Supabase on Vercel) without requiring manual CLI migrations.
+ * Skipped on AI Studio Cloud SQL where Drizzle UpdateSchema manages the schema.
+ */
+export async function ensureExternalSchemaReady(): Promise<void> {
+  if (!isExternalPostgresConfigured()) return;
+  if (externalSchemaReadyPromise) {
+    await externalSchemaReadyPromise;
+    return;
+  }
+
+  externalSchemaReadyPromise = withTransientDbRetry(async () => {
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS "users" (
+        "id" text PRIMARY KEY NOT NULL,
+        "email" text NOT NULL,
+        "created_at" timestamp DEFAULT now() NOT NULL,
+        "updated_at" timestamp DEFAULT now() NOT NULL
+      );
+    `);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS "portal_workspaces" (
+        "id" text PRIMARY KEY NOT NULL,
+        "revision" integer DEFAULT 1 NOT NULL,
+        "updated_at_iso" text NOT NULL,
+        "updated_by" text DEFAULT 'system' NOT NULL,
+        "state" jsonb NOT NULL,
+        "updated_at" timestamp DEFAULT now() NOT NULL
+      );
+    `);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS "portal_banners" (
+        "id" text PRIMARY KEY NOT NULL,
+        "mime_type" text NOT NULL,
+        "file_name" text NOT NULL,
+        "source_url" text,
+        "alt_text" text,
+        "version_stamp" text NOT NULL,
+        "uploaded_at_iso" text NOT NULL,
+        "image_base64" text NOT NULL,
+        "updated_at" timestamp DEFAULT now() NOT NULL
+      );
+    `);
+  }).catch((err) => {
+    externalSchemaReadyPromise = null;
+    throw err;
+  });
+
+  await externalSchemaReadyPromise;
+}
+
 export async function getWorkspaceRecord(
   workspaceId = MAIN_WORKSPACE_ID
 ): Promise<PortalWorkspaceRecord | null> {
   if (!isCloudSqlConfigured()) return null;
   try {
+    await ensureExternalSchemaReady();
     return await withTransientDbRetry(async () => {
       const rows = await db
         .select()
@@ -103,6 +164,7 @@ export async function upsertWorkspaceRecord(
       : 'portal-user';
 
   try {
+    await ensureExternalSchemaReady();
     return await withTransientDbRetry(async () => {
       const [row] = await db
         .insert(portalWorkspaces)
@@ -138,6 +200,7 @@ export async function getBannerRecord(
 ): Promise<PortalBannerRecord | null> {
   if (!isCloudSqlConfigured()) return null;
   try {
+    await ensureExternalSchemaReady();
     return await withTransientDbRetry(async () => {
       const rows = await db
         .select()
@@ -160,6 +223,7 @@ export async function upsertBannerRecord(
   }
 
   try {
+    await ensureExternalSchemaReady();
     return await withTransientDbRetry(async () => {
       const [row] = await db
         .insert(portalBanners)
@@ -199,6 +263,7 @@ export async function upsertBannerRecord(
 export async function deleteBannerRecord(bannerId = MAIN_BANNER_ID): Promise<void> {
   if (!isCloudSqlConfigured()) return;
   try {
+    await ensureExternalSchemaReady();
     await withTransientDbRetry(async () => {
       await db.delete(portalBanners).where(eq(portalBanners.id, bannerId));
     });

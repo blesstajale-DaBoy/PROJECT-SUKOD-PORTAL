@@ -1783,14 +1783,29 @@ export function createApiApp() {
   app.use(express.text({ type: 'text/plain', limit: '25mb' }));
 
   // ==================== REAL-TIME WORKSPACE AUTO-SYNC ENGINE ====================
-  // Use /tmp on Vercel serverless (project root is read-only); production records live in Firestore
+  // Use /tmp on Vercel serverless (project root is read-only); production records live in PostgreSQL
+  const resolveBundledFile = (...segments: string[]): string => {
+    const candidates = [
+      path.resolve(__dirname, ...segments),
+      path.resolve(process.cwd(), ...segments),
+      path.resolve(__dirname, '..', ...segments),
+      ...(segments[0] === 'public'
+        ? [path.resolve(process.cwd(), 'dist', ...segments.slice(1))]
+        : []),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return candidates[0];
+  };
+
   const RUNTIME_STORAGE_DIR = process.env.VERCEL ? '/tmp' : __dirname;
   const WORKSPACE_STATE_FILE = path.resolve(RUNTIME_STORAGE_DIR, '.sukod-workspace-state.json');
-  const PUBLISHED_BASELINE_FILE = path.resolve(__dirname, 'data', 'published-workspace-baseline.json');
+  const PUBLISHED_BASELINE_FILE = resolveBundledFile('data', 'published-workspace-baseline.json');
   const PORTAL_BANNER_FILE = path.resolve(RUNTIME_STORAGE_DIR, '.sukod-portal-banner.gif');
   const PORTAL_BANNER_META_FILE = path.resolve(RUNTIME_STORAGE_DIR, '.sukod-portal-banner.json');
-  const PUBLISHED_BANNER_FILE = path.resolve(__dirname, 'public', 'sukod-portal-banner.gif');
-  const PUBLISHED_BANNER_META_FILE = path.resolve(__dirname, 'public', 'sukod-portal-banner.json');
+  const PUBLISHED_BANNER_FILE = resolveBundledFile('public', 'sukod-portal-banner.gif');
+  const PUBLISHED_BANNER_META_FILE = resolveBundledFile('public', 'sukod-portal-banner.json');
   const CAN_WRITE_PUBLISHED_BASELINE = !process.env.VERCEL && process.env.NODE_ENV !== 'production';
   const MAX_BANNER_BYTES = 15 * 1024 * 1024; // 15 MB GIF limit
 
